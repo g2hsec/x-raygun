@@ -1358,4 +1358,14 @@ def make_uvicorn_server(app: FastAPI, host: str, port: int, log_level: str = "wa
     # ws="auto": uvicorn 이 지원하는 최신 websockets 구현(websockets-sansio)을 선택한다. 레거시 "websockets" 구현은
     # uvicorn 0.54 에서 폐기 예정 경고를 출력한다.
     config = uvicorn.Config(app, host=host, port=port, log_level=log_level, ws="auto")
-    return uvicorn.Server(config)
+
+    class Server(uvicorn.Server):
+        async def shutdown(self, sockets: Any = None) -> None:
+            """uvicorn 은 열린 요청이 끝난 뒤에야 엔진을 종료한다. 부착 요청(hooks attach --mode spawn)이 열려 있으면 일시 정지된 앱의 재개가
+            그만큼 늦으므로 후킹 서비스 종료를 먼저 시작한다 (그 요청도 이때 끝난다). 엔진의 stop() 은 같은 종료의 완료를 기다린다."""
+            begin_stop = getattr(engine, "begin_stop", None)
+            early = asyncio.ensure_future(begin_stop()) if callable(begin_stop) else None
+            await super().shutdown(sockets)
+            del early                                 # 작업이 끝까지 돌도록 참조만 유지한다
+
+    return Server(config)

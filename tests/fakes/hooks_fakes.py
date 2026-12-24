@@ -254,6 +254,8 @@ class FakeFridaDriver:
         self._lost_steps = [float(s[1]) if len(s) > 1 else 0.0 for s in self.steps if s[0] == "lost"]
         self.app_identifier = "com.example.app"
         self.hangs: list[asyncio.Event] = []
+        self.suspended: set[int] = set()            # 기동 뒤 재개·종료되지 않은 pid (기기 쪽 상태)
+        self.spawn_gate: asyncio.Event | None = None    # 지정하면 set() 될 때까지 기기의 기동이 끝나지 않는다
 
     # ------------------------------------------------------------------ 보조
     def _record(self, *args: Any) -> None:
@@ -402,15 +404,25 @@ class FakeFridaDriver:
         self._guard()
         self._record("spawn", program, dict(aux))
         value = self._take(self._spawn_steps, DEFAULT_PID + 1)
-        return int(self._raise_if_exc(value))
+
+        async def on_device() -> int:
+            if self.spawn_gate is not None:
+                await self.spawn_gate.wait()
+            pid = int(self._raise_if_exc(value))
+            self.suspended.add(pid)
+            return pid
+        # 실제 frida-server 는 호스트가 요청을 취소해도 기동을 끝까지 처리하고 앱을 정지 상태로 둔다
+        return await asyncio.shield(asyncio.ensure_future(on_device()))
 
     async def resume(self, dev: Any, pid: int) -> None:
         self._guard()
         self._record("resume", pid)
+        self.suspended.discard(pid)
 
     async def kill(self, dev: Any, pid: int) -> None:
         self._guard()
         self._record("kill", pid)
+        self.suspended.discard(pid)
 
     # ------------------------------------------------------------------ 세션·스크립트
     async def detach(self, session: Any) -> None:

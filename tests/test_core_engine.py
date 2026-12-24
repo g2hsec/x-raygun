@@ -20,7 +20,7 @@ from datetime import datetime
 import pytest
 
 from xraygun.checklist import Checklist
-from xraygun.checks.base import failed, passed, register
+from xraygun.checks.base import CheckResult, failed, passed, register
 from xraygun.engine import ELLIPSIS, LOCKED_LOG_LIMIT, VERDICT_LOG_LIMIT, Engine, _clip
 from xraygun.models import CheckItem, CheckSpec, ItemState, Status, Target
 
@@ -1341,6 +1341,343 @@ def test_service_stop_timeout_is_logged_and_the_engine_still_stops():
     assert any(m.startswith("트래픽 캡처 세션 종료 오류: RuntimeError: 세션 파일 잠김") for m in msgs)
     assert any(m.startswith("트래픽 서비스 종료 오류: RuntimeError: stop 실패") for m in msgs)
     assert ("run-cancelled",) in hooks.calls                                   # 시간 초과 후 작업 취소로 정리
+
+
+def test_begin_stop_ends_the_hook_service_without_starting_new_checks():
+    """종료 신호를 받은 서버가 열린 요청을 기다리는 동안 후킹만 먼저 종료한다: 세션 종료가 부른 재점검이 미부착 판정을 저장하지 않고, 서비스가 없거나
+    종료에 실패·지연돼도 뒤이은 stop() 은 그대로 끝난다."""
+    class EndingHooks(FakeHooksService):
+        eng = None
+
+        async def stop(self):
+            await super().stop()
+            self.eng.trigger_checks("H-02", {"coretest.ok"}, by="hook-end")
+
+    class FailingHooks(FakeHooksService):
+        async def stop(self):
+            raise RuntimeError("stop 실패")
+
+    class HangingHooks(FakeHooksService):
+        async def stop(self):
+            await asyncio.sleep(30)
+
+    async def scenario(hooks):
+        eng = Engine(_service_items(), Target(platform="android", device="demo"), hooks=hooks, run_on_start=False, device_poll=0, watch_inputs=False)
+        eng.service_stop_timeout = 0.05
+        if hooks is not None:
+            hooks.eng = eng
+        await eng.start()
+        await asyncio.sleep(0.02)
+        await asyncio.wait_for(eng.begin_stop(), 2)
+        await asyncio.sleep(0.05)
+        state = eng.states["H-02"].updated_by, dict(eng._running)
+        await asyncio.wait_for(eng.stop(), 5)
+        return state
+
+    ending = EndingHooks()
+    for hooks in (ending, None, FailingHooks(), HangingHooks()):
+        updated_by, running = run(scenario(hooks))
+        assert not updated_by and not running
+    assert ("stop",) in ending.calls
+
+
+LIVE_RUNS: list[str] = []
+
+
+@register("hook.coretest_live", "테스트 전용: 후킹 서비스가 부착된 동안만 pass (delay 지정 시 지연)")
+def _hook_live(ctx, params):
+    LIVE_RUNS.append(ctx.hooks.state)
+    time.sleep(float(params.get("delay", 0)))
+    return passed("관측 → 정상") if ctx.hooks.state == "attached" else CheckResult(status="review", summary="관찰 스크립트 미적용")
+
+
+@pytest.mark.parametrize("case", ["due", "running", "unlock"])
+def test_verdict_of_an_observation_survives_the_shutdown(tmp_path, case):
+    """종료 신호 뒤에는 후킹 서비스가 먼저 분리된다: 그사이 주기가 돌아온 관찰 점검을 새로 실행하지 않고, 실행 중이던 점검의 '미적용' 결과로 저장된
+    판정을 바꾸지 않는다. 잠금 해제 재점검 중이었으면 수동 판정과 잠금도 그대로 둔다."""
+    class SlowRequests(FakeHooksService):
+        async def stop(self):
+            await super().stop()
+            self.state = "idle"
+
+    async def scenario():
+        hooks = SlowRequests(state="attached", scripts=[], events=[])
+        item = CheckItem(id="H-03", group="C", title="관찰 항목", checks=[CheckSpec("hook.coretest_live", {"delay": 0 if case == "due" else 0.3}, interval=60)])
+        eng = Engine(checklist_of(item), Target(platform="android", device="demo"), state_path=tmp_path / "state.json", hooks=hooks,
+                     run_on_start=False, device_poll=0, watch_inputs=False)
+        await eng.start()
+        if case == "unlock":
+            await eng.set_status("H-03", "fail", "수동 확인", by="assessor")
+        else:
+            await eng.run_item("H-03", by="request")
+        before = {k: v for k, v in eng.states["H-03"].to_dict().items() if k in ("status", "note", "locked", "updated_at", "updated_by", "evidence")}
+        rerun = None
+        if case != "due":
+            rerun = asyncio.create_task(eng.run_item("H-03", by="request", unlock=case == "unlock"))
+            await asyncio.sleep(0.05)
+            assert eng.states["H-03"].status == Status.RUNNING
+        eng._next_run[("H-03", "hook.coretest_live")] = 0.0                    # 다음 스케줄러 주기에 실행 대상
+        await eng.begin_stop()
+        started = len(LIVE_RUNS)
+        await asyncio.sleep(1.2)                                               # 서버가 열린 요청을 기다리는 동안
+        await eng.stop()
+        assert len(LIVE_RUNS) == started
+        if rerun is not None:
+            await asyncio.wait({rerun}, timeout=2)
+        return before
+
+    before = run(scenario())
+    assert before["status"] == ("fail" if case == "unlock" else "pass") and before["locked"] == (case == "unlock")
+    saved = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))["items"]["H-03"]
+    assert {k: saved.get(k) for k in before} == before
+
+
+STOPPED = threading.Event()
+
+
+@register("coretest.outlives_stop", "테스트 전용: 엔진이 종료된 뒤에 끝나는 점검")
+def _outlives_stop(ctx, params):
+    STOPPED.wait(10)
+    return passed("늦은 결과")
+
+
+@pytest.mark.parametrize("check", ["static", "hook"])
+@pytest.mark.parametrize("case", ["verdict", "locked", "reset", "reset-locked", "input-changed", "manual"])
+def test_check_interrupted_by_the_shutdown_keeps_what_was_valid_before(tmp_path, case, check):
+    """실행 중인 점검이 종료로 중단되면(static) 또는 종료 중에 끝나 결과를 버리면(hook) 실행 전 판정과 잠금을 저장한다. 실행 중에 입력한 수동 판정과
+    초기화는 유지한다. '점검중' 으로 저장하면 다음 시작에서 미점검이 되고, 초기화한 항목에 이전 판정을 되살리면 근거 없는 판정이 남는다."""
+    async def scenario():
+        hooks = FakeHooksService(state="attached", scripts=[], events=[])
+        spec = CheckSpec("coretest.outlives_stop") if check == "static" else CheckSpec("hook.coretest_live", {"delay": 0.3})
+        item = CheckItem(id="H-05", group="C", title="중단되는 항목", checks=[spec])
+        eng = Engine(checklist_of(item), Target(platform="android", device="demo"), state_path=tmp_path / "state.json", hooks=hooks,
+                     run_on_start=False, device_poll=0, watch_inputs=False)
+        await eng.start()
+        await eng.set_status("H-05", "fail", "수동 확인", by="assessor")
+        if case not in ("locked", "reset-locked"):
+            eng.states["H-05"].locked = False
+        STOPPED.clear()
+        task = asyncio.create_task(eng.run_item("H-05", by="request", unlock=True))
+        while eng.states["H-05"].status != Status.RUNNING:
+            await asyncio.sleep(0.01)
+        if case in ("reset", "reset-locked"):
+            await eng.set_status("H-05", "pending", by="assessor")
+        elif case == "manual":
+            await eng.set_status("H-05", "na", by="assessor")
+        elif case == "input-changed":
+            eng._rerun.add("H-05")                                            # 실행 중 입력 파일이 바뀐 항목 (초기화가 아니다)
+        if check == "hook":
+            await eng.begin_stop()
+            await asyncio.wait({task}, timeout=3)
+        else:
+            eng._tasks.add(task)                                              # 스케줄러가 시작한 점검과 같이 종료 때 취소된다
+        await eng.stop()
+        STOPPED.set()
+        assert task.done() and not eng._running and not eng._before
+
+    run(scenario())
+    saved = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))["items"]["H-05"]
+    want = {"reset": ("pending", False, ""), "reset-locked": ("pending", False, ""), "locked": ("fail", True, "수동 확인"), "manual": ("na", True, "수동 확인")}
+    assert (saved["status"], saved["locked"], saved["note"]) == want.get(case, ("fail", False, "수동 확인"))
+
+
+def test_reset_during_an_unlocked_recheck_does_not_bring_the_manual_verdict_back(tmp_path):
+    """잠금 해제 재점검의 스펙이 전부 skip 이면 수동 판정을 되돌리지만, 그사이 초기화했으면 되돌릴 판정이 없다."""
+    async def scenario():
+        item = CheckItem(id="H-06", group="C", title="건너뛰는 항목", checks=[CheckSpec("coretest.slow_skip")])
+        eng = Engine(checklist_of(item), Target(platform="android", device="demo"), run_on_start=False, device_poll=0, watch_inputs=False)
+        await eng.start()
+        await eng.set_status("H-06", "fail", "수동 확인", by="assessor")
+        task = asyncio.create_task(eng.run_item("H-06", by="request", unlock=True))
+        while eng.states["H-06"].status != Status.RUNNING:
+            await asyncio.sleep(0.01)
+        await eng.set_status("H-06", "pending", by="assessor")
+        await task
+        st = eng.states["H-06"]
+        await eng.stop()
+        return st.status, st.locked
+
+    assert run(scenario()) == (Status.PENDING, False)
+
+
+@register("coretest.slow_skip", "테스트 전용: 잠시 뒤 skip")
+def _slow_skip(ctx, params):
+    time.sleep(0.2)
+    return CheckResult(status="skip", summary="조건 미충족")
+
+
+@register("coretest.once_fail", "테스트 전용: 잠시 뒤 fail")
+def _once_fail(ctx, params):
+    time.sleep(0.2)
+    return CheckResult(status="fail", summary="취약")
+
+
+async def _reset_while_running(item, *, before=None, checks=None, unlock=False):
+    """before(엔진) 로 만든 상태에서 재점검하는 동안 미점검으로 초기화한다 → (상태, 초기화 이후의 이력)."""
+    eng = Engine(checklist_of(item), Target(platform="android", device="demo"), run_on_start=False, device_poll=0, watch_inputs=False)
+    await eng.start()
+    await before(eng)
+    task = asyncio.create_task(eng.run_item(item.id, by="request", checks=checks, unlock=unlock))
+    while not eng._active:
+        await asyncio.sleep(0.01)
+    known = len(eng.states[item.id].history)
+    await eng.set_status(item.id, "pending", by="assessor")
+    await task
+    st = eng.states[item.id]
+    await eng.stop()
+    return st, st.history[known:]
+
+
+def test_result_of_a_check_that_was_running_at_the_reset_is_recorded_as_a_new_verdict():
+    """이전 판정이 취약이고 초기화 뒤의 결과도 취약이면, 미점검에서 취약으로 바뀐 것으로 이력과 갱신 주체를 남긴다."""
+    item = CheckItem(id="H-08", group="C", title="항목", checks=[CheckSpec("coretest.once_fail")])
+    st, history = run(_reset_while_running(item, before=lambda eng: eng.run_item("H-08", by="first")))
+    assert st.status == Status.FAIL and st.updated_by == "auto(request)"
+    assert [(h["status"], h["by"]) for h in history] == [("pending", "assessor"), ("fail", "auto(request)")]
+
+
+@pytest.mark.parametrize("subset", [True, False], ids=["one-spec", "every-spec"])
+def test_reset_during_an_unlocked_recheck_drops_the_older_automatic_results(subset):
+    """초기화로 지운 이전 자동 결과는 실행 중이던 재점검이 끝나도 되살아나지 않고, 전부 skip 이면 이력도 늘지 않는다."""
+    async def before(eng):
+        if subset:
+            await eng.run_item("H-09", by="first")
+        await eng.set_status("H-09", "pass", "수동 확인", by="assessor")
+    specs = [CheckSpec("coretest.slow_skip")]
+    item = CheckItem(id="H-09", group="C", title="항목", checks=[CheckSpec("coretest.once_fail"), *specs] if subset else specs)
+    st, history = run(_reset_while_running(item, before=before, checks=specs, unlock=True))
+    assert st.status == Status.PENDING and not st.locked and set(st.results) == {"coretest.slow_skip"}
+    assert [(h["status"], h["by"]) for h in history] == [("pending", "assessor")] and st.updated_by == "assessor"
+
+
+@register("coretest.until_cancelled", "테스트 전용: 중단 요청까지 실행")
+def _until_cancelled(ctx, params):
+    params_started.append(ctx.item.id)
+    ctx.cancel_event.wait(5)
+    return CheckResult(status="pass", summary="끝남")
+
+
+params_started: list = []
+
+
+@pytest.mark.parametrize("signal_first", [True, False], ids=["begin-stop", "stop"])
+def test_checks_waiting_for_a_slot_do_not_start_after_the_stop_request(signal_first):
+    """실행 슬롯보다 많은 항목이 대기하던 중에 종료하면, 실행 중이던 점검이 끝나 자리가 나도 대기하던 점검은 시작하지 않고 이전 판정을 유지한다."""
+    params_started.clear()
+
+    async def scenario():
+        items = [CheckItem(id=f"H-{n}", group="C", title="항목", checks=[CheckSpec("coretest.until_cancelled")]) for n in range(20, 28)]
+        eng = Engine(checklist_of(*items), Target(platform="android", device="demo"), run_on_start=False, device_poll=0, watch_inputs=False,
+                     max_parallel=2, hooks=FakeHooksService(state="attached", scripts=[], events=[]))
+        await eng.start()
+        await eng.set_status("H-27", "fail", "수동 확인", by="assessor")
+        runs = [asyncio.create_task(eng.run_item(i.id, by="request", unlock=True)) for i in items]
+        while len(params_started) < 2:
+            await asyncio.sleep(0.01)
+        if signal_first:
+            await eng.begin_stop()
+            for ctx in list(eng._active_ctx.values()):
+                ctx.cancel_event.set()
+            await asyncio.wait(runs, timeout=5)
+        await eng.stop()
+        await asyncio.wait(runs, timeout=5)
+        return eng
+
+    eng = run(scenario())
+    waiting = [i for i in eng.states if i not in params_started]
+    assert len(params_started) == 2 and len(waiting) == 6 and not eng._running and not eng._before
+    assert {eng.states[i].status for i in waiting if i != "H-27"} == {Status.PENDING}
+    assert (eng.states["H-27"].status, eng.states["H-27"].locked, eng.states["H-27"].note) == (Status.FAIL, True, "수동 확인")
+
+
+@pytest.mark.parametrize("fault", ["file", "content"])
+def test_failed_save_at_the_end_is_reported_on_the_terminal(tmp_path, monkeypatch, fault):
+    """종료할 때 상태 파일을 쓰지 못하면 마지막 판정이 사라진다: 대시보드가 닫힌 뒤이므로 stop_errors 로 알린다. 실행 중의 실패는 경고 로그뿐이다."""
+    from xraygun import engine as engine_module
+
+    async def scenario():
+        eng = make_engine(tmp_path / "state.json")
+        await eng.start()
+        monkeypatch.setattr(engine_module, "SAVE_RETRY_DELAY", 0)
+        if fault == "file":
+            def locked(self, target):
+                raise PermissionError(13, "locked")
+            monkeypatch.setattr(Path, "replace", locked)
+        else:
+            def broken(*args, **kw):
+                raise ValueError("직렬화 불가")
+            monkeypatch.setattr(engine_module.json, "dumps", broken)
+        await eng.run_item("C-02", by="request")
+        assert eng.stop_errors == []
+        await eng.stop()
+        monkeypatch.undo()
+        return eng
+
+    eng = run(scenario())
+    assert len(eng.stop_errors) == 1 and eng.stop_errors[0].startswith("종료 전 상태 저장 실패 (") and "판정 유실" in eng.stop_errors[0]
+
+
+def test_errors_logged_while_stopping_are_kept_for_the_terminal(tmp_path):
+    """종료 중의 오류는 대시보드가 닫힌 뒤에 나온다: 서비스 오류만 stop_errors 에 모은다 (이전 오류와 항목별 판정 로그 제외)."""
+    class Failing(FakeHooksService):
+        async def stop(self):
+            await self.bridge.log("종료 전 앱 재개 미확인", "error", category="hook")
+            await self.bridge.log("앱 재개 확인", "info", category="hook")
+            await self.bridge.log("항목 오류", "error", "H-07", category="hook")
+            await super().stop()
+
+        async def run(self, bridge):
+            self.bridge = bridge
+            await super().run(bridge)
+
+    async def scenario():
+        item = CheckItem(id="H-07", group="C", title="항목", checks=[CheckSpec("coretest.slow_skip")])
+        eng = Engine(checklist_of(item), Target(platform="android", device="demo"), hooks=Failing(state="attached", scripts=[], events=[]),
+                     run_on_start=False, device_poll=0, watch_inputs=False)
+        await eng.start()
+        await asyncio.sleep(0.05)
+        await eng.log("이전 오류", "error")
+        await eng.stop()
+        return eng.stop_errors
+
+    assert run(scenario()) == ["종료 전 앱 재개 미확인"]
+
+
+def test_a_cancelled_hook_shutdown_does_not_skip_the_rest_of_the_engine_stop(tmp_path):
+    """Ctrl-C 재입력으로 서버가 모든 작업을 취소해도 엔진은 트래픽 세션을 끝내고 상태를 저장한다 (후킹 서비스의 종료 작업만 이어서 한다)."""
+    from xraygun.config import HooksConfig
+    from xraygun.hooks.service import HookService
+    from tests.fakes.hooks_fakes import FakeFridaDriver
+
+    async def scenario():
+        drv = FakeFridaDriver([("spawn", 555)])
+        entered, real_resume = asyncio.Event(), drv.resume
+
+        async def resume(dev, pid):
+            if not entered.is_set():
+                entered.set()
+                await asyncio.sleep(30)
+            await real_resume(dev, pid)
+        drv.resume = resume
+        target = Target(platform="android", package="com.example.app", device="demo", evidence_dir=str(tmp_path / "evidence"))
+        cfg = HooksConfig(enabled=True, scripts_dir=str(tmp_path / "hooks"), builtin="none", mode="spawn")
+        svc = HookService(target, cfg, driver=drv, evidence_dir=str(tmp_path / "evidence"), project_dir=tmp_path)
+        _hooks, traffic = _fakes()
+        eng = Engine(make_checklist(), target, state_path=tmp_path / "state.json", hooks=svc, traffic=traffic, run_on_start=False, device_poll=0,
+                     watch_inputs=False)
+        await eng.start()
+        await asyncio.wait_for(entered.wait(), 10)
+        assert drv.suspended == {555}
+        stopping = asyncio.create_task(eng.stop())
+        await asyncio.sleep(0.05)
+        svc._stop_task.cancel()
+        for task in list(svc._app_tasks):
+            task.cancel()
+        await asyncio.wait_for(stopping, 9)
+        return drv, traffic
+    drv, traffic = run(scenario())
+    assert drv.suspended == set() and not drv.calls_named("kill")
+    assert ("stop",) in traffic.calls and (tmp_path / "state.json").exists()
 
 
 def test_check_context_receives_services_and_by_values_are_formatted():

@@ -12,7 +12,7 @@
 | 내장 후킹 관측 스크립트 | 59개 (Android·iOS) |
 | 화면 | 터미널 TUI, 웹 대시보드, 명령행 (같은 엔진 상태 공유) |
 | 프록시 연동 | mitmproxy 애드온, Burp Suite 확장, Caido 플러그인, HAR·Burp·Caido 파일 가져오기 |
-| 자동 시험 | 3,444개, 실패 0건 |
+| 자동 시험 | 3,607개, 실패 0건 |
 | 실기기 시험 | 미수행 → 4.1절 |
 
 ## 2. 설치와 실행
@@ -70,6 +70,7 @@ node contrib/caido-xraygun-forwarder/build.mjs --out /tmp/caido-pkg         # Ca
 - iOS 신뢰 저장소 확인(`xraygun ca check --ssh`, `--db`)과 실제 기기의 인증서 신뢰 설정 대조
 - Android 13 이상 SDK 샌드박스 프로세스의 트래픽 귀속
 - IPv6 로만 연결된 서버와 프록시
+- spawn 모드로 앱을 기동하는 중에 도구를 종료하거나 USB 를 뽑았을 때의 앱 재개. Linux 용 frida-server 와 대역 프로세스로만 확인 (HOOKS 5절)
 
 실기기에서 다른 출력 형식을 발견하면 원문에서 고객 정보를 지운 뒤 시뮬레이션 자료와 시험에 추가해 고정한다.
 
@@ -86,11 +87,3 @@ node contrib/caido-xraygun-forwarder/build.mjs --out /tmp/caido-pkg         # Ca
 
 HTTP 재전송·퍼징, Frida Gadget 삽입, 추적기 목록 내장. Burp 확장과 Caido 플러그인은 두 도구의 API 에
 값이 없어 기기 소스 포트(`client.port`)와 프록시 모드(`client.mode`)를 전달하지 못한다.
-
-### 4.4 알려진 결함: spawn 모드에서 스크립트 적용 중 종료
-
-- 증상: `hooks.mode: spawn` 에서 앱을 일시 정지 상태로 기동한 뒤 스크립트를 적용하는 동안 서버를 종료하거나 세션이 끊기면, 도구가 앱 재개도 종료도
-  요청하지 않음. 시뮬레이션 드라이버로 확인했고 실기기에서 앱이 정지 상태로 남는지는 미확인.
-- 원인: `xraygun/hooks/service.py` 의 `_spawn_flow` 가 부착 실패일 때만 `_release_spawned` 를 호출.
-- 제안: 부착 성공 뒤에도 재개 전에 흐름이 끝나면 `_release_spawned` 를 호출하고, 로그의 `부착 실패` 문구를 상황에 맞게 구분.
-- 임시 조치: 앱이 멈춰 있으면 기기에서 앱을 강제 종료한 뒤 다시 실행.

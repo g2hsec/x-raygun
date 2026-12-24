@@ -148,6 +148,13 @@ Java.perform(function () {
   재개한다 (`resume_grace`, 기본 10초 안에 적용이 끝나지 않아도 재개). `Application.onCreate` 구간(StrictMode, `setWebContentsDebuggingEnabled`)과
   앱 델리게이트 초기화(iOS 딥링크 처리기·백그라운드 스냅샷·신뢰 평가 처리기 검사)는 이 모드에서만 관측된다. attach 모드로 부착하면 해당 내장 스크립트가
   `attach 모드 → … spawn 모드 권고` 경고를 남긴다. spawn 모드에서 앱이 종료되면 자동으로 재기동하지 않고 같은 패키지의 attach 대기(`앱 대기`)로 전환한다.
+- 기동한 앱의 재개 보장: 재개 전에 도구를 종료하거나(Ctrl-C, SIGTERM) 세션이 끊기거나 오류가 나면 앱을 바로 재개한다
+  (`기동 후 … → 일시 정지 프로세스 재개 (pid {pid})`). 기기가 재개를 거절할 때만 앱을 종료한다. 연결이 끊겨 재개를 확인하지 못한 앱은 연결이 돌아오면 재개한다: 5초마다
+  확인하며(재접속하지 않는 `hooks detach` 뒤·오류·`hooks.reconnect: false` 포함), 재접속할 때는 부착하기 전에 재개한다. 재개되기 전에는 `부착됨` 으로 표시하지 않는다.
+  그사이 다른 기기를 연결해도 기억하고 있다가 앱을 기동한 기기가 돌아오면 재개한다(USB 대신 무선 adb 로 다시 연결해 기기 id 가 바뀐 경우 포함).
+  이렇게 재개한 앱의 초기화 구간은 관측되지 않았으므로 필요하면 `xraygun hooks restart --mode spawn` 으로 다시 기동한다.
+- 재개가 보장되지 않는 경우: 도구를 강제로 끝냄(`kill -9`, 정리 중 Ctrl-C 재입력, 터미널 창 닫기), 연결이 끊긴 채 도구를 종료하고 몇 초 안에 돌아오지 않음, 종료 요청 뒤 5초 안에
+  앱 기동이 끝나지 않음, 기기 id 가 바뀌어 돌아왔을 때 다른 USB 기기도 연결되어 있음(한 대만 남기면 재개). 앱이 멈춰 있으면 기기에서 강제 종료 후 재실행.
 - 공유 훅 대상 규칙: 여러 스크립트가 같은 Java 메서드를 후킹할 수 있으므로(예: `Cipher.getInstance` 를 storage_writes·crypto_params·프로브가 함께 후킹)
   관측(observe) 스크립트의 해제·재적용은 가장 마지막에 적용된 것만 허용한다. 그 외에는 `409 관측 스크립트 해제·재적용은 세션 재시작으로 수행 → xraygun hooks restart`.
   probe/technique/custom 스크립트는 항상 해제·재적용 가능하다 (마지막에 적용되므로). `xraygun hooks unload NAME` 으로 내린 스크립트는 명시적 `hooks load`·`hooks restart`
@@ -306,7 +313,8 @@ lint 가 경고와 함께 오른쪽 형태를 안내한다.
 - 그 밖의 17.x 규칙: `Interceptor.attach(target, {onEnter, onLeave})` 의 `retval` 객체는 재사용되므로 보관하려면 `ptr(retval.toString())` 으로 복사, `Java.perform`
   은 앱 클래스 로더가 준비될 때까지 실행을 미루므로 spawn 직후에도 안전, `Java.androidVersion` 은 `Java.available` 확인 뒤에만 읽는다.
 - 호스트 `frida` 와 기기 `frida-server` 는 같은 버전(17.x, 권장 동일 패치 버전)이어야 한다. `hooks.version_policy`(`warn` 기본)는 `hello.fridaVersion` 을 호스트
-  버전과 비교해 `strict` 면 오류, `warn` 이면 경고와 `version_match: false`, `ignore` 면 로그만 남긴다.
+  버전과 부착할 때마다 비교해 `strict` 면 오류, `warn` 이면 경고와 `version_match: false`, `ignore` 면 로그만 남긴다 (`warn`·`ignore` 는 같은 서버 버전에 다시 부착할 때 문구를 반복하지 않음,
+  `hooks restart` 로 새 세션을 시작하면 다시 남김).
 
 ## 10. 브리지 (Java / ObjC / Swift)
 
@@ -663,7 +671,7 @@ signals, files` 가 실린다.
 
 - spawn 모드가 필요한 관측: `strictmode_android`(RESILIENCE-13)·`webview_debug_android`(RESILIENCE-16)은 `Application.onCreate` 구간을 보아야 하므로 attach 모드에서는
   경고만 남기고 호출을 놓칠 수 있다. iOS 의 `deeplink_ios`(콜드 스타트 딥링크)·`background_snapshot_ios`·`trust_eval_ios`·`webview_bridge_ios`·`webview_file_access_ios`
-  는 `xr.stage === "early"` 일 때 앱 클래스를 동기 검사한다. 해당 항목을 확정하려면 `xraygun hooks attach --mode spawn`(또는 `hooks.mode: spawn`)으로 한 번 더 세션을 돌린다.
+  는 `xr.stage === "early"` 일 때 앱 클래스를 동기 검사한다. 해당 항목을 확정하려면 `xraygun hooks restart --mode spawn`(부착 전이면 `hooks attach --mode spawn`, 또는 `hooks.mode: spawn`)으로 한 번 더 세션을 돌린다.
 - iOS 사각지대: Swift 전용 API(CryptoKit, Swift 전용 SDK 파사드, Swift `Data ==` 로 수행하는 도메인 상태 비교), 인라인 `svc 0x80` 시스템 콜, 서드파티 TLS 스택,
   포커스된 적 없는 텍스트 필드 값은 ObjC 런타임 훅에 잡히지 않는다. `webview_debug_ios` 는 iOS 16.4 미만에서 `unsupported` 로 끝난다. `trust_eval_ios` 는 부착 뒤 첫
   인증 챌린지를 놓칠 수 있다 (completion 블록을 처음 볼 때 훅).
@@ -711,6 +719,13 @@ signals, files` 가 실린다.
 | `target.extra.process ({process}) 는 attach 모드 선택자 → spawn 모드는 패키지 {package} 기동` (로그) | spawn 모드에서 프로세스명 선택자 지정 | 정보. spawn 은 항상 `target.package` 를 기동하며 선택자는 attach 재부착에만 쓰인다 |
 | `프로세스명 중복 일치 ({names}) → target.extra.process 를 정확한 이름 또는 pid 로 지정` (오류) | fnmatch 가 여러 프로세스에 일치 | `target.extra.process` 를 정확히 지정 |
 | `앱 기동 대기 시간 초과 ({attach_timeout}초, 기기 측 20초 제한) → 패키지명·기기 상태 확인` (분리됨) | spawn 실패 (RoboLauncher 20초) | 패키지명 확인, attach 모드로 전환, 기기 재부팅 |
+| `이전 앱 기동 요청 처리 중 → 기동 완료 후 부착` (분리됨) | 앞선 spawn 요청이 기기에서 끝나기 전에(시간 초과·분리 뒤 포함) 다시 기동을 요청함 | 조치 불필요. 앞선 기동이 끝나면 앱을 재개하고 attach 모드로 자동 부착. `hooks.reconnect: false` 면 20초 뒤 `xraygun hooks restart --mode spawn` |
+| `앱 재개 시간 초과 ({attach_timeout}초) → 기기·frida-server 상태 확인` (분리됨) | spawn 모드에서 스크립트 적용 뒤, 또는 재연결 뒤 재개 요청에 응답 없음 | 재개를 다시 요청하고 attach 모드로 자동 재부착. 초기화 구간이 필요하면 `xraygun hooks restart --mode spawn` |
+| `기동 후 …, 재개 불가 (연결 끊김) → 재연결 시 재개, …`, `기동 후 …, 재개 응답 없음 (4초) → …`, `앱 기동 응답 유실 (연결 끊김) → 재연결 시 재개, …` (로그) | 앱을 일시 정지 상태로 기동하는 중 USB·frida-server 단절·지연 | 연결이 돌아오면 자동 재개 (`재연결 → 일시 정지 프로세스 재개 (pid {pid})`). 도구를 종료했거나 재연결되지 않으면 기기에서 앱 강제 종료 후 재실행 |
+| `기동 후 …, 재개 불가 → 일시 정지 프로세스 종료 (pid {pid})`, `재연결, 재개 불가 → 일시 정지 프로세스 종료 (pid {pid})` (로그) | 기기가 재개를 거절함 (권한·SELinux 등) | 앱은 종료됨. 함께 표시된 진단을 해결한 뒤 앱을 다시 실행하거나 `xraygun hooks restart --mode spawn` |
+| `후킹 서비스 종료 중 → 서버 재시작 후 재요청` (409) | 서버가 종료 신호를 받은 뒤의 부착·적용 요청, 또는 그때 처리 중이던 요청 | `xraygun serve` 로 서버를 다시 시작한 뒤 재요청 |
+| `후킹 세션 종료 응답 없음 → 분리 확인 없이 종료` (로그) | 도구를 종료할 때 기기가 세션 분리에 응답하지 않음 | 조치 불필요 (관측 기록은 저장됨). 다음 부착이 실패하면 frida-server 재시작 |
+| `…, 재개·종료 불가 → 앱이 멈춰 있으면 …`, `앱 기동·재개 응답 없음 (5초) → …`, `종료 전 앱 재개 미확인 → …` (오류 로그) | 기기가 재개를 거절하고 종료 요청도 실패, 도구 종료 뒤 5초 안에 앱 기동이 끝나지 않음, 연결이 끊긴 채 도구를 종료함 | 기기에서 앱 강제 종료 후 재실행 |
 | `앱 기동 실패 ({package}) → 패키지 설치 여부 확인` (오류) | 패키지 미설치 | 설치 확인 (`xraygun pull --list`) |
 | `계측 권한 거부 → frida-server root 실행·SELinux(--policy-softener) 확인` (오류) | 권한·SELinux | frida-server 를 root 로, 필요 시 `--policy-softener` 옵션 |
 | `frida 연결 끊김 (reason=…) → USB 연결·frida-server 상태 확인 후 자동 재접속 {n}/{max}` (분리됨) | USB·서버 단절 | 자동 재부착 대기. `재부착 {max}회 실패 → 수동 재시작 필요 (xraygun hooks attach)` 면 수동 부착 |

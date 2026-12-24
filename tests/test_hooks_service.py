@@ -26,7 +26,8 @@ from xraygun.hooks.bridges import BRIDGE_LOADED_TYPE, LOAD_BRIDGE_TYPE
 from xraygun.hooks.driver import FridaUnavailable
 from xraygun.hooks.service import HookCommandError, HookService, HookState, diagnose
 from xraygun.models import CheckItem, CheckSpec, Target
-from tests.fakes.hooks_fakes import (DEFAULT_PARAMS, DEFAULT_PID, FakeCrash, FakeEngineBridge, FakeFridaDriver, VirtualTime, frida_exc)
+from tests.fakes.hooks_fakes import (DEFAULT_PARAMS, DEFAULT_PID, FakeApplication, FakeCrash, FakeDevice, FakeEngineBridge, FakeFridaDriver, VirtualTime,
+                                     frida_exc)
 
 EMOJI = re.compile("[\U0001F300-\U0001FAFF☀-➿⭐⭕‼⁉™ℹ↔-↪⌚-⏿▪-◾]")
 POLITE = re.compile(r"[가-힣](합니다|습니다|입니다|세요|십시오)")
@@ -405,6 +406,20 @@ def test_reconnect_attempts_exhaust_then_reset_on_device(tmp_path):
         assert "기기 재연결 → 후킹 서비스 재시작" in h.logs() and h.svc.state == HookState.ERROR and h.svc._attempt == 0
         await h.vt.advance(3.5)                                  # frida-server 재기동 대기 3초 뒤 부착
         assert h.svc.state == HookState.ATTACHED and h.svc._attempt == 0
+        await h.stop()
+    run(main())
+
+
+def test_every_failed_reattach_uses_one_attempt(tmp_path):
+    """재부착 요청이 실패할 때마다 한 번만 센다: hooks.reconnect_max 만큼 요청한 뒤에 멈춘다."""
+    steps = [("attach", "ok"), ("attach", frida_exc("TransportError", "connection closed")), ("detach", "connection-terminated", None, 2.0)]
+
+    async def main() -> None:
+        h = await Harness(tmp_path, steps, cfg={"reconnect_delay": 1, "reconnect_max": 4}).start(1.0)
+        await h.vt.advance(200.0)
+        assert h.svc.state == HookState.ERROR and h.svc.diagnostic == "재부착 4회 실패 → 수동 재시작 필요 (xraygun hooks attach)"
+        assert len(h.drv.calls_named("attach")) == 1 + 4
+        assert [m for m in h.logs() if "재부착 시도" in m] == [f"앱 프로세스 재탐지 → 재부착 시도 {n}/4" for n in (1, 2, 3, 4)]
         await h.stop()
     run(main())
 
@@ -1374,7 +1389,7 @@ def test_run_last_scripts_load_after_observe_scripts_and_the_probe_gate(tmp_path
 
 
 def test_spawn_then_attach_failure_resumes_or_kills_the_suspended_app(tmp_path):
-    """M12: spawn 성공 뒤 attach 실패 → 일시 정지 앱 재개 (재개 실패면 종료), 진단은 부착 단계로."""
+    """M12: spawn 성공 뒤 attach 실패 → 일시 정지 앱 재개 (기기가 재개를 거절하면 종료), 진단은 부착 단계로."""
     async def main() -> None:
         h = await Harness(tmp_path, [("spawn", 4243), ("attach", frida_exc("TimedOutError", "timeout was reached"))],
                           cfg={"mode": "spawn", "reconnect": False}).start(1.0)
@@ -1388,7 +1403,7 @@ def test_spawn_then_attach_failure_resumes_or_kills_the_suspended_app(tmp_path):
 
         async def broken_resume(dev, pid):
             g.drv._record("resume", pid)
-            raise frida_exc("InvalidOperationError", "process is gone")
+            raise frida_exc("NotSupportedError", "unable to resume")
         g.drv.resume = broken_resume
         await g.start(1.0)
         await g.vt.advance(5.0)
@@ -2601,4 +2616,1782 @@ def test_stop_during_preparation_returns_before_loops_and_autostart_attach(tmp_p
         assert h.drv.calls_named("attach") == [] and h.drv.calls_named("get_usb_device") == [] and h.drv.calls_named("get_device") == []
         assert not h.svc._loops
         assert h.svc.state == HookState.IDLE and not h.svc._started
+    run(main())
+
+
+# ---------------------------------------------------------------------------- spawn: 앱을 일시 정지 상태로 남기지 않는다
+
+def _app_calls(h: Harness) -> list[str]:
+    return [c[0] for c in h.drv.calls if c[0] in ("spawn", "attach", "resume", "kill")]
+
+
+def _hold(drv: FakeFridaDriver, name: str, *, times: int = 1, exc: BaseException | None = None) -> tuple[asyncio.Event, asyncio.Event]:
+    """드라이버 메서드의 처음 times 번 호출을 붙잡는다 → (진입, 해제) 이벤트. exc 를 주면 풀린 뒤 그 예외로 끝난다."""
+    entered, release = asyncio.Event(), asyncio.Event()
+    real, left = getattr(drv, name), [times]
+
+    async def held(*args, **kw):
+        if left[0] > 0:
+            left[0] -= 1
+            entered.set()
+            await release.wait()
+            if exc is not None:
+                raise exc
+        return await real(*args, **kw)
+    setattr(drv, name, held)
+    return entered, release
+
+
+def _unhandled_errors():
+    """이 루프에서 회수되지 않은 예외를 모은다 → 지금까지의 목록을 돌려주는 코루틴 함수."""
+    import gc
+    errors: list[str] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _loop, ctx: errors.append(f"{ctx.get('message')}: {ctx.get('exception')!r}"))
+
+    async def collected() -> list[str]:
+        gc.collect()
+        await asyncio.sleep(0)
+        return errors
+    return collected
+
+
+def _slow_detach(h: Harness) -> None:
+    """실제 기기의 세션 분리는 시간이 걸린다: 가상 1초가 지나고, 그사이 진행 중이던 부착 요청이 끝난다."""
+    real_detach = h.drv.detach
+
+    async def detach(session):
+        await h.vt.advance(1.0)
+        await real_detach(session)
+    h.drv.detach = detach
+
+
+@pytest.mark.parametrize("stage", ["spawn", "attach", "create_script", "load", "resume"])
+def test_stop_while_spawning_never_leaves_the_app_suspended(tmp_path, stage):
+    """기동 요청·부착·스크립트 적용·재개 어느 단계에서 종료해도 stop() 이 돌아올 때 앱은 재개되어 있고, 강제 종료하지 않는다. 자동 부착을 중단한
+    결과가 회수되지 않은 예외(콘솔의 Traceback)로 남지 않는다."""
+    write_script(tmp_path, "cus", mode="custom", platforms="android")
+
+    async def main() -> None:
+        errors = _unhandled_errors()
+        h = Harness(tmp_path, [("spawn", 555)], cfg={"mode": "spawn"})
+        if stage == "spawn":
+            h.drv.spawn_gate = release = asyncio.Event()
+            ready = lambda: "spawn" in _app_calls(h)                                    # noqa: E731
+        else:
+            entered, release = _hold(h.drv, stage)
+            ready = entered.is_set
+        _slow_detach(h)
+        h.task = asyncio.get_running_loop().create_task(h.svc.run(h.bridge))
+        for _ in range(20):
+            if await h.vt.wait_real(ready, 0.05):
+                break
+            await h.vt.advance(0.25)
+        assert ready() and h.drv.suspended == (set() if stage == "spawn" else {555})
+        stopping = asyncio.get_running_loop().create_task(h.svc.stop())
+        if stage == "spawn":
+            await h.vt.settle()
+            assert not stopping.done()                                                  # 기기의 기동 결과를 기다린다
+            release.set()
+        await asyncio.wait_for(stopping, 5)
+        assert h.drv.suspended == set() and "kill" not in _app_calls(h) and h.svc.state == HookState.IDLE
+        assert h.logs("warn").count("기동 후 종료 요청 → 일시 정지 프로세스 재개 (pid 555)") == 1
+        names = [c[0] for c in h.drv.calls]
+        if "detach" in names:                                                           # 재개가 스크립트 해제·세션 분리보다 먼저
+            assert names.index("resume") < names.index("detach")
+        if stage == "spawn":
+            assert "attach" not in names                                                # 종료 중에는 늦게 기동된 앱에 부착하지 않는다
+        release.set()
+        await asyncio.wait_for(h.task, 5)
+        assert_wording(h.logs())
+        assert await errors() == []
+    run(main())
+
+
+def test_stop_does_not_wait_forever_for_a_spawn_that_never_answers(tmp_path, monkeypatch):
+    monkeypatch.setattr(SVC, "STOP_APP_TIMEOUT", 0.05)
+
+    async def main() -> None:
+        h = Harness(tmp_path, [("spawn", 555)], cfg={"mode": "spawn"})
+        h.drv.spawn_gate = asyncio.Event()
+        h.task = asyncio.get_running_loop().create_task(h.svc.run(h.bridge))
+        assert await h.vt.wait_real(lambda: "spawn" in _app_calls(h))
+        await asyncio.wait_for(h.stop(), 3)
+        assert "앱 기동·재개 응답 없음 (0초) → 앱이 멈춰 있으면 기기에서 강제 종료 후 재실행" in h.logs("error")
+        assert not h.svc._app_tasks and h.svc.state == HookState.IDLE
+    run(main())
+
+
+def test_stop_budget_for_the_app_fits_into_the_engine_limit():
+    from xraygun.engine import SERVICE_STOP_TIMEOUT
+    assert SVC.RELEASE_TIMEOUT < SVC.STOP_APP_TIMEOUT < SVC.STOP_SESSION_LIMIT < SERVICE_STOP_TIMEOUT - 1
+
+
+def test_app_spawned_after_the_wait_timed_out_is_resumed(tmp_path):
+    """attach_timeout 안에 기동 응답이 없으면 분리됨으로 바뀌지만, 기기가 늦게 기동을 마치면 그 앱을 재개한다."""
+    async def main() -> None:
+        h = Harness(tmp_path, [("spawn", 555)], cfg={"mode": "spawn", "attach_timeout": 0.05, "reconnect": False})
+        h.drv.spawn_gate = asyncio.Event()
+        h.task = asyncio.get_running_loop().create_task(h.svc.run(h.bridge))
+        assert await h.vt.wait_real(lambda: h.svc.state == HookState.DETACHED)
+        assert h.svc.detail.startswith("앱 기동 대기 시간 초과") and _app_calls(h) == ["spawn"]
+        h.drv.spawn_gate.set()
+        assert await h.vt.wait_real(lambda: "resume" in _app_calls(h)) and h.drv.suspended == set()
+        await h.vt.settle()
+        assert _app_calls(h) == ["spawn", "resume"] and "기동 대기 종료 뒤 기동 완료 → 일시 정지 프로세스 재개 (pid 555)" in h.logs("warn")
+        await h.stop()
+        # 늦은 응답이 오류(기동되지 않음)면 재개할 앱이 없다
+        g = Harness(tmp_path, [("spawn", frida_exc("TimedOutError", "timeout"))], cfg={"mode": "spawn", "attach_timeout": 0.05, "reconnect": False})
+        g.drv.spawn_gate = asyncio.Event()
+        g.task = asyncio.get_running_loop().create_task(g.svc.run(g.bridge))
+        assert await g.vt.wait_real(lambda: g.svc.state == HookState.DETACHED)
+        g.drv.spawn_gate.set()
+        assert await g.vt.wait_real(lambda: not g.svc._app_tasks) and _app_calls(g) == ["spawn"]
+        await g.stop()
+    run(main())
+
+
+@pytest.mark.parametrize("reason, resumed", [("connection-terminated", True), ("device-lost", True), ("process-replaced", True),
+                                             ("process-terminated", False)])
+def test_session_lost_while_scripts_load_resumes_the_app_at_once(tmp_path, reason, resumed):
+    """초기화 전 스크립트 적용 중 세션이 끊기면 resume_grace 를 기다리지 않고 재개한다. 앱 자체가 끝났으면 재개·종료를 요청하지 않는다."""
+    write_script(tmp_path, "cus", mode="custom", platforms="android")
+
+    async def main() -> None:
+        steps = [("spawn", 555), ("load", "cus", ("delay", 8.0)), ("detach", reason, None, 1.0)]
+        h = await Harness(tmp_path, steps, cfg={"mode": "spawn", "resume_grace": 10, "reconnect": False}).start(0.5)
+        assert h.svc.state == HookState.SPAWNED and h.drv.suspended == {555}
+        await h.vt.advance(1.0)
+        assert h.svc.state == HookState.DETACHED
+        assert _app_calls(h) == ["spawn", "attach"] + (["resume"] if resumed else [])
+        assert ("기동 후 세션 분리 → 일시 정지 프로세스 재개 (pid 555)" in h.logs("warn")) == resumed
+        await h.vt.advance(15.0)
+        assert h.svc.state == HookState.DETACHED and _app_calls(h).count("resume") == int(resumed)      # 뒤늦게 부착됨으로 바뀌지 않는다
+        assert not any(m.startswith("앱 재개: ") for m in h.logs())
+        await h.stop()
+        assert _app_calls(h).count("resume") == int(resumed) and "kill" not in _app_calls(h)
+    run(main())
+
+
+class _Link:
+    """기기 연결 대역: up=False 인 동안 재개·종료 요청이 전송 오류로 실패한다 (기기 쪽 앱 상태는 그대로)."""
+
+    def __init__(self, drv: FakeFridaDriver, *, up: bool = True, exc: tuple[str, str] = ("TransportError", "the connection is closed")) -> None:
+        self.drv, self.up, self.exc = drv, up, exc
+        for name in ("resume", "kill"):
+            setattr(drv, name, self._wrap(name, getattr(drv, name)))
+
+    def _wrap(self, name: str, real):
+        async def call(dev, pid):
+            if self.up:
+                return await real(dev, pid)
+            self.drv._record(name, pid)
+            raise frida_exc(*self.exc)
+        return call
+
+
+def _stuck(h: Harness) -> set[int]:
+    return {pid for _device, pid in h.svc._stuck_apps}
+
+
+async def _lost_while_loading(tmp_path: Path, *, cfg: dict | None = None, apps=((555,),), target: dict | None = None) -> tuple[Harness, _Link]:
+    """스크립트 적용 중 연결이 끊겨 재개 요청이 모두 실패한 상태 (앱은 정지, 연결도 아직 끊김)."""
+    write_script(tmp_path, "cus", mode="custom", platforms="android")
+    steps = [("spawn", 555), ("load", "cus", ("delay", 8.0)), ("load", "cus", "ok"), ("detach", "connection-terminated", None, 1.0)]
+    h = Harness(tmp_path, steps + [("apps", list(a)) for a in apps], cfg={"mode": "spawn", "reconnect_delay": 5, **(cfg or {})}, target=target)
+    link = _Link(h.drv, up=False)
+    await h.start(1.8)
+    assert h.drv.suspended == {555} and _stuck(h) == {555} and h.svc.state == HookState.DETACHED
+    return h, link
+
+
+def test_app_left_suspended_by_a_lost_connection_is_resumed_after_reconnect(tmp_path):
+    """연결이 끊겨 재개를 확인하지 못하면 종료를 요청하지 않고, 다음 연결에서 재개한 뒤 부착한다 (frida-server 는 접속이 끊겨도 앱을 정지 상태로
+    붙잡는다)."""
+    async def main() -> None:
+        h, link = await _lost_while_loading(tmp_path)
+        assert _app_calls(h) == ["spawn", "attach", "resume", "resume"]
+        assert "기동 후 세션 분리, 재개 불가 (연결 끊김) → 재연결 시 재개, 앱이 멈춰 있으면 기기에서 강제 종료 후 재실행 (pid 555)" in h.logs("error")
+        link.up = True
+        await h.vt.advance(20.0)
+        assert h.drv.suspended == set() and _app_calls(h)[4:] == ["resume", "attach"] and h.svc.state == HookState.ATTACHED
+        assert "재연결 → 일시 정지 프로세스 재개 (pid 555)" in h.logs("warn") and _stuck(h) == set()
+        assert h.script("cus").state == "loaded"
+        await h.stop()
+        assert_wording(h.logs())
+    run(main())
+
+
+def test_reconnect_does_not_attach_until_the_suspended_app_is_resumed(tmp_path):
+    """새 연결에서도 재개 요청이 실패하면 멈춘 앱에 부착하지 않고(관측 없는 '부착됨' 방지) 다음 연결에서 다시 재개한다."""
+    async def main() -> None:
+        h, link = await _lost_while_loading(tmp_path)
+        await h.vt.advance(6.0)                                                          # 재접속은 됐지만 재개 요청이 다시 실패
+        calls = _app_calls(h)
+        assert calls[:2] == ["spawn", "attach"] and len(calls) > 4 and set(calls[2:]) == {"resume"} and h.svc.state == HookState.DETACHED
+        assert h.svc._transition is None and _stuck(h) == {555}
+        link.up = True
+        await h.vt.advance(20.0)
+        assert _app_calls(h)[len(calls):] == ["resume", "attach"] and h.svc.state == HookState.ATTACHED and h.drv.suspended == set()
+        await h.stop()
+    run(main())
+
+
+def test_app_is_resumed_while_the_next_reconnect_is_still_far_away(tmp_path):
+    """재접속 간격은 60초까지 늘어난다: 연결이 돌아오면 재접속 차례를 기다리지 않고 앱을 재개하고, 부착은 재접속할 때 한다."""
+    async def main() -> None:
+        h, link = await _lost_while_loading(tmp_path, cfg={"reconnect_delay": 60})
+        await h.vt.advance(12.0)
+        assert h.drv.suspended == {555} and h.svc.state == HookState.DETACHED
+        link.up = True
+        await h.vt.advance(SVC.LEFTOVER_POLL_SECONDS + 0.5)
+        assert h.drv.suspended == set() and _stuck(h) == set() and h.svc.state == HookState.DETACHED and _app_calls(h).count("attach") == 1
+        await h.vt.advance(60.0)
+        assert h.svc.state == HookState.ATTACHED and h.svc.pid == 555 and h.logs("warn").count("재연결 → 일시 정지 프로세스 재개 (pid 555)") == 1
+        await h.stop()
+    run(main())
+
+
+@pytest.mark.parametrize("action", ["stop", "detach"])
+def test_stop_or_detach_after_the_link_is_back_resumes_the_app_without_waiting_for_reconnect(tmp_path, action):
+    async def main() -> None:
+        h, link = await _lost_while_loading(tmp_path)
+        link.up = True
+        if action == "detach":
+            await h.command("detach")
+            assert h.svc.state == HookState.IDLE and h.drv.suspended == set()
+        await h.stop()
+        assert h.drv.suspended == set() and _app_calls(h) == ["spawn", "attach", "resume", "resume", "resume"]
+        assert h.logs("warn").count("재연결 → 일시 정지 프로세스 재개 (pid 555)") == 1
+    run(main())
+
+
+def test_reconnect_does_not_kill_or_retry_an_app_that_is_no_longer_suspended(tmp_path):
+    async def main() -> None:
+        h = await Harness(tmp_path, []).start(1.0)
+        for exc in (frida_exc("ProcessNotFoundError", "unable to find process with pid 555"), frida_exc("InvalidArgumentError", "invalid PID")):
+            h.svc._stuck_apps = {(h.drv.device.id, 555)}
+
+            async def resume(dev, pid, exc=exc):
+                h.drv._record("resume", pid)
+                raise exc
+            h.drv.resume = resume
+            await h.svc._select_device()
+            await h.vt.settle()                                                          # 로그는 루프가 한 번 돈 뒤 브리지에 닿는다
+            assert _stuck(h) == set()
+        assert _app_calls(h) == ["attach", "resume", "resume"] and not any("일시 정지" in m for m in h.logs())
+        await h.stop()
+    run(main())
+
+
+def _lose_spawn_reply(h: Harness, pid: int = 555, *, gate: asyncio.Event | None = None) -> None:
+    """기기는 앱을 기동해 정지 상태로 두지만 응답이 오기 전에 연결이 끊긴다."""
+    async def spawn(dev, program, **aux):
+        h.drv._record("spawn", program, dict(aux))
+        h.drv.suspended.add(pid)
+        if gate is not None:
+            await gate.wait()
+        raise frida_exc("TransportError", "the connection is closed")
+    h.drv.spawn = spawn
+
+
+LOST_SPAWN_TEXT = "앱 기동 응답 유실 (연결 끊김) → 재연결 시 재개, 앱이 멈춰 있으면 기기에서 강제 종료 후 재실행"
+
+
+@pytest.mark.parametrize("path", ["reconnect", "waiting", "abandoned"])
+def test_app_whose_spawn_reply_was_lost_is_resumed_before_attaching(tmp_path, path):
+    """기동 응답을 받지 못하면 pid 를 모른다: 다시 연결해 찾은 앱을 부착 전에 재개한다 (멈춘 앱을 '부착됨' 으로 표시하지 않는다)."""
+    async def main() -> None:
+        steps = [("apps", []), ("apps", [555])] if path == "waiting" else [("apps", [555])]
+        cfg = {"mode": "spawn", "reconnect_delay": 5, **({"attach_timeout": 0.05} if path == "abandoned" else {})}
+        h = Harness(tmp_path, steps, cfg=cfg)
+        gate = asyncio.Event() if path == "abandoned" else None
+        _lose_spawn_reply(h, gate=gate)
+        if gate is None:
+            await h.start(1.0)
+        else:                                                                            # 기다리기를 그만둔 뒤에 연결이 끊긴다
+            h.task = asyncio.get_running_loop().create_task(h.svc.run(h.bridge))
+            assert await h.vt.wait_real(lambda: h.svc.state == HookState.DETACHED)
+            gate.set()
+            assert await h.vt.wait_real(lambda: not h.svc._app_tasks)
+            await h.vt.settle()
+            h.cfg.attach_timeout = 20
+        assert h.svc.state == HookState.DETACHED and h.drv.suspended == {555} and h.logs("warn").count(LOST_SPAWN_TEXT) == 1
+        await h.vt.advance(15.0)
+        assert h.svc.state == HookState.ATTACHED and h.drv.suspended == set() and _app_calls(h) == ["spawn", "resume", "attach"]
+        assert "재연결 → 일시 정지 프로세스 재개 (pid 555)" in h.logs("warn") and not h.svc._lost_spawns
+        await h.stop()
+        assert_wording(h.logs())
+    run(main())
+
+
+def test_app_that_appears_between_the_device_lookup_and_the_attach_is_resumed_first(tmp_path):
+    """기기를 선택할 때는 없던 앱이 부착할 앱을 찾을 때 나타나면(기기가 기동을 늦게 마침), 멈춘 앱에 부착하지 않고 먼저 재개한다."""
+    async def main() -> None:
+        h = Harness(tmp_path, [("apps", []), ("apps", [555])], cfg={"mode": "spawn", "reconnect_delay": 1})
+        _lose_spawn_reply(h)
+        await h.start(0.5)
+        assert h.drv.suspended == {555} and h.drv.calls_named("enumerate_applications") == []
+        await h.vt.advance(2.0)                                                          # 재접속: 남은 앱 확인 → 앱 없음, 부착할 앱 찾기 → 555
+        assert h.svc.state == HookState.ATTACHED and h.drv.suspended == set() and _app_calls(h) == ["spawn", "resume", "attach"]
+        await h.stop()
+    run(main())
+
+
+def test_app_whose_spawn_reply_was_lost_is_resumed_at_stop_and_other_apps_are_left_alone(tmp_path):
+    async def main() -> None:
+        h = Harness(tmp_path, [("apps", [555])], cfg={"mode": "spawn", "reconnect": False})
+        _lose_spawn_reply(h)
+        await h.start(1.0)
+        assert h.drv.suspended == {555}
+        await h.stop()
+        assert h.drv.suspended == set() and _app_calls(h) == ["spawn", "resume"]
+        # 찾은 앱이 frida 가 기동한 것이 아니면(사용자가 다시 실행) 재개할 것이 없으므로 종료 없이 그대로 부착한다
+        g = Harness(tmp_path, [("apps", [777])], cfg={"mode": "spawn", "reconnect_delay": 5})
+        _lose_spawn_reply(g)
+        _Link(g.drv, up=False, exc=("InvalidArgumentError", "invalid PID"))
+        await g.start(1.0)
+        await g.vt.advance(10.0)
+        assert g.svc.state == HookState.ATTACHED and g.svc.pid == 777 and "kill" not in _app_calls(g)
+        assert [c for c in _app_calls(g) if c != "resume"] == ["spawn", "attach"] and not any("일시 정지 프로세스 재개" in m for m in g.logs())
+        await g.stop()
+    run(main())
+
+
+def _replug(h: Harness) -> None:
+    """USB 재연결: 이전 Device 객체에 보내는 요청은 계속 실패하고, 새로 찾은 객체만 동작한다 (실제 frida 와 같음)."""
+    old, h.drv.device = h.drv.device, FakeDevice()
+
+    def wrap(name: str, real):
+        async def call(dev, *args, **kw):
+            if dev is old:
+                h.drv._record(name, "device is gone")
+                raise frida_exc("InvalidOperationError", "device is gone")
+            return await real(dev, *args, **kw)
+        return call
+    for name in ("resume", "kill", "enumerate_applications", "get_process"):
+        setattr(h.drv, name, wrap(name, getattr(h.drv, name)))
+
+
+@pytest.mark.parametrize("action, left", [("stop", "pid"), ("stop", "lost-spawn"), ("stop", "loading"), ("detach", "pid"), ("detach", "lost-spawn")])
+def test_app_is_resumed_through_the_new_device_after_a_usb_replug(tmp_path, action, left):
+    """USB 를 다시 꽂으면 이전 Device 객체는 되살아나지 않는다: 재접속 전에 종료·분리하면 기기를 새로 찾아 재개한다."""
+    write_script(tmp_path, "cus", mode="custom", platforms="android")
+
+    async def main() -> None:
+        if left == "pid":
+            h, link = await _lost_while_loading(tmp_path)
+            link.up = True
+        else:
+            h = Harness(tmp_path, [("spawn", 555), ("load", "cus", ("delay", 8.0)), ("apps", [555])], cfg={"mode": "spawn", "reconnect_delay": 5})
+            if left == "lost-spawn":
+                _lose_spawn_reply(h)
+            await h.start(1.0)
+        assert h.drv.suspended == {555}
+        _replug(h)
+        if action == "detach":
+            await h.command("detach")
+            assert h.svc.state == HookState.IDLE and h.drv.suspended == set()
+        await h.stop()
+        assert h.drv.suspended == set() and "kill" not in _app_calls(h) and not any("재개 미확인" in m for m in h.logs())
+    run(main())
+
+
+@pytest.mark.parametrize("left", ["pid", "lost-spawn"])
+def test_app_left_on_one_phone_is_not_forgotten_while_another_phone_is_connected(tmp_path, left):
+    """연결이 끊긴 사이 연결된 다른 휴대폰의 답(그 pid 없음)으로는 남은 앱을 지우지 않고, 앱을 기동한 휴대폰이 돌아왔을 때 재개한 뒤 부착한다."""
+    async def main() -> None:
+        if left == "pid":
+            h, link = await _lost_while_loading(tmp_path, target={"device": None})
+            link.up = True
+        else:
+            h = Harness(tmp_path, [], cfg={"mode": "spawn", "reconnect_delay": 5}, target={"device": None})
+            _lose_spawn_reply(h)
+            await h.start(1.0)
+        first, other = h.drv.device, FakeDevice(id="OTHER", name="다른 기기")
+        real_resume, asked = h.drv.resume, []
+
+        def gone(dev):                                                       # 뽑힌 휴대폰의 기기 객체는 응답하지 않는다
+            if dev is first and h.drv.device is other:
+                raise frida_exc("InvalidOperationError", "device is gone")
+
+        async def apps(dev, identifiers=None, scope=None):
+            gone(dev)
+            return [FakeApplication("com.example.app", "Example", 0 if dev is other else 555)]
+
+        async def resume(dev, pid):
+            gone(dev)
+            asked.append((dev.id, pid))
+            if dev is other:
+                raise frida_exc("InvalidArgumentError", "invalid PID")
+            await real_resume(dev, pid)
+        h.drv.enumerate_applications, h.drv.resume = apps, resume
+        h.drv.device = other
+        await h.vt.advance(SVC.SPAWN_SETTLE_SECONDS + 10.0)
+        assert h.svc.state == HookState.WAITING and h.svc.device_info["id"] == "OTHER" and h.svc._leftover() == {first.id}
+        assert set(asked) == ({("OTHER", 555)} if left == "pid" else set())
+        asked.clear()
+        h.drv.fire_lost()
+        h.drv.device = first
+        await h.vt.advance(30.0)
+        assert h.svc.state == HookState.ATTACHED and h.svc.pid == 555 and h.drv.suspended == set() and asked == [(first.id, 555)]
+        await h.stop()
+    run(main())
+
+
+@pytest.mark.parametrize("left", ["pid", "lost-spawn"])
+@pytest.mark.parametrize("action", ["reconnect", "detach", "stop"])
+def test_app_is_resumed_when_its_phone_returns_under_another_id(tmp_path, action, left):
+    """USB 를 뽑고 무선 adb 로 다시 연결하면 같은 휴대폰의 id 가 시리얼에서 주소로 바뀐다: 그래도 재개한 뒤 부착한다."""
+    async def main() -> None:
+        if left == "pid":
+            h, link = await _lost_while_loading(tmp_path, target={"device": None})
+            link.up = True
+        else:
+            h = Harness(tmp_path, [("apps", [555])], cfg={"mode": "spawn", "reconnect_delay": 5}, target={"device": None})
+            _lose_spawn_reply(h)
+            await h.start(1.0)
+        assert h.drv.suspended == {555}
+        _replug(h)
+        h.drv.device.id = "192.168.0.10:5555"
+
+        async def by_id(device_id, timeout):
+            raise frida_exc("InvalidArgumentError", "device not found")
+        h.drv.get_device = by_id
+        if action == "reconnect":
+            await h.vt.advance(20.0)
+            assert h.svc.state == HookState.ATTACHED and h.svc.pid == 555
+        elif action == "detach":
+            await h.command("detach")
+        else:
+            await h.stop()
+        assert h.drv.suspended == set() and _stuck(h) == set() and _app_calls(h).count("kill") == 0
+        assert h.logs("warn").count("재연결 → 일시 정지 프로세스 재개 (pid 555)") == 1
+        await h.stop()
+    run(main())
+
+
+def test_refusal_from_another_phone_neither_kills_nor_forgets_the_app(tmp_path):
+    async def main() -> None:
+        h = await Harness(tmp_path, []).start(1.0)
+        h.svc._stuck_apps = {("FIRST", 555)}
+        asked: list[str] = []
+
+        async def refuse(dev, pid):
+            asked.append(dev.id)
+            raise frida_exc("PermissionDeniedError", "denied")
+        h.drv.resume = refuse
+        await h.svc._resume_leftover(h.drv.device, 1.0)
+        assert asked == [h.drv.device.id] and h.svc._stuck_apps == {("FIRST", 555)} and "kill" not in _app_calls(h)
+        h.svc._stuck_apps = set()
+        await h.stop()
+    run(main())
+
+
+def test_app_is_resumed_on_its_own_phone_while_waiting_for_the_app_on_another(tmp_path):
+    """다른 휴대폰에서 앱 실행을 기다리는 동안 처음 휴대폰이 다시 연결되면, 부착 대상은 그대로 두고 그 휴대폰의 앱을 재개한다."""
+    async def main() -> None:
+        h, link = await _lost_while_loading(tmp_path, target={"device": None})
+        first, other = h.drv.device, FakeDevice(id="OTHER", name="다른 기기")
+        connected, real_resume = {other.id: other}, h.drv.resume
+
+        async def by_id(device_id, timeout):
+            if device_id not in connected:
+                raise frida_exc("InvalidArgumentError", "device not found")
+            return connected[device_id]
+
+        async def apps(dev, identifiers=None, scope=None):
+            return [FakeApplication("com.example.app", "Example", 0 if dev is other else 555)]
+
+        async def resume(dev, pid):
+            if dev is other:
+                raise frida_exc("InvalidArgumentError", "invalid PID")
+            await real_resume(dev, pid)
+        h.drv.get_device, h.drv.enumerate_applications, h.drv.resume = by_id, apps, resume
+        h.drv.device, link.up = other, True
+        await h.vt.advance(12.0)
+        assert h.svc.state == HookState.WAITING and h.drv.suspended == {555}
+        connected[first.id] = first
+        await h.vt.advance(SVC.LEFTOVER_POLL_SECONDS + 0.5)
+        assert h.svc.state == HookState.WAITING and h.svc.device_info["id"] == "OTHER" and h.drv.suspended == set() and _stuck(h) == set()
+        await h.stop()
+    run(main())
+
+
+@pytest.mark.parametrize("earlier", [False, True], ids=["started-by-hand", "spawned-earlier"])
+def test_lost_spawn_reply_of_one_phone_survives_a_spawn_on_another_phone(tmp_path, earlier):
+    """기동 응답을 잃은 뒤 다른 휴대폰에서 새로 기동해도, 처음 휴대폰의 앱을 기억하고 다른 휴대폰의 앱과 섞지 않는다. 다시 연결되면 재개한다.
+    다른 휴대폰에서 실행 중이던 앱(600)이 전에 frida 로 기동한 것이면 재개 요청이 효과 없이 성공하지만, 그 답으로도 지우지 않는다."""
+    async def main() -> None:
+        h = Harness(tmp_path, [("spawn", 700)], cfg={"mode": "spawn", "reconnect": False}, target={"device": None})
+        first, other = h.drv.device, FakeDevice(id="OTHER", name="다른 기기")
+        connected, pids, asked = {first.id: first}, {first.id: 555, other.id: 600}, []
+        fake_spawn, real_resume = h.drv.spawn, h.drv.resume
+
+        async def real_spawn(dev, program, **aux):
+            pids[dev.id] = await fake_spawn(dev, program, **aux)
+            return pids[dev.id]
+
+        async def by_id(device_id, timeout):
+            if device_id not in connected:
+                raise frida_exc("InvalidArgumentError", "device not found")
+            return connected[device_id]
+
+        async def apps(dev, identifiers=None, scope=None):
+            return [FakeApplication("com.example.app", "Example", pids[dev.id])]
+
+        async def resume(dev, pid):
+            asked.append((dev.id, pid))
+            if pid not in h.drv.suspended and not earlier:
+                raise frida_exc("InvalidArgumentError", "invalid PID")
+            await real_resume(dev, pid)
+        h.drv.get_device, h.drv.enumerate_applications, h.drv.resume = by_id, apps, resume
+        _lose_spawn_reply(h)
+        await h.start(1.0)
+        h.drv.fire_lost()
+        connected.clear()
+        h.drv.device, h.drv.spawn = other, real_spawn
+        assert (await h.command("attach", mode="spawn"))["pid"] == 700
+        await h.vt.advance(SVC.LEFTOVER_POLL_SECONDS * 3)
+        assert h.svc.state == HookState.ATTACHED and h.drv.suspended == {555} and asked == [(other.id, 600), (other.id, 700)]
+        connected[first.id] = first
+        await h.vt.advance(SVC.LEFTOVER_POLL_SECONDS + 1.0)
+        assert h.svc.state == HookState.ATTACHED and h.svc.pid == 700 and h.drv.suspended == set() and asked[2:] == [(first.id, 555)]
+        await h.stop()
+    run(main())
+
+
+class _Phones:
+    """휴대폰 여러 대: 연결된 기기만 id 로 찾을 수 있고, 뽑힌 기기의 요청은 실패하며, 기동하지 않은 pid 의 재개는 거절된다."""
+
+    def __init__(self, h: Harness, apps: dict[str, int], *, connected: list[str]) -> None:
+        self.h, self.pids, self.asked = h, dict(apps), []
+        self.devices = {name: FakeDevice(id=name, name=name) for name in apps}
+        self.connected = list(connected)
+        self.suspended = {name: set() for name in apps}
+        self.spawned = {name: set() for name in apps}
+        drv = h.drv
+        drv.get_device, drv.enumerate_devices, drv.enumerate_applications = self.by_id, self.listed, self.apps
+        drv.resume, drv.spawn = self.resume, self.spawn
+        self.lose: set[str] = set()                                           # 기동 응답이 유실되는 기기
+        drv.device = self.devices[self.connected[0]]
+
+    def check(self, dev) -> None:
+        if dev.id not in self.connected:
+            raise frida_exc("InvalidOperationError", "device is gone")
+
+    async def by_id(self, device_id, timeout):
+        if device_id not in self.connected:
+            raise frida_exc("InvalidArgumentError", "device not found")
+        return self.devices[device_id]
+
+    async def listed(self):
+        return [self.devices[name] for name in self.connected]
+
+    async def apps(self, dev, identifiers=None, scope=None):
+        self.check(dev)
+        return [FakeApplication("com.example.app", "Example", self.pids[dev.id])]
+
+    async def spawn(self, dev, program, **aux):
+        self.check(dev)
+        self.h.drv._record("spawn", dev.id)
+        self.pids[dev.id] = pid = max(self.pids.values()) + 1
+        self.suspended[dev.id] = {pid}                                        # 이전 앱은 기기가 종료한다
+        self.spawned[dev.id].add(pid)
+        if dev.id in self.lose:
+            raise frida_exc("TransportError", "the connection is closed")
+        return pid
+
+    async def resume(self, dev, pid):
+        self.asked.append((dev.id, pid))
+        self.check(dev)
+        if pid not in self.spawned[dev.id]:
+            raise frida_exc("InvalidArgumentError", "invalid PID")
+        self.suspended[dev.id].discard(pid)
+
+    def plug(self, *names: str) -> None:
+        self.connected = list(names)
+        if names:
+            self.h.drv.device = self.devices[names[0]]
+
+
+@pytest.mark.parametrize("left", ["pid", "lost-spawn"])
+def test_stop_keeps_looking_for_the_phone_of_the_app_while_another_one_answers(tmp_path, left):
+    """종료를 기다리는 동안 앱을 기동한 휴대폰이 돌아오면, 그사이 다른 휴대폰이 대신 찾아졌더라도 그 앱을 재개한다."""
+    async def main() -> None:
+        h = Harness(tmp_path, [], cfg={"mode": "spawn", "reconnect": False}, target={"device": None})
+        phones = _Phones(h, {"FIRST": 100, "OTHER": 200}, connected=["FIRST"])
+        phones.lose = {"FIRST"}
+        await h.start(1.0)
+        pid = phones.pids["FIRST"]
+        assert phones.suspended["FIRST"] == {pid} and set(h.svc._lost_spawns) == {"FIRST"}
+        if left == "pid":
+            h.svc._lost_spawns, h.svc._stuck_apps = {}, {("FIRST", pid)}
+        phones.plug("OTHER")
+        stop = asyncio.create_task(h.svc.stop())
+        assert await h.vt.wait_real(lambda: len([a for a in phones.asked if a[0] == "OTHER"]) >= 3)
+        phones.plug("OTHER", "FIRST")
+        await stop
+        assert phones.suspended["FIRST"] == set() and phones.asked[-1] == ("FIRST", pid) and not h.svc._leftover()
+        assert not any("미확인" in m for m in h.logs())
+        await h.stop()
+    run(main())
+
+
+@pytest.mark.parametrize(("left", "fault"), [("pid", "refused"), ("lost-spawn", "refused"), ("lost-spawn", "timed-out"), ("lost-spawn", "silent")])
+def test_app_left_on_one_phone_does_not_stop_the_attach_on_another(tmp_path, left, fault):
+    """다른 휴대폰의 앱을 찾는 요청일 뿐이므로, 이 휴대폰이 재개를 거절하거나 앱 목록을 주지 않아도 부착은 계속하고 남은 앱은 기억한다."""
+    async def main() -> None:
+        h = Harness(tmp_path, [], cfg={"mode": "spawn", "reconnect": False}, target={"device": None})
+        phones = _Phones(h, {"FIRST": 100, "OTHER": 200}, connected=["FIRST"])
+        phones.lose = {"FIRST"}
+        await h.start(1.0)
+        pid = phones.pids["FIRST"]
+        if left == "pid":
+            h.svc._lost_spawns, h.svc._stuck_apps = {}, {("FIRST", pid)}
+        phones.plug("OTHER")
+        name = "resume" if left == "pid" else "enumerate_applications"
+        real = getattr(h.drv, name)
+
+        async def faulty(dev, *args, **kw):
+            if dev.id == "OTHER" and (left != "pid" or args[0] == pid):
+                if fault == "silent":
+                    await asyncio.Event().wait()
+                raise frida_exc("PermissionDeniedError" if fault == "refused" else "TimedOutError", "no")
+            return await real(dev, *args, **kw)
+        setattr(h.drv, name, faulty)
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(SVC, "RELEASE_TIMEOUT", 0.05)
+            res = await asyncio.wait_for(h.command("attach", mode="spawn"), 10)
+        assert res["state"] == "attached" and h.svc.device_info["id"] == "OTHER" and phones.suspended["OTHER"] == set()
+        assert h.svc._leftover() == {"FIRST"} and phones.suspended["FIRST"] == {pid} and "kill" not in _app_calls(h)
+        setattr(h.drv, name, real)
+        phones.plug("OTHER", "FIRST")
+        await h.vt.advance(SVC.LEFTOVER_POLL_SECONDS + 1.0)
+        assert not h.svc._leftover() and phones.suspended["FIRST"] == set() and h.svc.state == HookState.ATTACHED
+        await h.stop()
+    run(main())
+
+
+@pytest.mark.parametrize("left", ["pid", "lost-spawn"])
+def test_phone_back_under_another_id_is_not_attached_until_it_answers_the_resume(tmp_path, left):
+    """같은 휴대폰이 다른 id 로 돌아왔는데 재개 요청에 답하지 않으면 멈춘 앱에 부착하지 않는다 (관측 없는 '부착됨' 방지)."""
+    async def main() -> None:
+        h = Harness(tmp_path, [], cfg={"mode": "spawn", "reconnect_delay": 1}, target={"device": None})
+        phones = _Phones(h, {"FIRST": 100, "192.168.0.10:5555": 100}, connected=["FIRST"])
+        phones.lose = {"FIRST"}
+        await h.start(0.5)
+        pid, wifi = phones.pids["FIRST"], "192.168.0.10:5555"
+        assert phones.suspended["FIRST"] == {pid}
+        if left == "pid":
+            h.svc._lost_spawns, h.svc._stuck_apps = {}, {("FIRST", pid)}
+        for of in (phones.pids, phones.suspended, phones.spawned):
+            of[wifi] = of["FIRST"]
+        real_resume, asked = h.drv.resume, []
+
+        async def unanswered(dev, pid):
+            asked.append(dev.id)
+            raise frida_exc("TimedOutError", "timeout")
+        h.drv.resume = unanswered
+        phones.plug(wifi)
+        await h.vt.advance(30.0)
+        assert wifi in asked and h.svc.state == HookState.DETACHED and "attach" not in _app_calls(h) and phones.suspended[wifi] == {pid}
+        h.drv.resume = real_resume
+        await h.vt.advance(65.0)
+        assert h.svc.state == HookState.ATTACHED and h.svc.pid == pid and phones.suspended[wifi] == set()
+        await h.stop()
+    run(main())
+
+
+@pytest.mark.parametrize("stage", ["no-reply", "loading"])
+def test_app_being_spawned_on_one_phone_is_not_taken_for_the_app_left_on_another(tmp_path, stage):
+    """처음 휴대폰의 앱을 찾는 요청이 진행 중일 때 다른 휴대폰에서 기동하면, 앱 목록에 보인 그 앱(기동 응답 전, 스크립트 적용 중)을 스크립트 적용 전에
+    재개하지 않는다."""
+    write_script(tmp_path, "cus", mode="custom", platforms="android")
+
+    async def main() -> None:
+        h = Harness(tmp_path, [], cfg={"mode": "spawn", "reconnect": False}, target={"device": None})
+        phones = _Phones(h, {"FIRST": 100, "OTHER": 200}, connected=["FIRST"])
+        phones.lose = {"FIRST"}
+        await h.start(1.0)
+        phones.plug("OTHER")
+        replied, real_spawn = asyncio.Event(), h.drv.spawn
+
+        async def spawn(dev, program, **aux):
+            pid = await real_spawn(dev, program, **aux)                       # 앱은 이미 목록에 보이지만 응답은 아직 오지 않음
+            await replied.wait()
+            return pid
+        if stage == "no-reply":
+            h.drv.spawn = spawn
+        else:
+            _loading, replied = _hold(h.drv, "load")
+        looked, found = _hold(h.drv, "get_device")
+        await h.vt.advance(SVC.LEFTOVER_POLL_SECONDS)
+        assert looked.is_set()                                                # 처음 휴대폰을 찾는 중
+        attach = asyncio.create_task(h.svc.command("attach", mode="spawn"))
+        await h.vt.advance(1.0)
+        new = phones.pids["OTHER"]
+        assert phones.suspended["OTHER"] == {new} and h.svc._spawning == (["OTHER"] if stage == "no-reply" else [])
+        found.set()
+        await h.vt.advance(1.0)
+        assert phones.suspended["OTHER"] == {new} and ("OTHER", new) not in phones.asked
+        replied.set()
+        await h.vt.advance(1.0)
+        assert (await attach)["pid"] == new and phones.suspended["OTHER"] == set() and h.svc._spawning == []
+        assert set(h.svc._lost_spawns) == {"FIRST"}
+        phones.plug("FIRST")
+        await h.stop()
+        assert phones.suspended["FIRST"] == set()
+    run(main())
+
+
+def test_stop_during_a_spawn_on_one_phone_still_resumes_the_app_left_on_another(tmp_path, monkeypatch):
+    """다른 휴대폰의 기동이 끝나지 않은 채 종료해도, 처음 휴대폰이 연결되어 있으면 그 휴대폰에 남은 앱은 재개한다."""
+    monkeypatch.setattr(SVC, "STOP_APP_TIMEOUT", 1.5)
+
+    async def main() -> None:
+        h = Harness(tmp_path, [], cfg={"mode": "spawn", "reconnect": False}, target={"device": None})
+        phones = _Phones(h, {"FIRST": 100, "OTHER": 200}, connected=["FIRST"])
+        phones.lose = {"FIRST"}
+        await h.start(1.0)
+        phones.plug("OTHER")
+
+        async def never(dev, program, **aux):
+            await asyncio.Event().wait()
+        h.drv.spawn = never
+        attach = asyncio.create_task(h.svc.command("attach", mode="spawn"))
+        await h.vt.advance(1.0)
+        assert h.svc._spawning == ["OTHER"] and phones.suspended["FIRST"]
+        phones.plug("FIRST", "OTHER")
+        await h.stop()
+        assert phones.suspended["FIRST"] == set()
+        await asyncio.gather(attach, return_exceptions=True)
+    run(main())
+
+
+@pytest.mark.parametrize("back", [["OTHER", "FIRST"], ["FIRST", "OTHER"]], ids=["last-first", "first-first"])
+def test_apps_whose_spawn_reply_was_lost_on_two_phones_are_both_resumed(tmp_path, back):
+    async def main() -> None:
+        h = Harness(tmp_path, [], cfg={"mode": "spawn", "reconnect": False}, target={"device": None})
+        phones = _Phones(h, {"FIRST": 100, "OTHER": 200}, connected=["FIRST"])
+        phones.lose = {"FIRST", "OTHER"}
+        await h.start(1.0)
+        phones.plug("OTHER")
+        assert (await h.command("attach", mode="spawn"))["state"] == "detached"
+        assert set(h.svc._lost_spawns) == {"FIRST", "OTHER"} and all(phones.suspended.values())
+        phones.plug()
+        await h.vt.advance(SVC.LEFTOVER_POLL_SECONDS * 2)
+        for name in back:
+            phones.plug(name)
+            await h.vt.advance(SVC.LEFTOVER_POLL_SECONDS * 2)
+            assert phones.suspended[name] == set()
+        assert not h.svc._leftover() and h.logs("warn").count(LOST_SPAWN_TEXT) == 2 and "kill" not in _app_calls(h)
+        assert sorted(m for m in h.logs() if "재개 (pid" in m) == [f"재연결 → 일시 정지 프로세스 재개 (pid {pid})" for pid in sorted(phones.pids.values())]
+        await h.stop()
+    run(main())
+
+
+def test_app_resumed_before_is_not_taken_for_the_app_of_the_next_lost_spawn(tmp_path):
+    """기동 응답을 두 번 잃으면, 두 번째 기동이 끝나기 전 앱 목록에 보이는 이전 앱(이미 재개함)이 아니라 새로 기동한 앱을 재개해야 끝난다."""
+    async def main() -> None:
+        h = Harness(tmp_path, [], cfg={"mode": "spawn", "reconnect": False}, target={"device": None})
+        phones = _Phones(h, {"FIRST": 100}, connected=["FIRST"])
+        phones.lose = {"FIRST"}
+        await h.start(1.0)
+        await h.vt.advance(SVC.LEFTOVER_POLL_SECONDS + 0.5)
+        assert phones.suspended["FIRST"] == set() and not h.svc._leftover() and phones.asked == [("FIRST", 101)]
+        real_apps, finished = h.drv.enumerate_applications, []
+
+        async def apps(dev, identifiers=None, scope=None):
+            return await real_apps(dev) if finished else [FakeApplication("com.example.app", "Example", 101)]
+        h.drv.enumerate_applications = apps
+        await h.command("attach", mode="spawn")
+        await h.vt.advance(SVC.LEFTOVER_POLL_SECONDS + 0.5)
+        assert phones.suspended["FIRST"] == {102} and h.svc._leftover() == {"FIRST"} and phones.asked == [("FIRST", 101)]
+        finished.append(True)
+        await h.vt.advance(SVC.LEFTOVER_POLL_SECONDS)
+        assert phones.suspended["FIRST"] == set() and not h.svc._leftover() and phones.asked[1:] == [("FIRST", 102)]
+        await h.stop()
+    run(main())
+
+
+def test_late_answer_for_an_earlier_app_does_not_forget_the_app_of_a_newer_lost_spawn(tmp_path):
+    """먼저 보낸 재개의 응답이 늦게 오는 사이 같은 휴대폰에서 기동 응답을 또 잃음: 늦은 응답으로 새 기록을 지우지 않고, 재개는 앱마다 한 번만 알린다."""
+    async def main() -> None:
+        h = Harness(tmp_path, [], cfg={"mode": "spawn", "reconnect": False}, target={"device": None})
+        phones = _Phones(h, {"FIRST": 100}, connected=["FIRST"])
+        phones.lose = {"FIRST"}
+        await h.start(1.0)
+        real_resume, held, answer = h.drv.resume, [], asyncio.Event()
+
+        async def resume(dev, pid):
+            await real_resume(dev, pid)
+            if not held:                                                      # 첫 요청의 응답만 늦다
+                held.append(pid)
+                await answer.wait()
+        h.drv.resume = resume
+        await h.vt.advance(SVC.LEFTOVER_POLL_SECONDS + 0.5)
+        assert held == [101]
+        await h.command("attach", mode="spawn")
+        assert phones.suspended["FIRST"] == {102} and h.svc._leftover() == {"FIRST"}
+        answer.set()
+        await h.vt.advance(0.5)
+        assert h.svc._leftover() == {"FIRST"}
+        await h.vt.advance(SVC.LEFTOVER_POLL_SECONDS)
+        assert phones.suspended["FIRST"] == set() and not h.svc._leftover()
+        assert [m for m in h.logs() if "재개 (pid" in m] == [f"재연결 → 일시 정지 프로세스 재개 (pid {pid})" for pid in (101, 102)]
+        await h.stop()
+    run(main())
+
+
+def test_app_left_on_a_slow_phone_is_resumed_without_a_reconnect(tmp_path, monkeypatch):
+    """앱 목록 응답이 재개 제한(4초)보다 느린 기기: 재접속하지 않는 상태의 확인도 attach_timeout 까지 기다려 재개한다."""
+    monkeypatch.setattr(SVC, "RELEASE_TIMEOUT", 0.02)
+
+    async def main() -> None:
+        h = Harness(tmp_path, [], cfg={"mode": "spawn", "reconnect": False}, target={"device": None})
+        phones = _Phones(h, {"FIRST": 100}, connected=["FIRST"])
+        phones.lose, real_apps = {"FIRST"}, h.drv.enumerate_applications
+        await h.start(1.0)
+
+        async def apps(dev, identifiers=None, scope=None):
+            await asyncio.sleep(0.1)
+            return await real_apps(dev)
+        h.drv.enumerate_applications = apps
+        await h.vt.advance(SVC.LEFTOVER_POLL_SECONDS + 0.5)
+        assert await h.vt.wait_real(lambda: not h.svc._leftover()) and phones.suspended["FIRST"] == set()
+        await h.stop()
+    run(main())
+
+
+def test_resume_is_logged_again_when_a_restarted_phone_reuses_the_pid(tmp_path):
+    """휴대폰을 다시 시작하면 전에 재개한 앱과 같은 pid 로 기동할 수 있다: 이때도 재개를 알린다."""
+    async def main() -> None:
+        h = Harness(tmp_path, [], cfg={"mode": "spawn", "reconnect": False}, target={"device": None})
+        phones = _Phones(h, {"FIRST": 100}, connected=["FIRST"])
+        await h.start(1.0)
+        assert h.svc.state == HookState.ATTACHED and phones.asked == [("FIRST", 101)]
+        await h.command("detach")
+        phones.pids["FIRST"], real_resume = 100, h.drv.resume
+
+        async def closed(dev, pid):                                     # 재개 요청이 끊긴 연결에서 실패하고, 다시 연결되면 성공한다
+            raise frida_exc("TransportError", "the connection is closed")
+        h.drv.resume = closed
+        await h.command("attach", mode="spawn")
+        assert phones.suspended["FIRST"] == {101} and _stuck(h) == {101}
+        h.drv.resume = real_resume
+        await h.vt.advance(SVC.LEFTOVER_POLL_SECONDS + 0.5)
+        assert phones.suspended["FIRST"] == set() and h.logs("warn").count("재연결 → 일시 정지 프로세스 재개 (pid 101)") == 1
+        await h.stop()
+    run(main())
+
+
+@pytest.mark.parametrize("first", ["attached", "attach-failed"])
+def test_app_resumed_earlier_on_the_same_phone_is_not_taken_for_the_app_of_a_lost_spawn(tmp_path, first):
+    """휴대폰을 바꿔 쓰다 처음 휴대폰에서 기동 응답을 잃음: 앱 목록에 아직 보이는, 처음에 재개한 앱을 다시 재개하고 끝내지 않는다."""
+    async def main() -> None:
+        h = Harness(tmp_path, [], cfg={"mode": "spawn", "reconnect": False}, target={"device": None})
+        phones = _Phones(h, {"FIRST": 100, "OTHER": 200}, connected=["FIRST"])
+        real_attach = h.drv.attach
+
+        async def refused(dev, pid):
+            raise frida_exc("PermissionDeniedError", "unable to access process")
+        if first == "attach-failed":
+            h.drv.attach = refused
+        await h.start(1.0)
+        h.drv.attach, old = real_attach, phones.pids["FIRST"]
+        assert h.svc.state == (HookState.ATTACHED if first == "attached" else HookState.ERROR)
+        assert phones.asked == [("FIRST", old)] and phones.suspended["FIRST"] == set()
+        await h.command("detach")
+        phones.plug("OTHER")
+        assert (await h.command("attach", mode="spawn"))["pid"] == phones.pids["OTHER"]
+        await h.command("detach")
+        phones.plug("FIRST")
+        phones.lose = {"FIRST"}
+        real_apps, finished = h.drv.enumerate_applications, []
+
+        async def apps(dev, identifiers=None, scope=None):
+            return await real_apps(dev) if finished else [FakeApplication("com.example.app", "Example", old)]
+        h.drv.enumerate_applications = apps
+        phones.asked.clear()
+        await h.command("attach", mode="spawn")
+        new = phones.pids["FIRST"]
+        await h.vt.advance(SVC.LEFTOVER_POLL_SECONDS + 0.5)
+        assert new != old and phones.suspended["FIRST"] == {new} and h.svc._leftover() == {"FIRST"} and phones.asked == []
+        finished.append(True)
+        await h.vt.advance(SVC.LEFTOVER_POLL_SECONDS)
+        assert phones.suspended["FIRST"] == set() and not h.svc._leftover() and phones.asked == [("FIRST", new)]
+        await h.stop()
+    run(main())
+
+
+@pytest.mark.parametrize("action", ["reconnect", "stop"])
+def test_app_is_resumed_on_its_own_phone_when_two_are_connected(tmp_path, action):
+    """USB 기기가 2대가 되면 부착 대상은 정할 수 없지만(오류), 남은 앱은 기동한 기기의 id 로 찾아 재개한다."""
+    async def main() -> None:
+        h, link = await _lost_while_loading(tmp_path, target={"device": None})
+        _replug(h)
+        own, link.up = h.drv.device, True
+
+        async def devices():
+            return [own, FakeDevice(id="OTHER", name="다른 기기")]
+
+        async def by_id(device_id, timeout):
+            assert device_id == own.id
+            return own
+        h.drv.enumerate_devices, h.drv.get_device = devices, by_id
+        if action == "reconnect":
+            await h.vt.advance(12.0)
+            assert h.svc.state == HookState.ERROR and "USB 기기 2대 이상" in str(h.svc.status()["diagnostic"]) and h.drv.suspended == set()
+        await h.stop()
+        assert h.drv.suspended == set() and "kill" not in _app_calls(h) and not any("미확인" in m for m in h.logs())
+    run(main())
+
+
+def test_late_app_list_does_not_resume_the_app_of_a_newer_spawn(tmp_path):
+    """응답을 잃은 기동의 앱을 찾는 요청이 처리되는 사이 새로 기동하면, 늦게 온 목록의 새 pid 를 스크립트 적용 전에 재개하지 않는다."""
+    write_script(tmp_path, "cus", mode="custom", platforms="android")
+
+    async def main() -> None:
+        h = Harness(tmp_path, [("spawn", 556), ("load", "cus", ("delay", 4.0))], cfg={"mode": "spawn", "reconnect": False})
+        real_spawn = h.drv.spawn
+        _lose_spawn_reply(h)
+        await h.start(1.0)
+        h.drv.spawn = real_spawn
+        h.drv.suspended.clear()                                                # 새로 기동하면 기기가 이전 앱을 종료한다
+
+        async def apps(dev, identifiers=None, scope=None):
+            return [FakeApplication("com.example.app", "Example", max(h.drv.suspended, default=0))]
+        h.drv.enumerate_applications = apps
+        entered, release = _hold(h.drv, "enumerate_applications")
+        await h.vt.advance(SVC.LEFTOVER_POLL_SECONDS)
+        assert entered.is_set() and h.svc._lost_spawns
+        attach = asyncio.create_task(h.svc.command("attach", mode="spawn"))
+        await h.vt.advance(1.0)
+        assert h.svc.state == HookState.SPAWNED and h.drv.suspended == {556}
+        release.set()
+        await h.vt.advance(1.0)
+        assert h.drv.suspended == {556} and "resume" not in _app_calls(h) and not h.svc._lost_spawns
+        await h.vt.advance(5.0)
+        assert (await attach)["state"] == "attached" and h.drv.suspended == set() and h.script("cus").state == "loaded"
+        await h.stop()
+    run(main())
+
+
+def test_app_list_answered_before_the_reply_of_a_newer_spawn_does_not_resume_its_app(tmp_path):
+    """늦게 온 앱 목록에 새로 기동한 앱이 기동 응답보다 먼저 보여도 재개하지 않는다: 아직 스크립트를 적용하지 않은 앱이다."""
+    async def main() -> None:
+        h = Harness(tmp_path, [], cfg={"mode": "spawn", "reconnect": False})
+        _lose_spawn_reply(h)
+        await h.start(1.0)
+        replied = asyncio.Event()
+
+        async def spawn(dev, program, **aux):
+            h.drv.suspended = {556}                                            # 이전 앱은 기기가 종료하고 새 앱을 정지 상태로 띄웠지만 응답은 아직 오지 않음
+            await replied.wait()
+            return 556
+
+        async def apps(dev, identifiers=None, scope=None):
+            return [FakeApplication("com.example.app", "Example", max(h.drv.suspended - {555}, default=0))]
+        h.drv.spawn, h.drv.enumerate_applications = spawn, apps
+        entered, release = _hold(h.drv, "enumerate_applications")
+        await h.vt.advance(SVC.LEFTOVER_POLL_SECONDS)
+        assert entered.is_set() and h.svc._lost_spawns
+        attach = asyncio.create_task(h.svc.command("attach", mode="spawn"))
+        await h.vt.advance(1.0)
+        assert h.drv.suspended == {556}
+        release.set()
+        await h.vt.advance(1.0)
+        assert h.drv.suspended == {556} and "resume" not in _app_calls(h)
+        replied.set()
+        await h.vt.advance(1.0)
+        assert (await attach)["state"] == "attached" and h.drv.suspended == set() and _app_calls(h)[-2:] == ["attach", "resume"]
+        assert not h.svc._lost_spawns
+        await h.stop()
+    run(main())
+
+
+def test_spawn_refused_because_another_one_is_running_is_not_a_lost_reply(tmp_path):
+    async def main() -> None:
+        h = Harness(tmp_path, [("spawn", frida_exc("InvalidOperationError", "Spawn already in progress for the specified package name"))],
+                    cfg={"mode": "spawn", "reconnect": False})
+        await h.start(1.0)
+        assert not h.svc._lost_spawns and not any("응답 유실" in m for m in h.logs()) and _app_calls(h) == ["spawn"]
+        assert h.svc.state == HookState.DETACHED and h.svc.detail == "이전 앱 기동 요청 처리 중 → 기동 완료 후 부착"
+        assert not any("연결 끊김" in m for m in h.logs())
+        await h.stop()
+    run(main())
+
+
+@pytest.mark.parametrize("process", ["com.example.app:push", "4300"], ids=["name", "pid"])
+def test_process_selector_does_not_hide_the_app_whose_spawn_reply_was_lost(tmp_path, process):
+    """기동하는 앱은 항상 패키지다: target.extra.process(부착 대상)가 다른 프로세스를 가리켜도 응답을 잃은 앱을 패키지로 찾아 재개한다."""
+    async def main() -> None:
+        steps = [("apps", [555]), ("processes", [(4300, "com.example.app:push")])]
+        h = Harness(tmp_path, steps, cfg={"mode": "spawn", "reconnect_delay": 5}, target={"extra": {"process": process}})
+        _lose_spawn_reply(h)
+        await h.start(1.0)
+        await h.vt.advance(10.0)
+        assert h.svc.state == HookState.ATTACHED and h.svc.pid == 4300 and h.drv.calls_named("resume") == [("resume", 555)]
+        assert h.drv.suspended == set() and not h.svc._lost_spawns
+        await h.stop()
+        # 지정 프로세스가 실행 중이 아니어서 대기하는 동안에 기기가 기동을 마친 앱도 재개한다
+        g = Harness(tmp_path, [("processes", [])], cfg={"mode": "spawn", "reconnect_delay": 5}, target={"extra": {"process": process}})
+        _start_late(g)
+        await g.start(1.0)
+        await g.vt.advance(15.0)
+        assert g.svc.state == HookState.WAITING and "resume" not in _app_calls(g)
+        g.finish_start()
+        await g.vt.advance(SVC.WAIT_POLL_SECONDS + 0.5)
+        assert g.svc.state == HookState.WAITING and g.drv.suspended == set() and _app_calls(g) == ["spawn", "resume"]
+        await g.stop()
+    run(main())
+
+
+def _start_late(h: Harness, pid: int = 555, *, before: int = 0, spawned: bool = False) -> None:
+    """응답을 잃은 기동이 기기에서 아직 끝나지 않음: 앱 목록에는 before(이전 프로세스, 0 = 없음)가 보이고 h.drv.suspended 에 들어간 뒤 pid 로 바뀐다."""
+    async def spawn(dev, program, **aux):
+        h.drv._record("spawn", program, dict(aux))
+        raise frida_exc("TransportError", "the connection is closed")
+
+    async def apps(dev, identifiers=None, scope=None):
+        h.drv._record("enumerate_applications", list(identifiers or []), scope)
+        return [FakeApplication("com.example.app", "Example", pid if started[0] else before)]
+    started = [False]
+    h.drv.spawn, h.drv.enumerate_applications = spawn, apps
+
+    real_resume, known = h.drv.resume, {before} if spawned else set()       # frida-server 가 기동한 앱의 재개 요청은 효과 없이 성공한다
+
+    async def resume(dev, asked):
+        if asked not in h.drv.suspended | known:
+            h.drv._record("resume", asked)
+            raise frida_exc("InvalidArgumentError", "invalid PID")
+        await real_resume(dev, asked)
+    h.drv.resume = resume
+
+    def finish() -> None:
+        started[0] = True
+        h.drv.suspended.add(pid)
+    h.finish_start = finish
+
+
+@pytest.mark.parametrize("before", [0, 444], ids=["not-running", "old-process"])
+def test_app_that_finishes_starting_after_the_reply_was_lost_is_resumed(tmp_path, before):
+    """연결이 끊긴 뒤에도 기기는 기동을 마친다: 앱이 아직 없거나 이전 프로세스만 보여도 끝난 것으로 보지 않고, 종료·분리·재접속 뒤에 재개한다."""
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        h = Harness(tmp_path / "stop", [], cfg={"mode": "spawn", "reconnect_delay": 5})
+        _start_late(h, before=before)
+        await h.start(1.0)
+        loop.call_later(0.5, h.finish_start)
+        await h.stop()
+        assert h.drv.suspended == set() and h.drv.calls_named("resume")[-1] == ("resume", 555) and "kill" not in _app_calls(h)
+
+        g = Harness(tmp_path / "detach", [], cfg={"mode": "spawn", "reconnect_delay": 5})
+        _start_late(g, before=before)
+        await g.start(1.0)
+        assert (await g.command("detach"))["state"] == "idle"
+        g.finish_start()
+        await g.vt.advance(SVC.LEFTOVER_POLL_SECONDS + 0.5)
+        assert g.drv.suspended == set() and g.svc.state == HookState.IDLE and "attach" not in _app_calls(g)
+        await g.stop()
+
+        r = Harness(tmp_path / "wait", [], cfg={"mode": "spawn", "reconnect_delay": 5})
+        _start_late(r)
+        await r.start(1.0)
+        await r.vt.advance(7.0)
+        assert r.svc.state == HookState.WAITING
+        r.finish_start()
+        await r.vt.advance(5.0)
+        assert r.svc.state == HookState.ATTACHED and r.drv.suspended == set() and _app_calls(r) == ["spawn", "resume", "attach"]
+        await r.stop()
+
+        q = Harness(tmp_path / "gone", [], cfg={"mode": "spawn", "reconnect": False})     # 기기가 기동하지 못함: 계속 찾지 않는다
+        _start_late(q)
+        await q.start(1.0)
+        await q.vt.advance(SVC.SPAWN_SETTLE_SECONDS + 10)
+        asked = len(q.drv.calls_named("enumerate_applications"))
+        await q.vt.advance(60.0)
+        assert not q.svc._lost_spawns and len(q.drv.calls_named("enumerate_applications")) == asked and "resume" not in _app_calls(q)
+        await q.stop()
+        assert not any("재개 미확인" in m for m in q.logs())
+    for name in ("stop", "detach", "wait", "gone"):
+        (tmp_path / name).mkdir()
+    run(main())
+
+
+@pytest.mark.parametrize("how", ["spawned", "attached"])
+def test_previous_app_is_not_taken_for_the_one_whose_reply_was_lost(tmp_path, how):
+    """이 도구(또는 이전에 실행한 도구)가 기동한 앱이 실행 중일 때 다시 기동하고 응답을 잃음: 아직 목록에 보이는 이전 앱은 재개 요청이 성공해도
+    새 앱이 아니다. 새 앱이 나타날 때까지 찾는다."""
+    async def main() -> None:
+        steps = [("spawn", 444), ("attach", frida_exc("PermissionDeniedError", "not allowed"))] if how == "spawned" else [("apps", [444])]
+        h = await Harness(tmp_path, steps, cfg={"mode": "spawn" if how == "spawned" else "attach", "reconnect": False}).start(1.0)
+        assert h.svc.state == (HookState.ERROR if how == "spawned" else HookState.ATTACHED) and h.drv.suspended == set()
+        _start_late(h, before=444, spawned=True)
+        await h.command("restart", mode="spawn")
+        asked = len(h.drv.calls_named("resume"))
+        await h.vt.advance(SVC.LEFTOVER_POLL_SECONDS + 0.5)
+        assert h.svc._lost_spawns and len(h.drv.calls_named("resume")) == asked
+        h.finish_start()
+        await h.vt.advance(SVC.LEFTOVER_POLL_SECONDS)
+        assert h.drv.suspended == set() and not h.svc._lost_spawns and h.drv.calls_named("resume")[-1][1] == 555
+        await h.stop()
+    run(main())
+
+
+def test_waiting_goes_on_when_the_app_ends_just_before_the_attach(tmp_path):
+    """앱 대기 중 찾은 앱이 부착 직전에 종료되면 '앱 대기' 로 돌아가고, 3초 주기 재확인도 계속되어 다시 실행한 앱에 부착한다."""
+    async def main() -> None:
+        h = Harness(tmp_path, [("apps", []), ("apps", [100]), ("apps", [])])
+        real_attach, asked = h.drv.attach, []
+
+        async def attach(dev, pid, **kw):
+            asked.append(pid)
+            if pid == 100:
+                raise frida_exc("ProcessNotFoundError", "unable to find process with pid 100")
+            return await real_attach(dev, pid, **kw)
+        h.drv.attach = attach
+        await h.start(1.0)
+        await h.vt.advance(6.0)
+        assert h.svc.state == HookState.WAITING and asked == [100]
+
+        async def apps(dev, identifiers=None, scope=None):
+            return [FakeApplication("com.example.app", "Example", 200)]
+        h.drv.enumerate_applications = apps
+        await h.vt.advance(SVC.WAIT_POLL_SECONDS + 1.0)
+        assert h.svc.state == HookState.ATTACHED and h.svc.pid == 200
+        await h.stop()
+    run(main())
+
+
+@pytest.mark.parametrize("case", ["detach", "reconnect-off", "error"])
+def test_app_left_during_an_outage_is_resumed_when_the_link_returns_without_a_reconnect(tmp_path, case):
+    """재접속하지 않는 상태(분리 요청, hooks.reconnect: false, 오류)에서도 연결이 돌아오면 남은 앱을 재개하고, 상태는 바꾸지 않는다."""
+    async def main() -> None:
+        h, link = await _lost_while_loading(tmp_path, cfg={"reconnect": case != "reconnect-off", "reconnect_max": 1})
+        if case == "detach":
+            assert (await h.command("detach"))["state"] == "idle"                        # 연결이 끊긴 동안의 분리 요청도 정상으로 답한다
+        elif case == "error":
+            await h.vt.advance(60.0)
+        state = {"detach": HookState.IDLE, "reconnect-off": HookState.DETACHED, "error": HookState.ERROR}[case]
+        assert h.svc.state == state and h.drv.suspended == {555}
+        link.up = True
+        await h.vt.advance(SVC.LEFTOVER_POLL_SECONDS + 0.5)
+        assert h.drv.suspended == set() and h.svc.state == state and _stuck(h) == set() and _app_calls(h).count("attach") == 1
+        assert h.logs("warn").count("재연결 → 일시 정지 프로세스 재개 (pid 555)") == 1
+        calls = len(h.drv.calls)
+        await h.vt.advance(30.0)
+        assert len(h.drv.calls) == calls and h.svc._leftover_task.done()                 # 재개한 뒤에는 기기에 묻지 않는다
+        await h.stop()
+        assert_wording(h.logs())
+    run(main())
+
+
+def test_stop_keeps_trying_while_the_link_is_down_and_reports_what_it_could_not_confirm(tmp_path, monkeypatch):
+    """종료 직전에 끊긴 연결이 곧 돌아오면 허용 시간 안에서 재개한다. 끝내 확인하지 못하면 종료는 마치고 한 번만 알린다."""
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        h, link = await _lost_while_loading(tmp_path)
+        loop.call_later(0.7, setattr, link, "up", True)
+        await h.stop()
+        assert h.drv.suspended == set() and not any("미확인" in m for m in h.logs())
+        monkeypatch.setattr(SVC, "STOP_APP_TIMEOUT", 1.5)
+        for exc in (("TransportError", "the connection is closed"), ("ServerNotRunningError", "unable to connect to remote frida-server")):
+            g, link = await _lost_while_loading(tmp_path)
+            link.exc, errors, asked = exc, len(g.logs("error")), len(g.drv.calls_named("resume"))
+            await asyncio.wait_for(g.stop(), 3)
+            assert 1 <= len(g.drv.calls_named("resume")) - asked <= 5                      # 바로 실패하는 요청을 쉬지 않고 되풀이하지 않는다
+            assert g.svc.state == HookState.IDLE and g.drv.suspended == {555} and "kill" not in _app_calls(g)
+            assert g.logs("error")[errors:] == ["종료 전 앱 재개 미확인 → 앱이 멈춰 있으면 기기에서 강제 종료 후 재실행 (pid 555)"]
+            assert_wording(g.logs())
+    run(main())
+
+
+def test_app_that_can_be_neither_resumed_nor_ended_at_stop_is_reported_once(tmp_path, monkeypatch):
+    """종료할 때 기기가 재개와 종료를 모두 거절하면 같은 안내를 두 번 출력하지 않고 마지막 결과만 알린다."""
+    monkeypatch.setattr(SVC, "STOP_APP_TIMEOUT", 1.5)
+    write_script(tmp_path, "cus", mode="custom", platforms="android")
+
+    async def main() -> None:
+        h = Harness(tmp_path, [("spawn", 555), ("load", "cus", ("delay", 8.0))], cfg={"mode": "spawn"})
+        _Link(h.drv, up=False, exc=("PermissionDeniedError", "denied"))
+        await h.start(1.0)
+        assert h.svc.state == HookState.SPAWNED and h.drv.suspended == {555}
+        await asyncio.wait_for(h.stop(), 5)
+        assert h.logs("error") == ["종료 전 앱 재개 미확인 → 앱이 멈춰 있으면 기기에서 강제 종료 후 재실행 (pid 555)"]
+        assert {"resume", "kill"} <= set(_app_calls(h))
+    run(main())
+
+
+def test_stop_does_not_wait_for_an_older_request_before_resuming_the_app(tmp_path, monkeypatch):
+    """끊긴 연결에 보낸 이전 재개 요청이 답이 없어도, 종료할 때 새 요청을 보내 앱을 재개한다."""
+    monkeypatch.setattr(SVC, "STOP_APP_TIMEOUT", 1.0)
+
+    async def main() -> None:
+        write_script(tmp_path, "cus", mode="custom", platforms="android")
+        steps = [("spawn", 555), ("load", "cus", ("delay", 8.0)), ("detach", "connection-terminated", None, 1.0)]
+        h = Harness(tmp_path, steps, cfg={"mode": "spawn", "reconnect": False})
+        entered, _never = _hold(h.drv, "resume")
+        await h.start(1.8)
+        assert entered.is_set() and h.drv.suspended == {555} and _stuck(h) == {555}
+        h.svc.config.attach_timeout = 1
+        monkeypatch.setattr(SVC, "LOOKUP_TIMEOUT", 0.2)
+        await asyncio.wait_for(h.stop(), 4)
+        assert h.drv.suspended == set() and "kill" not in _app_calls(h)
+    run(main())
+
+
+def test_app_whose_resume_is_refused_on_a_later_connection_is_ended(tmp_path):
+    """첫 재개 요청은 연결 끊김으로 실패하고 다음 연결에서 거절되면 앱을 종료한다: 멈춘 채로 두거나 부착하지 않는다."""
+    async def main() -> None:
+        h, link = await _lost_while_loading(tmp_path, apps=((),))
+        link.exc = ("PermissionDeniedError", "not allowed")
+        real_kill = FakeFridaDriver.kill
+
+        async def kill(dev, pid):
+            await real_kill(h.drv, dev, pid)
+        h.drv.kill = kill
+        await h.vt.advance(15.0)
+        assert h.drv.suspended == set() and h.drv.calls_named("kill") == [("kill", 555)] and _app_calls(h).count("attach") == 1
+        assert "재연결, 재개 불가 → 일시 정지 프로세스 종료 (pid 555)" in h.logs("warn") and h.svc.state == HookState.WAITING
+        assert not h.svc._leftover()
+        await h.stop()
+        assert_wording(h.logs())
+    run(main())
+
+
+def test_app_that_can_be_neither_resumed_nor_ended_on_a_later_connection_is_not_attached(tmp_path):
+    """다음 연결에서 재개와 종료가 모두 거절되면 멈춘 앱에 부착하지 않고 오류로 알린다. 원인이 해결되면 다시 요청해 재개한다."""
+    async def main() -> None:
+        h, link = await _lost_while_loading(tmp_path)
+        link.exc = ("PermissionDeniedError", "not allowed")                               # 재개·종료 모두 거절
+        await h.vt.advance(30.0)
+        assert h.svc.state == HookState.ERROR and "계측 권한 거부" in h.svc.status()["diagnostic"] and _app_calls(h).count("attach") == 1
+        assert h.drv.suspended == {555} == _stuck(h)
+        assert h.logs("error").count("재연결, 재개·종료 불가 → 앱이 멈춰 있으면 기기에서 강제 종료 후 재실행 (pid 555)") == 1
+        link.up = True
+        await h.vt.advance(SVC.LEFTOVER_POLL_SECONDS + 0.5)
+        assert h.drv.suspended == set() == _stuck(h) and h.svc.state == HookState.ERROR
+        await h.stop()
+        assert_wording(h.logs())
+    run(main())
+
+
+def test_waiting_service_does_not_attach_while_the_late_app_is_still_being_resumed(tmp_path):
+    """기다리기를 그만둔 뒤에 기동된 앱을 대기 루프가 먼저 찾아도, 재개하기 전에는 부착하지 않는다."""
+    async def main() -> None:
+        h = Harness(tmp_path, [("spawn", 555), ("apps", []), ("apps", [555])], cfg={"mode": "spawn", "attach_timeout": 0.05, "reconnect_delay": 5})
+        h.drv.spawn_gate = asyncio.Event()
+        h.task = asyncio.get_running_loop().create_task(h.svc.run(h.bridge))
+        assert await h.vt.wait_real(lambda: h.svc.state == HookState.DETACHED)
+        h.cfg.attach_timeout = 20
+        await h.vt.advance(6.0)
+        assert h.svc.state == HookState.WAITING
+        entered, answer = _hold(h.drv, "resume")
+        h.drv.spawn_gate.set()
+        assert await h.vt.wait_real(entered.is_set) and h.drv.suspended == {555}
+        seen: list[bool] = []
+        real_attach = h.drv.attach
+
+        async def attach(dev, target, **opts):
+            seen.append(555 in h.drv.suspended)
+            return await real_attach(dev, target, **opts)
+        h.drv.attach = attach
+        await h.vt.advance(8.0)
+        answer.set()
+        await h.vt.advance(2.0)
+        assert h.svc.state == HookState.ATTACHED and h.drv.suspended == set() and seen == [False]
+        await h.stop()
+    run(main())
+
+
+@pytest.mark.parametrize("stage", ["spawn", "load", "late-spawn"])
+def test_cancelled_shutdown_task_is_continued_and_still_resumes_the_app(tmp_path, stage):
+    """서버가 모든 작업을 취소해도(Ctrl-C 재입력) stop() 은 남은 정리를 이어서 하고, 기다리던 쪽을 취소하지 않는다. 취소된 기동 요청도 기기에서는
+    끝나므로 앱을 찾아 재개한다."""
+    write_script(tmp_path, "cus", mode="custom", platforms="android")
+
+    async def main() -> None:
+        loop, errors = asyncio.get_running_loop(), _unhandled_errors()
+        h = Harness(tmp_path, [("spawn", 555), ("load", "cus", ("delay", 60.0)), ("apps", [555])], cfg={"mode": "spawn", "resume_grace": 60})
+        entered, release = None, None
+        if stage != "load":
+            h.drv.spawn_gate = asyncio.Event()
+        h.task = loop.create_task(h.svc.run(h.bridge))
+        assert await h.vt.wait_real(lambda: "spawn" in _app_calls(h))
+        if stage == "load":
+            await h.vt.advance(1.0)
+            assert h.drv.suspended == {555}
+            entered, release = _hold(h.drv, "resume")
+        stopping = loop.create_task(h.svc.stop())
+        await h.vt.settle()
+        if entered is not None:
+            assert entered.is_set()
+        mine = {asyncio.current_task(), stopping}
+        for task in asyncio.all_tasks() - mine:                                          # asyncio.run 의 취소와 같다 (stop() 을 부른 쪽은 아직 살아 있음)
+            if "on_device" not in repr(task):                                            # 기기 쪽 처리는 호스트의 취소와 무관하다
+                task.cancel()
+        if h.drv.spawn_gate is not None:
+            loop.call_later(0.4 if stage == "late-spawn" else 0, h.drv.spawn_gate.set)
+        await asyncio.wait_for(stopping, 8)
+        assert h.svc.state == HookState.IDLE and h.drv.suspended == set() and "kill" not in _app_calls(h)
+        if release is not None:
+            release.set()
+        await asyncio.wait({h.task}, timeout=2)
+        assert h.task.done()
+        await asyncio.wait_for(h.svc.stop(), 1)                                          # 끝난 뒤의 호출은 바로 돌아온다
+        assert await errors() == []
+    run(main())
+
+
+@pytest.mark.parametrize("exc", [("ServerNotRunningError", "unable to connect to remote frida-server"), ("InvalidOperationError", "device is gone"),
+                                 ("ProtocolError", "protocol mismatch")], ids=lambda e: e[0])
+def test_errors_that_do_not_tell_whether_the_app_was_resumed_never_kill_it(tmp_path, exc):
+    async def main() -> None:
+        write_script(tmp_path, "cus", mode="custom", platforms="android")
+        steps = [("spawn", 555), ("load", "cus", ("delay", 8.0)), ("detach", "connection-terminated", None, 1.0), ("apps", [555])]
+        h = Harness(tmp_path, steps, cfg={"mode": "spawn", "reconnect_delay": 5})
+        link = _Link(h.drv, up=False, exc=exc)
+        await h.start(1.8)
+        await h.vt.advance(8.0)
+        assert "kill" not in _app_calls(h) and _stuck(h) == {555} and _app_calls(h).count("attach") == 1
+        link.up = True
+        await h.vt.advance(60.0)
+        assert h.drv.suspended == set() and "kill" not in _app_calls(h)
+        assert h.svc.state == (HookState.ERROR if exc[0] == "ProtocolError" else HookState.ATTACHED)
+        await h.stop()
+    run(main())
+
+
+def test_spawn_reply_lost_with_the_device_is_remembered_like_a_closed_connection(tmp_path):
+    async def main() -> None:
+        h = Harness(tmp_path, [("apps", [555])], cfg={"mode": "spawn", "reconnect_delay": 5})
+
+        async def spawn(dev, program, **aux):
+            h.drv._record("spawn", program, dict(aux))
+            h.drv.suspended.add(555)
+            raise frida_exc("InvalidOperationError", "device is gone")
+        h.drv.spawn = spawn
+        await h.start(1.0)
+        await h.vt.advance(15.0)
+        assert h.svc.state == HookState.ATTACHED and h.drv.suspended == set() and _app_calls(h) == ["spawn", "resume", "attach"]
+        await h.stop()
+    run(main())
+
+
+async def _resumed_by_the_new_connection(tmp_path: Path, exc: BaseException | None) -> tuple[Harness, asyncio.Event]:
+    """이전 연결에 보낸 재개 요청이 답이 없는 동안 새 연결에서 앱을 재개하고 부착한 상태. 이벤트를 풀면 이전 요청이 exc 로 끝난다."""
+    write_script(tmp_path, "cus", mode="custom", platforms="android")
+    steps = [("spawn", 555), ("load", "cus", ("delay", 8.0)), ("load", "cus", "ok"), ("detach", "connection-terminated", None, 1.0), ("apps", [555])]
+    h = Harness(tmp_path, steps, cfg={"mode": "spawn", "reconnect_delay": 1})
+    _entered, release = _hold(h.drv, "resume", exc=exc)
+    await h.start(1.8)
+    await h.vt.advance(5.0)
+    assert h.svc.state == HookState.ATTACHED and h.drv.suspended == set()
+    return h, release
+
+
+def test_late_answer_of_the_old_connection_neither_kills_nor_reports_a_resumed_app(tmp_path, monkeypatch):
+    """새 연결에서 이미 재개해 관측 중인 앱을, 이전 연결의 늦은 거절이나 시간 초과 때문에 종료하거나 '멈춰 있음' 으로 안내하지 않는다."""
+    async def main() -> None:
+        h, release = await _resumed_by_the_new_connection(tmp_path, frida_exc("NotSupportedError", "unable to resume"))
+        release.set()
+        await h.vt.advance(1.0)
+        assert "kill" not in _app_calls(h) and h.svc.state == HookState.ATTACHED and h.logs("error") == []
+        await h.stop()
+        monkeypatch.setattr(SVC, "RELEASE_TIMEOUT", 1.0)
+        g, release = await _resumed_by_the_new_connection(tmp_path, None)
+        assert await g.vt.wait_real(lambda: not g.svc._app_tasks)
+        await g.vt.settle()
+        assert g.logs("error") == [] and "kill" not in _app_calls(g)
+        release.set()
+        await g.stop()
+    run(main())
+
+
+def test_app_that_is_already_gone_when_the_kill_arrives_is_not_reported_as_stuck(tmp_path):
+    async def main() -> None:
+        h = Harness(tmp_path, [("spawn", 555), ("attach", frida_exc("TimedOutError", "timeout was reached"))], cfg={"mode": "spawn", "reconnect": False})
+
+        async def resume(dev, pid):
+            h.drv._record("resume", pid)
+            raise frida_exc("NotSupportedError", "unable to resume")
+
+        async def kill(dev, pid):
+            h.drv._record("kill", pid)
+            raise frida_exc("ProcessNotFoundError", "unable to find process with pid 555")
+        h.drv.resume, h.drv.kill = resume, kill
+        await h.start(1.0)
+        assert _app_calls(h) == ["spawn", "attach", "resume", "kill"] and h.logs("error") == [] and not h.svc._leftover()
+        await h.stop()
+    run(main())
+
+
+@pytest.mark.parametrize("path", ["reconnect", "waiting"])
+def test_unanswered_resume_on_a_later_connection_is_named_in_the_status(tmp_path, path):
+    """다음 연결에서 재개 요청이 시간 초과되면 '부착 시간 초과' 가 아니라 '앱 재개 시간 초과' 로 안내한다."""
+    async def main() -> None:
+        if path == "reconnect":
+            h, link = await _lost_while_loading(tmp_path)
+            link.exc = ("TimedOutError", "timeout was reached")
+        else:
+            h = Harness(tmp_path, [], cfg={"mode": "spawn", "reconnect_delay": 5})
+            _start_late(h)
+            await h.start(1.0)
+            _Link(h.drv, up=False, exc=("TimedOutError", "timeout was reached"))
+            await h.vt.advance(8.0)
+            assert h.svc.state == HookState.WAITING
+            h.finish_start()
+        await h.vt.advance(9.0)
+        assert h.svc.state == HookState.DETACHED
+        texts = [m for m in h.logs() if "시간 초과" in m]
+        assert texts and all(m.startswith("앱 재개 시간 초과 (20초)") for m in texts) and _app_calls(h).count("attach") == int(path == "reconnect")
+        h.drv.suspended.clear()
+        h.svc._stuck_apps, h.svc._lost_spawns = set(), {}
+        await h.stop()
+    run(main())
+
+
+def test_resume_request_that_never_answers_on_a_later_connection_does_not_block_the_service(tmp_path):
+    """다음 연결의 재개 요청에 답이 없으면 attach_timeout 뒤 끝내고, 그다음 재접속에서 다시 재개한 뒤 부착한다."""
+    async def main() -> None:
+        h, link = await _lost_while_loading(tmp_path)
+        link.up, h.svc.config.attach_timeout = True, 0.3
+        entered, _never = _hold(h.drv, "resume")
+        await h.vt.advance(6.0)
+        assert entered.is_set() and h.drv.suspended == {555}
+        await asyncio.sleep(0.5)
+        await h.vt.advance(1.0)
+        assert h.svc.state == HookState.DETACHED and any(m.startswith("앱 재개 시간 초과") for m in h.logs())
+        await h.vt.advance(30.0)
+        assert h.svc.state == HookState.ATTACHED and h.drv.suspended == set() and _app_calls(h).count("attach") == 2
+        await h.stop()
+    run(main())
+
+
+@pytest.mark.parametrize("answer", ["ok", "no-answer", "refused"])
+def test_failed_resume_is_retried_and_not_reported_as_attached(tmp_path, answer):
+    """재개 요청이 실패하면 앱이 멈춘 채 '부착됨' 으로 표시하지 않는다: 세션을 닫고 재개를 다시 요청하고, 분리됨에서 attach 모드로 재부착한다.
+    종료는 기기가 재개를 거절했을 때만 요청한다(응답이 없으면 이미 재개됐을 수 있다)."""
+    write_script(tmp_path, "cus", mode="custom", platforms="android")
+    write_script(tmp_path, "slow", mode="custom", platforms="android", priority="90")
+
+    async def main() -> None:
+        steps = [("spawn", 555), ("load", "slow", ("delay", 60.0)), ("load", "slow", "ok"), ("apps", [] if answer == "refused" else [555])]
+        h = Harness(tmp_path, steps, cfg={"mode": "spawn", "resume_grace": 1, "reconnect_delay": 5})
+        real_resume, fails = h.drv.resume, [{"ok": 1, "no-answer": 3, "refused": 2}[answer]]
+
+        async def resume(dev, pid):
+            if fails[0] > 0:
+                fails[0] -= 1
+                h.drv._record("resume", pid)
+                if answer == "refused" and fails[0] == 0:
+                    raise frida_exc("NotSupportedError", "unable to resume")
+                raise frida_exc("TimedOutError", "timeout was reached")
+            await real_resume(dev, pid)
+        h.drv.resume = resume
+        await h.start(2.0)
+        assert h.svc.state == HookState.DETACHED and h.svc.detail == "앱 재개 시간 초과 (20초) → 기기·frida-server 상태 확인"
+        assert _app_calls(h) == ["spawn", "attach", "resume", "resume"] + {"ok": [], "no-answer": ["resume"], "refused": ["kill"]}[answer]
+        assert h.drv.suspended == ({555} if answer == "no-answer" else set())
+        assert not any(m.startswith("앱 재개: ") for m in h.logs()) and h.svc.signals.startup_terminated is False
+        assert not any("런타임 보호" in m for m in h.logs())                               # 도구가 종료한 것을 앱의 자체 종료로 기록하지 않는다
+        assert len([m for m in h.logs() if "앱 재개 시간 초과" in m]) == 1 and h.svc.status()["mode"] == "attach"
+        if answer == "ok":                                                              # 기기 재연결 통지가 앱을 다시 기동하지 않는다
+            await h.svc.on_device(True)
+        await h.vt.advance(10.0)
+        if answer == "refused":
+            assert h.svc.state == HookState.WAITING
+        else:
+            assert h.svc.state == HookState.ATTACHED and {n: h.script(n).state for n in ("cus", "slow")} == {"cus": "loaded", "slow": "loaded"}
+            assert h.drv.suspended == set()
+        assert _app_calls(h).count("spawn") == 1
+        await h.stop()
+        assert_wording(h.logs())
+    run(main())
+
+
+def test_release_requests_are_bounded_and_a_slow_answer_does_not_kill_the_app(tmp_path, monkeypatch):
+    """기기가 재개 요청에 응답하지 않아도 서비스는 연결 중에 머물지 않는다. 요청은 전송됐으므로 앱 종료를 요청하지 않는다."""
+    monkeypatch.setattr(SVC, "RELEASE_TIMEOUT", 0.05)
+    monkeypatch.setattr(SVC, "STOP_APP_TIMEOUT", 1.5)
+
+    async def main() -> None:
+        steps = [("spawn", 555), ("attach", frida_exc("TimedOutError", "timeout was reached"))]
+        h = Harness(tmp_path, steps, cfg={"mode": "spawn", "reconnect": False})
+        _entered, answer = _hold(h.drv, "resume", times=99)
+        h.task = asyncio.get_running_loop().create_task(h.svc.run(h.bridge))
+        assert await h.vt.wait_real(lambda: h.svc.state == HookState.DETACHED)
+        await h.vt.settle()
+        assert h.svc._transition is None and _stuck(h) == {555} and not h.drv.calls_named("kill")
+        assert "기동 후 부착 실패, 재개 응답 없음 (0초) → 앱이 멈춰 있으면 기기에서 강제 종료 후 재실행 (pid 555)" in h.logs("error")
+        h.cfg.attach_timeout = 0.05
+        with pytest.raises(asyncio.TimeoutError):                                        # 새 연결의 재개 요청에도 상한이 있다
+            await asyncio.wait_for(h.svc._select_device(), 3)
+        await asyncio.wait_for(h.stop(), 3)
+        assert not h.drv.calls_named("kill") and h.svc.state == HookState.IDLE
+        answer.set()
+    run(main())
+
+
+def test_refused_resume_with_an_unanswered_kill_is_bounded(tmp_path, monkeypatch):
+    monkeypatch.setattr(SVC, "RELEASE_TIMEOUT", 0.05)
+    monkeypatch.setattr(SVC, "STOP_APP_TIMEOUT", 1.5)
+
+    async def main() -> None:
+        steps = [("spawn", 555), ("attach", frida_exc("TimedOutError", "timeout was reached"))]
+        h = Harness(tmp_path, steps, cfg={"mode": "spawn", "reconnect": False})
+        _Link(h.drv, up=False, exc=("PermissionDeniedError", "not allowed"))
+        entered, _answer = _hold(h.drv, "kill", times=99)
+        h.task = asyncio.get_running_loop().create_task(h.svc.run(h.bridge))
+        assert await h.vt.wait_real(lambda: h.svc.state == HookState.DETACHED)
+        await h.vt.settle()
+        assert entered.is_set() and h.svc._transition is None and _stuck(h) == {555}
+        assert "기동 후 부착 실패, 재개·종료 불가 → 앱이 멈춰 있으면 기기에서 강제 종료 후 재실행 (pid 555)" in h.logs("error")
+        await asyncio.wait_for(h.stop(), 3)
+    run(main())
+
+
+def test_app_that_dies_while_the_resume_request_is_in_flight_is_not_reported_as_attached(tmp_path):
+    async def main() -> None:
+        h = Harness(tmp_path, [("spawn", 555)], cfg={"mode": "spawn", "reconnect": False})
+        entered, answer = _hold(h.drv, "resume")
+        await h.start(1.0)
+        assert entered.is_set() and h.svc.state == HookState.SPAWNED
+        h.drv.fire_detached(h.drv.sessions[-1], "process-terminated", None)
+        answer.set()
+        await h.vt.advance(1.0)
+        assert h.svc.state == HookState.DETACHED and h.svc._session is None and not any(m.startswith("앱 재개: ") for m in h.logs())
+        assert _app_calls(h) == ["spawn", "attach", "resume"]
+        await h.stop()
+    run(main())
+
+
+def test_late_failure_of_the_first_resume_does_not_close_the_session_of_the_reconnect(tmp_path):
+    """재개 요청이 답이 없는 동안 연결이 끊겨 새로 부착했으면, 뒤늦게 실패한 첫 요청이 새 세션을 닫지 않는다."""
+    async def main() -> None:
+        h = Harness(tmp_path, [("spawn", 555), ("apps", [555])], cfg={"mode": "spawn", "reconnect_delay": 1})
+        real, late, first = h.drv.resume, asyncio.Event(), [True]
+
+        async def resume(dev, pid):
+            if first[0]:
+                first[0] = False
+                h.drv._record("resume", pid)
+                await late.wait()
+                raise frida_exc("TransportError", "the connection is closed")
+            await real(dev, pid)
+        h.drv.resume = resume
+        await h.start(1.0)
+        h.drv.fire_detached(h.drv.sessions[-1], "connection-terminated", None)
+        await h.vt.advance(5.0)
+        assert h.svc.state == HookState.ATTACHED and len(h.drv.sessions) == 2
+        late.set()
+        await h.vt.advance(1.0)
+        assert h.svc.state == HookState.ATTACHED and h.svc._session is h.drv.sessions[-1] and not h.drv.calls_named("detach")
+        await h.stop()
+    run(main())
+
+
+def test_app_that_dies_while_suspended_is_handled_by_the_detach_signal(tmp_path):
+    """일시 정지 중 앱이 끝나 재개 요청이 '프로세스 없음' 으로 거절되면 재개 실패로 세션을 닫지 않고 분리 신호(크래시 증적 포함)에 맡긴다."""
+    async def main() -> None:
+        steps = [("spawn", 555), ("detach", "process-terminated", FakeCrash(pid=555), 0.5)]
+        h = Harness(tmp_path, steps, cfg={"mode": "spawn", "reconnect": False})
+
+        async def resume(dev, pid):
+            h.drv._record("resume", pid)
+            raise frida_exc("ProcessNotFoundError", "unable to find process with pid 555")
+        h.drv.resume = resume
+        await h.start(1.0)
+        assert _app_calls(h) == ["spawn", "attach", "resume"] and h.svc.state == HookState.DETACHED
+        assert h.svc.signals.startup_terminated is True and h.svc.detached_info["crash"]["report_file"]
+        await h.stop()
+    run(main())
+
+
+def test_errors_between_spawn_and_resume_release_the_app(tmp_path, monkeypatch):
+    """버전 불일치(strict)로 세션을 닫거나 증적 디렉터리를 만들지 못해도 앱을 재개한다."""
+    write_script(tmp_path, "cus", mode="custom", platforms="android")
+    write_script(tmp_path, "slow", mode="custom", platforms="android", priority="90")
+
+    async def main() -> None:
+        steps = [("spawn", 555), ("message", "cus", hello("cus", fridaVersion="16.0.0"), None, 0.1), ("load", "slow", ("delay", 5.0))]
+        h = await Harness(tmp_path, steps, cfg={"mode": "spawn", "version_policy": "strict"}).start(1.0)
+        assert h.svc.state == HookState.ERROR and h.svc.detail == "frida 버전 불일치" and h.drv.suspended == set()
+        assert "기동 후 세션 종료 → 일시 정지 프로세스 재개 (pid 555)" in h.logs("warn")
+        await h.vt.advance(12.0)
+        assert h.svc.state == HookState.ERROR and _app_calls(h) == ["spawn", "attach", "resume"]
+        await h.stop()
+
+        g = Harness(tmp_path, [("spawn", 556)], cfg={"mode": "spawn", "reconnect": False})
+
+        def full(pid):
+            raise OSError(28, "No space left on device")
+        monkeypatch.setattr(g.svc, "_ensure_session_id", full)
+        await g.start(1.0)
+        assert g.drv.suspended == set() and _app_calls(g) == ["spawn", "attach", "resume"] and g.svc.state == HookState.ERROR
+        assert g.svc._session is None and g.drv.calls_named("detach")
+        await g.stop()
+    run(main())
+
+
+@pytest.mark.parametrize("mode", ["spawn", "attach"])
+def test_strict_version_mismatch_is_checked_on_every_attach_and_leaves_no_script_marked_loaded(tmp_path, mode):
+    """strict 불일치로 닫힌 세션에서 적용 중이던 스크립트를 '로드됨' 으로 남기지 않는다(다음 부착에서 빠지면 관측 없이 '미관측' 근거가 된다).
+    같은 서버에 다시 부착하면 다시 거부하고, 서버를 교체한 뒤에는 일치로 바뀌며 모든 스크립트를 적용한다."""
+    for name, priority in (("one", "10"), ("two", "20")):
+        write_script(tmp_path, name, mode="custom", platforms="android", priority=priority)
+
+    async def main() -> None:
+        h = Harness(tmp_path, [("spawn", 555), ("apps", [555])], cfg={"mode": mode, "version_policy": "strict", "reconnect": False})
+        version, real_load = ["16.0.0"], h.drv.load
+
+        async def load(script):                                                          # 실제 frida: hello 가 load() 의 반환보다 먼저 온다
+            await real_load(script)
+            h.drv.fire_message(script, {"type": "send", "payload": hello(script.script_name, fridaVersion=version[0])}, None)
+            await h.vt.settle(3)
+        h.drv.load = load
+        await h.start(2.0)
+        for _ in range(2):
+            assert h.svc.state == HookState.ERROR and h.svc.detail == "frida 버전 불일치" and h.svc.status()["frida"]["version_match"] is False
+            assert not [n for n, rt in h.svc.runtimes.items() if rt.state in ("loaded", "loading") or rt.handle is not None]
+            await h.command("attach", mode=mode)
+            await h.vt.advance(1.0)
+        version[0] = "17.26.2"
+        await h.command("attach", mode=mode)
+        assert h.svc.state == HookState.ATTACHED and h.svc.status()["frida"]["version_match"] is True and h.drv.suspended == set()
+        assert {n: h.script(n).state for n in ("one", "two")} == {"one": "loaded", "two": "loaded"}
+        assert sorted(sc.script_name for sc in h.drv.sessions[-1].scripts) == ["one", "two"]
+        await h.stop()
+    run(main())
+
+
+@pytest.mark.parametrize("policy", ["warn", "ignore", "strict"])
+def test_version_difference_is_reported_once_per_server_version_and_strict_once_per_attach(tmp_path, policy):
+    """warn·ignore: 다시 부착해도 같은 서버 버전은 한 번만 알리고, 버전이 바뀌면 다시 알린다. strict: 스크립트 수와 무관하게 부착마다 한 번."""
+    for name in ("one", "two", "three"):
+        write_script(tmp_path, name, mode="custom", platforms="android")
+
+    async def main() -> None:
+        h = Harness(tmp_path, [], cfg={"version_policy": policy, "reconnect": False})
+        version, real_load = ["17.1.0"], h.drv.load
+
+        async def load(script):
+            await real_load(script)
+            for _ in range(2):
+                h.drv.fire_message(script, {"type": "send", "payload": hello(script.script_name, fridaVersion=version[0])}, None)
+        h.drv.load = load
+        await h.start(1.0)
+        counts = []
+        for number, server in enumerate(("17.1.0", "17.1.0", "17.2.0", "17.2.0")):
+            if number:
+                if policy != "strict":
+                    await h.command("detach")
+                version[0] = server
+                await h.command("attach")
+                await h.vt.advance(1.0)
+            counts.append(len([m for m in h.logs() if "frida-server 버전 차이" in m]))
+        assert counts == ([1, 1, 2, 2] if policy != "strict" else [counts[0] * n for n in (1, 2, 3, 4)]) and counts[0] in (1, 2)
+        await h.stop()
+    run(main())
+
+
+@pytest.mark.parametrize("stage", ["create_script", "load", "list_exports"])
+@pytest.mark.parametrize("late_error", [None, "InvalidOperationError", "TransportError", "timeout"])
+def test_script_that_finishes_loading_after_the_session_closed_does_not_touch_the_new_session(tmp_path, stage, late_error):
+    write_script(tmp_path, "cus", mode="custom", platforms="android")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [], cfg={"reconnect_delay": 1}).start(1.0)
+        rt = h.script("cus")
+        rt.state, rt.handle = "unloaded", None
+        exc = asyncio.TimeoutError() if late_error == "timeout" else frida_exc(late_error, "session is gone") if late_error else None
+        entered, release = _hold(h.drv, stage, exc=exc)
+        late = asyncio.get_running_loop().create_task(h.svc._load_script(rt, "late"))    # 명령·플러그인 요청의 적용 (로더 작업이 아님)
+        await h.vt.settle()
+        old = rt.handle
+        assert entered.is_set() and (old is None) == (stage == "create_script")
+        h.drv.fire_detached(h.drv.sessions[-1], "connection-terminated", None)
+        await h.vt.advance(5.0)
+        assert h.svc.state == HookState.ATTACHED and rt.state == "loaded" and rt.handle is not old
+        new = rt.handle
+        release.set()
+        assert await late is False and rt.state == "loaded" and rt.handle is new and rt.error is None
+        await h.stop()
+    run(main())
+
+
+def test_command_loop_survives_a_requester_that_stopped_waiting(tmp_path):
+    async def main() -> None:
+        h = await Harness(tmp_path, [], cfg={"autostart": False}).start(1.0)
+        _entered, release = _hold(h.drv, "attach")
+        waiting = asyncio.get_running_loop().create_task(h.svc.command("attach"))
+        await h.vt.advance(1.0)
+        waiting.cancel()
+        release.set()
+        await h.vt.advance(2.0)
+        assert h.svc.state == HookState.ATTACHED
+        assert (await h.command("detach"))["state"] == "idle"
+        await h.stop()
+    run(main())
+
+
+def test_stop_answers_every_command_and_runs_once(tmp_path):
+    """종료하면 진행 중인 부착 요청은 곧바로 끝나고, 차례를 기다리던 명령은 409 로 끝난다. 겹쳐 부른 stop() 은 같은 종료를 함께 기다린다."""
+    write_script(tmp_path, "cus", mode="custom", platforms="android")
+
+    async def main() -> None:
+        loop, errors = asyncio.get_running_loop(), _unhandled_errors()
+        h = await Harness(tmp_path, [("spawn", 555), ("load", "cus", ("delay", 60.0))], cfg={"autostart": False, "resume_grace": 60}).start(1.0)
+        attach = loop.create_task(h.svc.command("attach", mode="spawn"))
+        await h.vt.advance(2.0)
+        queued = loop.create_task(h.svc.command("load", script="cus"))
+        await h.vt.settle()
+        assert h.drv.suspended == {555} and not attach.done()
+        _slow_detach(h)
+        stops = [loop.create_task(h.svc.stop()) for _ in range(2)]
+        await asyncio.wait_for(asyncio.gather(*stops), 3)
+        assert h.drv.suspended == set() and len(h.drv.calls_named("detach")) == 1 and h.logs().count("후킹 세션 종료 (요청)") == 1
+        await asyncio.wait({attach, queued}, timeout=3)
+        for fut in (attach, queued):                                                     # 부착을 마치지 못한 요청을 성공으로 답하지 않는다
+            assert fut.done() and isinstance(fut.exception(), HookCommandError) and fut.exception().status_code == 409
+        for transition in (None, "attach"):                                              # 전환이 끝나지 않은 채 종료 중이어도 같은 안내
+            h.svc._transition = transition
+            for action in SVC.COMMAND_ACTIONS:
+                with pytest.raises(HookCommandError) as err:
+                    await h.svc.command(action)
+                assert err.value.status_code == 409 and err.value.detail == SVC.STOPPING_DETAIL
+        await asyncio.wait_for(h.task, 5)
+        # 기기 재연결로 시작된 부착이 진행 중일 때의 종료도 회수되지 않은 예외를 남기지 않는다
+        g = await Harness(tmp_path, [("attach", frida_exc("TimedOutError", "timeout")), ("spawn", 556)], cfg={"mode": "spawn", "reconnect": False}).start(1.0)
+        assert g.svc.state == HookState.DETACHED
+        g.svc._effective_mode, g.drv.spawn_gate = "spawn", asyncio.Event()
+        await g.svc.on_device(True)
+        await g.vt.advance(4.0)
+        assert _app_calls(g).count("spawn") == 2
+        loop.call_later(0.05, g.drv.spawn_gate.set)
+        await g.stop()
+        assert g.drv.suspended == set()
+        del attach, queued, stops, fut
+        assert await errors() == []
+    run(main())
+
+
+def test_evidence_is_written_even_if_the_device_never_answers_the_detach(tmp_path, monkeypatch):
+    """응답 없는 기기: 세션 분리를 기다리다 상한에 걸려도 관측과 세션 정보는 저장되고 종료 상태까지 간다."""
+    monkeypatch.setattr(SVC, "STOP_SESSION_LIMIT", 0.05)
+    write_script(tmp_path, "cus", mode="custom", platforms="android")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, []).start(1.0)
+        entered, _never = _hold(h.drv, "detach")
+        h.drv.fire_message(h.drv.scripts["cus"], {"type": "send", "payload": evidence("cus")}, None)
+        stopping = asyncio.get_running_loop().create_task(h.svc.stop())
+        assert await h.vt.wait_real(entered.is_set)
+        folder = h.sessions_dir() / h.svc.session_id
+        assert "Cipher.getInstance" in (folder / "cus.jsonl").read_text(encoding="utf-8")   # 분리를 기다리기 전에 이미 저장
+        await asyncio.wait_for(stopping, 3)
+        assert h.svc.state == HookState.IDLE and "후킹 세션 종료 응답 없음 → 분리 확인 없이 종료" in h.logs("warn")
+        assert json.loads((folder / "session.json").read_text(encoding="utf-8"))["timeline"][-1]["state"] == "idle"
+        await asyncio.wait_for(h.task, 5)
     run(main())

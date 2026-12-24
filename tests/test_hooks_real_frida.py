@@ -338,3 +338,59 @@ def test_virtual_file_name_in_stack_traces_and_lint_session_closed_at_stop(tmp_p
         run(main())
     finally:
         _kill(proc)
+
+
+def _process_state(pid: int) -> str:
+    """/proc 의 프로세스 상태 문자 ("t" = 추적 정지). 끝났으면 "gone"."""
+    try:
+        with open(f"/proc/{pid}/status", encoding="utf-8") as fh:
+            return next(line.split()[1] for line in fh if line.startswith("State:"))
+    except (OSError, StopIteration):
+        return "gone"
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/status"), reason="/proc 없음 (프로세스 상태 확인 불가)")
+@pytest.mark.parametrize("stage", ["spawn", "load"])
+def test_stopping_the_service_while_spawning_resumes_the_real_process(tmp_path, stage):
+    """실제 frida: 기동 요청 직후 또는 초기화 전 스크립트 적용 중에 종료해도 기동한 프로세스가 정지 상태로 남지 않는다."""
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    (hooks / "slow.js").write_text("// @xraygun name: slow\n// @xraygun mode: custom\nThread.sleep(1.5);\n", encoding="utf-8")
+    pids: list[int] = []
+
+    async def main() -> None:
+        drv = RealFridaDriver()
+        real_spawn, called, loading = drv.spawn, asyncio.Event(), asyncio.Event()
+        real_load = drv.load
+
+        async def spawn(dev, program, **aux):
+            called.set()
+            pid = await real_spawn(dev, SLEEPER, **aux)                 # 인자가 있어야 재개 뒤에도 살아 있다
+            pids.append(pid)
+            assert _process_state(pid) == "t"
+            return pid
+
+        async def load(script):
+            loading.set()
+            await real_load(script)
+        drv.spawn, drv.load = spawn, load
+        target = Target(platform="android", package="com.example.app", device="local", evidence_dir=str(tmp_path / "evidence"))
+        cfg = HooksConfig(enabled=True, scripts_dir=str(hooks), builtin="none", mode="spawn", reconnect=False)
+        svc = HookService(target, cfg, driver=drv, evidence_dir=str(tmp_path / "evidence"), project_dir=tmp_path)
+        bridge = FakeEngineBridge(items={}, target=target, evidence_dir=str(tmp_path / "evidence"))
+        task = asyncio.create_task(svc.run(bridge))
+        await asyncio.wait_for((called if stage == "spawn" else loading).wait(), 20)
+        await svc.stop()
+        await asyncio.wait_for(task, 5)
+        # 세션을 분리하면 frida 가 에이전트를 내리는 동안(10 ms 안팎) 다시 추적 정지로 보인다 → 잠시 뒤의 상태로 판정
+        await asyncio.sleep(0.5)
+        assert len(pids) == 1 and _process_state(pids[0]) == "S", bridge.log_messages()
+        assert f"기동 후 종료 요청 → 일시 정지 프로세스 재개 (pid {pids[0]})" in bridge.log_messages("warn")
+    try:
+        run(main())
+    finally:
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass

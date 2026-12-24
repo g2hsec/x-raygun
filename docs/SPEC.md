@@ -523,7 +523,8 @@ idevicesyslog 1.3.0 형식 상태 줄과 `<private>` 마스킹 줄. 테스트의
   version}}`. `plugin_state` 는 `_ctx_state` 중 JSON 직렬화 가능한 값만(logcat 커서 `last_ts`, 누적 탐지 수, 집계 시작 시각 `since`,
   스크린샷 보관 목록, 사용자 탐지 결과 등; 객체·집합은 프로세스 안에서만 유지) 담고 시작 시 복원해 누적 집계를 이어 간다(복원 건수
   로그). 저장은 tmp 작성 후 교체이며 OSError(Windows 파일 잠금 등)는 0.2초 간격 3회 재시도 후 경고 로그로 남기고 예외를 전파하지
-  않는다. 직렬화 불가 값은 문자열화(`default=str`). 해석 불가 파일은 `.bak` 보존 후 초기 상태, `running` 은 `pending` 으로 복원.
+  않는다. 직렬화 불가 값은 문자열화(`default=str`). 해석 불가 파일은 `.bak` 보존 후 초기 상태, `running` 은 `pending` 으로 복원
+  (강제 종료 뒤에만 남는다: 정상 종료로 중단된 점검은 실행 전 상태와 잠금을 저장하고, 실행 중 입력한 수동 판정과 초기화는 유지).
 - 로그 level: info / ok / warn / fail / error. 항목 판정 로그 `<ID> <제목>: <상태> - <요약>` 의 요약은 160자, 실행 도중 수동 판정이
   입력된 항목의 `수동 판정 유지` 안내에 병기하는 자동 결과 요약은 120자에서 자르며 잘린 경우에만 끝에 `…`(U+2026) 를 붙인다
   (`xraygun/engine.py` 의 `_clip`; 상태의 `note`/`auto_summary` 는 자르지 않는다).
@@ -720,7 +721,7 @@ stdout/stderr 가 UTF-8 이 아니면(Windows cp949 콘솔·파이프) `reconfig
   8927–8929 Burp 전송 확장 시험. 환경 변수 `XRAYGUN_SKIP_REAL_FRIDA`(로컬 프로세스 주입
   시험 생략), `XRAYGUN_MITM_PYTHON`(mitmproxy 가 설치된 별도 Python, 없으면 애드온 자체 시험·mitmdump 재생 시험 skip). `frida`·`mitmproxy`·`mitmdump`·Chrome·`node` 가
   필요한 시험은 없으면 사유와 함께 skip 하고 실패하지 않는다. `gradle`·`java` 가 없거나 Maven Central 의존성을 해석할 수 없으면(오프라인 캐시 없음) Burp 빌드 시험은
-  사유와 함께 skip. 시험은 주입 시계·가짜 대역으로 50 ms 를 넘는 sleep 없이 돈다. 전체 `pytest -q`(3,444개)는
+  사유와 함께 skip. 시험은 주입 시계·가짜 대역으로 50 ms 를 넘는 sleep 없이 돈다. 전체 `pytest -q`(3,607개)는
   검증 환경에서 약 5분(P14 최종 측정: 3,390개 통과·2개 skip(프로젝트 venv 의 mitmproxy 부재, AF_INET6 미지원 환경의 실제 `[::1]` 바인드 시험), 285.7초,
   `XRAYGUN_MITM_PYTHON` 지정, 실 Frida 주입·헤드리스 Chromium·mitmdump 재생·Burp 전송 확장 Gradle 빌드와 JUnit·Caido 전달 플러그인 node 시험 포함).
   지원 하한 Python 3.10.20(약 100자 `TMPDIR`)은 3,383개 통과·9개 skip(305.9초), 3.11.18(126자 `TMPDIR`)은 3,383개 통과·9개 skip(293.6초), 두 버전 모두
@@ -812,13 +813,38 @@ stdout/stderr 가 UTF-8 이 아니면(Windows cp949 콘솔·파이프) `reconfig
 | `connecting` → `detached` (server-wait) | `ServerNotRunningError`, `access == "jailed"`, `NotSupportedError: Need Gadget…` | 13.3 진단 문구 + `frida-server 실행 후 자동 재접속 (30초 주기, 즉시 재시도: xraygun hooks attach)`; `SERVER_WAIT_POLL_SECONDS = 30` 폴링, 시도 미소모, 로그는 첫 실패와 10회마다(`SERVER_WAIT_LOG_EVERY`); `hooks.reconnect: false` 면 폴링 없이 `자동 재접속 비활성 (hooks.reconnect: false) → frida-server 실행 후 xraygun hooks attach 로 수동 재시도` (B65) |
 | `waiting` → `connecting` → `attached` | 3초 재확인에서 pid 발견 | `앱 프로세스 탐지: pid {pid} → 부착 시작`, `후킹 세션 부착: pid {pid} ({process}) → 스크립트 {n}개 적용 시작` (stage `late`) |
 | `connecting` → `spawned` → `attached` | spawn 모드: `spawn(identifier, **spawn_aux)` → `attach(pid)` → autorun 스크립트 순차 적용(stage `early`) → 모두 적용 또는 `resume_grace` 경과 시 `resume(pid)` | `앱 기동(일시 정지): pid {pid} → 초기화 전 스크립트 {n}개 적용`, `앱 재개: pid {pid} (스크립트 {loaded}/{n} 적용, {ms}ms)`. `target.extra.process` 는 attach 선택자이므로 spawn 은 항상 `target.package` 를 기동하고 `target.extra.process ({process}) 는 attach 모드 선택자 → spawn 모드는 패키지 {package} 기동` 을 1회 남긴다 (B72) |
+| `spawned` → `detached` | 재개 요청의 연결 오류·시간 초과 | 아래 `앱 재개 보장` 에 따라 재개를 다시 요청한 뒤 세션을 닫음. `앱 재개 시간 초과 ({attach_timeout}초) → 기기·frida-server 상태 확인` 등 13.3 진단, 재부착은 attach 모드 |
+| `spawned` → `error` | 기기가 재개를 거절(`PermissionDeniedError`, `NotSupportedError` 등) | 다시 요청해도 거절되면 앱을 종료하고 세션을 닫음. 13.3 진단, 자동 재부착 없음 |
 | `attached`/`spawned` → `detached` | `session.on("detached", reason, crash)`(`application-requested` 제외) 또는 엔진의 기기 해제 | `후킹 세션 분리: reason={reason}`, 크래시 보고 저장, 스크립트 `destroyed`, 버퍼 유지, 연결 항목 전체 `trigger_checks(by="hook-end")` |
-| `detached` → `connecting`/`waiting` | `reconnect: true` 이고 사유가 `application-requested` 가 아니면 `min(60, reconnect_delay × 2^(n-1))` 백오프 뒤 재확인 | `앱 프로세스 재탐지 → 재부착 시도 {n}/{max}`; 시도 횟수는 `attach()`/`spawn()` 자체 실패와 `connection-terminated` 만 센다. spawn 모드는 재기동하지 않고 같은 패키지의 attach 대기로 전환 (`재기동 감지 시 attach 모드로 부착 (초기화 구간 미관측)`) |
-| `detached` → `error` | 시도 소진 | `재부착 {max}회 실패 → 수동 재시작 필요 (xraygun hooks attach)`; `reconnect_max: 0` 이면 `재부착 비활성 (hooks.reconnect_max: 0) → 수동 재시작 필요 (xraygun hooks attach)`. 시도는 이번 실행에서 부착된 적이 있거나 `attach()` 자체가 실패했을 때만 세므로 첫 연결(기기 미검출·frida-server 대기)은 소모하지 않는다 (B72) |
+| `detached` → `connecting`/`waiting` | `reconnect: true` 이고 사유가 `application-requested` 가 아니면 `min(60, reconnect_delay × 2^(n-1))` 백오프 뒤 재확인 | `앱 프로세스 재탐지 → 재부착 시도 {n}/{max}`; 시도 횟수는 `attach()`/`spawn()` 자체 실패와 전송 오류(`TransportError`)를 항상 세고, 부착 전 단계(기기·앱 조회, 남은 앱 재개)의 실패는 재접속이 `connection-terminated` 또는 연결·부착·재개 실패로 시작했을 때만 센다(기기 소실·앱 미실행·frida-server 대기로 시작했으면 세지 않음). spawn 모드는 재기동하지 않고 같은 패키지의 attach 대기로 전환 (`재기동 감지 시 attach 모드로 부착 (초기화 구간 미관측)`) |
+| `detached` → `error` | 시도 소진 | `재부착 {max}회 실패 → 수동 재시작 필요 (xraygun hooks attach)`; `reconnect_max: 0` 이면 `재부착 비활성 (hooks.reconnect_max: 0) → 수동 재시작 필요 (xraygun hooks attach)`. 시도는 이번 실행에서 부착된 적이 있거나 `attach()` 자체가 실패했을 때만 세므로 첫 연결(기기 미검출·frida-server 대기)은 소모하지 않으며, 재부착 요청 1건은 실패해도 한 번만 센다 (B72) |
 | 임의 → `connecting` (새 세션) | `POST /api/hooks/restart`, `xraygun hooks restart`, 대시보드 `재시작` | 이전 세션 연결 항목 `hook-end` 평가 → 스크립트 해제 → 버퍼 비움(복원 없음) → 새 `session_id` 로 부착 (`후킹 세션 재시작: 새 세션 {new} (이전 관측 버퍼 초기화, 증적은 hooks/{old}/ 에 보존)`) |
 | 임의 → `idle` | `POST /api/hooks/detach`, `xraygun hooks detach`, 엔진 종료 | 로드된 스크립트 `unload()`(`InvalidOperationError` 무시) → `session.detach()`, `eternalize()` 는 호출하지 않음 (`후킹 세션 종료 (요청)`) |
 | `connecting` → `error` | 비일시적 실패(13.3 진단 표) 또는 `attach_timeout` 초과 | `후킹 서비스 오류: {diagnostic}` |
 
+- 앱 재개 보장: `spawn()` 이 pid 를 돌려준 뒤 `resume()` 이 성공하기 전까지 서비스가 앱을 맡는다(`_suspended`). 그 사이 종료 요청·작업 취소·세션 분리·세션 닫기(버전 불일치 등)·예외가 나면
+  `resume` 을 요청하고(`RELEASE_TIMEOUT` 4초) `{사유} → 일시 정지 프로세스 재개 (pid {pid})` 를 남긴다. 사유는 `기동 후 종료 요청`·`기동 후 부착 실패`·`기동 후 세션 분리`·`기동 후 세션 종료`·
+  `기동 후 스크립트 적용 중단`·`기동 후 재개 실패`·`기동 대기 종료 뒤 기동 완료`.
+  - 실패 처리: 연결 오류(`NO_ANSWER_ERRORS`)는 한 번 더 요청하고 `{사유}, 재개 불가 (연결 끊김) → 재연결 시 재개, …`, 응답 시간 초과는 `{사유}, 재개 응답 없음 (4초) → …`.
+    두 경우는 요청이 처리됐는지 알 수 없으므로 종료하지 않는다(이미 재개된 앱을 종료하게 됨). 기기가 재개를 거절했을 때만 `kill` 을 요청한다(`{사유}, 재개 불가 → 일시 정지 프로세스 종료 (pid {pid})`,
+    실패하면 `{사유}, 재개·종료 불가 → 앱이 멈춰 있으면 기기에서 강제 종료 후 재실행 (pid {pid})`). 다음 연결에서 거절된 경우의 사유는 `재연결`. `프로세스 없음`·`invalid PID` 응답과 프로세스가 끝난
+    분리(`process-terminated`)는 재개·종료 대상이 아니다.
+  - 남은 앱: 재개를 확인하지 못한 앱(`_stuck_apps`: 기기 id 와 pid)과 기동 응답을 잃어 pid 를 모르는 앱(`_lost_spawns`: 기기 id 별 1건, `앱 기동 응답 유실 (연결 끊김) → …`)은 `_resume_leftover` 가 재개한다
+    (`재연결 → 일시 정지 프로세스 재개 (pid {pid})`). 기기 선택 직후·부착 직전·앱 대기의 재확인마다 부르며, 재개에 성공하거나 정지된 앱이 아닐 때만 부착한다. pid 를 모르는 앱은 `target.extra.process` 와
+    무관하게 `target.package` 로 찾고, 기기가 기동을 늦게 마칠 수 있으므로(기기 측 상한 20초) 응답을 잃은 뒤 `SPAWN_SETTLE_SECONDS`(30초) 동안은 앱이 없거나 이전 프로세스만 보여도 다시 찾는다.
+    부착·앱 대기가 돌지 않는 동안(`idle`·`error`·`hooks.reconnect: false`, 재접속 백오프 대기, 다른 기기에서의 앱 대기)에는 `_leftover_loop` 가 `LEFTOVER_POLL_SECONDS`(5초)마다 재개를 요청하고(응답은 부착할 때처럼 `attach_timeout` 까지 대기), 남은 앱이 없으면 끝난다(상태는 바꾸지 않음).
+    이 요청과 `detach`·종료 때의 요청(`_release_leftover`)은 실패하면 기기를 새로 찾아 다시 보낸다(USB 를 다시 꽂으면 이전 기기 객체는 되살아나지 않음).
+    기기는 기동할 때의 id 로 찾고(USB 기기가 2대 이상이어도 찾을 수 있음) 그 id 가 없으면 설정대로 찾는다(이때 USB 기기가 2대 이상이면 찾지 못함). 같은 기기가 다른 id 로 돌아올 수 있으므로(USB 시리얼 → 무선 adb 주소) id 가 다른
+    기기에도 재개는 요청하지만, 그 기기가 거절해도 종료하거나 남은 앱을 지우지 않고, 그 앱을 찾는 앱 목록 요청이 실패하거나 `RELEASE_TIMEOUT`(4초)을 넘겨도 그 기기의 부착은 계속한다. 재개 요청에 답이 없으면 id 가 달라도 부착하지 않는다. pid 를 모르는 앱은 id 가 다른 기기에서 재개에 성공해도 기록을 남긴다(전에 frida 로 기동한 다른 앱일 수 있음).
+    frida-server 는 접속이 끊겨도 앱을 정지 상태로 붙잡고 새 접속의 재개를 받는다. 이미 재개한 pid 의 요청은 효과 없이 성공하고, frida-server 가 기동하지 않은 pid 는 `invalid PID` 로 거절된다.
+    같은 앱의 이전 기동이 끝나지 않아 거절된 요청(`already in progress`)은 응답 유실이 아니므로 `이전 앱 기동 요청 처리 중 → 기동 완료 후 부착` 으로 알리고 재접속 주기에 맡긴다.
+  - 종료 순서: `spawn()` 요청은 호스트가 취소해도 기기에서 끝까지 처리되므로 취소하지 않고, `attach_timeout` 뒤 늦게 온 pid 도 재개한다. `stop()` 은 스크립트 해제보다 먼저 앱을 정리한다(`_settle_app`):
+    진행 중인 기동·재개를 `STOP_APP_TIMEOUT`(5초)까지 기다리고, 남은 앱은 그 안에서 되풀이해 요청하며, 확인하지 못하면 `앱 기동·재개 응답 없음 (5초) → …` 또는 `종료 전 앱 재개 미확인 → …` 를 남긴다.
+    이어서 증적을 기록하고, 세션 분리는 시작부터 `STOP_SESSION_LIMIT`(6.5초, 엔진의 서비스 종료 상한 8초보다 짧음)까지만 기다린다(`후킹 세션 종료 응답 없음 → 분리 확인 없이 종료`). 겹쳐 부른 `stop()` 은 같은
+    정리를 함께 기다리고, 정리 작업이 밖에서 취소되면(Ctrl-C 재입력) 남은 정리를 이어서 한다. `stop()` 중의 명령은 409 `후킹 서비스 종료 중 → 서버 재시작 후 재요청`.
+  - 서버 종료: `serve`·`start` 는 종료 신호를 받으면 열린 요청이 끝나기를 기다리기 전에 `Engine.begin_stop()` 으로 `stop()` 을 시작한다. 그 뒤로는 새 점검을 시작하지 않고(실행 슬롯을 기다리던 점검 포함), 실행 중이던 `hook.*` 스펙의 결과는
+    버린다(먼저 분리된 세션 때문에 저장된 판정이 `관찰 스크립트 미적용` 으로 바뀌지 않게). 이때는 대시보드·TUI 가 닫혀 로그를 볼 수 없으므로 종료 중의 오류 로그(`Engine.stop_errors`, 마지막 상태 저장 실패 `종료 전 상태 저장 실패 (…) → …` 포함)를
+    끝날 때 표준 오류로 출력한다. 정리 중에 다시 받은 SIGTERM 은 무시한다.
 - 요청 직렬화: `attach|detach|restart|load|unload|reload|probe|import|post` 명령은 `command(action, *, script, mode, params, session)` 으로 하나의 명령 큐에서
   순서대로 처리되며 전이 중 충돌 요청은 409 `전환 진행 중 → 완료 후 재요청`, 부착 중 attach 는 409 `이미 부착된 세션 → 분리 후 재시도`.
 - `reachable()`(잠금 없는 동기 읽기): `attached`·`spawned`·`waiting` 이면 참, `detached` 는 버퍼(복원 포함)에 이벤트가 있을 때만 참, `idle`·`connecting`·`error`
@@ -878,14 +904,14 @@ progress, bridges_loaded, error, load_seq`(로드 순서: 마지막으로 로드
 - 프로세스 선택: `target.extra.process`(pid 정수 → `attach(pid)`, 이름 → fnmatch, 중복 일치는 `프로세스명 중복 일치 ({names}) → target.extra.process 를 정확한
   이름 또는 pid 로 지정`), 없으면 `target.package`. Android 다중 프로세스 앱은 패키지 이름과 같은 주 프로세스만 부착하고 나머지는 1회 안내
   (`보조 프로세스 {n}개 미계측: {names} → target.extra.process 로 선택 가능`). 자식·spawn 게이팅과 `eternalize()` 는 쓰지 않는다.
-- 버전 정책: 첫 `hello.fridaVersion` 을 호스트 `frida.__version__` 과 비교해 `hooks.version_policy` 가 `strict` 면 `error`, `warn`(기본)이면 경고와
-  `frida.version_match: false`, `ignore` 면 로그만. 기기·호스트 시각 차이 `skew_ms = hello.deviceNow − 수신 시각` 이 2초(`SKEW_WARN_MS`)를 넘으면
+- 버전 정책: 부착마다 첫 `hello.fridaVersion` 을 호스트 `frida.__version__` 과 비교해 `hooks.version_policy` 가 `strict` 면 `error`, `warn`(기본)이면 경고와
+  `frida.version_match: false`, `ignore` 면 로그만(`warn`·`ignore` 는 서버 버전이 바뀔 때와 `hooks restart` 로 시작한 새 세션에서만 문구를 남김). 기기·호스트 시각 차이 `skew_ms = hello.deviceNow − 수신 시각` 이 2초(`SKEW_WARN_MS`)를 넘으면
   `기기·호스트 시각 차이 {s}초 → 귀속 창 보정 적용`.
 - 진단 표(`diagnose(exc)`, 상태·문구): `InvalidArgumentError: device not found` → `detached` 백오프 `기기 미검출 ({id}) → adb devices / idevice_id -l 로 연결 확인,
   hooks.device_timeout 조정`; `ServerNotRunningError` → `server-wait`(`detached` + `frida-server 연결 실패 → …` + 30초 주기 자동 재접속 문구, B65); `ProtocolError` → `error` `frida-server 프로토콜 불일치 → 호스트
   frida {host} 와 동일 버전의 frida-server 설치 필요`; `NotSupportedError(jailed)`·`access == "jailed"` → `server-wait`; `ProcessNotFoundError` → 재탐지(3회) 또는 중복 일치 `error`,
   프로세스명 선택자가 미실행이면 `waiting`(`지정 프로세스 미실행 …`, B72);
-  `TimedOutError` → `detached`(spawn 은 `앱 기동 대기 시간 초과 ({attach_timeout}초, 기기 측 20초 제한) → 패키지명·기기 상태 확인`); `ExecutableNotFoundError`,
+  `TimedOutError` → `detached`(spawn 은 `앱 기동 대기 시간 초과 ({attach_timeout}초, 기기 측 20초 제한) → 패키지명·기기 상태 확인`, 재개는 `앱 재개 시간 초과 ({attach_timeout}초) → 기기·frida-server 상태 확인`); `ExecutableNotFoundError`,
   `PermissionDeniedError`, `AddressInUseError`, 지원하지 않는 세션 옵션 → `error`; `TransportError`·`connection-terminated` → `detached` 후 재접속;
   `InvalidOperationError`(이미 소멸) 무시; `OperationCancelledError` → `후킹 작업 취소 (요청)`. 모든 스크립트가 적용 실패하면 `attached` 상태에 진단
   `로드된 스크립트 없음 → xraygun hooks lint 로 구문 확인`. 점검자용 문제 해결 표는 docs/HOOKS.md 19절.
@@ -1335,7 +1361,7 @@ Frida 17 은 `Java`/`ObjC`/`Swift` 전역을 내장하지 않는다. `assemble_s
 | `GET /api/hooks/scripts` | – | – | 스크립트 카탈로그 (`scripts()`) |
 | `GET /api/hooks/events?script=&item=&kind=&since=&limit=200` | – | – | `{"events": [HookEvent…], "last_seq"}` (limit ≤ 1000). `since=0`(기본): 최신 `limit` 건을 오름차순으로(`last_seq` = 최신 seq; `buffers.last_seq` 에서 4배씩 넓히는 창 조회, 링 전체 복사 없음); `since>0`: 그 seq 뒤의 증분. `item=`: 그 항목을 지목한 이벤트 + 항목에 연결된 스크립트(`hook_scripts_for_item`: 머리말 `items`, 스펙 `scripts`/`script` 의 `resolve_scripts` 결과, 최근 `hook.*` 결과의 `data.scripts`)의 항목 미지정 이벤트 |
 | `GET /api/hooks/scripts/{name:path}/source` | – | – | 원문(조립 전) `text/plain; charset=utf-8` + `Content-Disposition: attachment; filename="{name}.js"`; 404 `알 수 없는 스크립트: {name}`; 다른 플랫폼 전용 내장 스크립트는 409 `플랫폼 불일치: {name} ({platform} 전용, 대상 {target})`(`builtin_platform_mismatch`, `hooks load` 와 같은 문구). `{name:path}` 는 이름 또는 프로젝트 상대 경로(`custom/sub.js`; `script_ref_checked`: 절대 경로·드라이브·`..`·빈 구간·NUL 은 400, 경로 참조는 카탈로그 항목의 경로 접미로만 대응하며 다른 파일은 읽지 않음) |
-| `POST /api/hooks/attach` · `/restart` | Origin | `{"mode": "attach"\|"spawn"\|null}` | `status()`; 409 `이미 부착된 세션 → 분리 후 재시도`(attach), 409 `전환 진행 중 → 완료 후 재요청` |
+| `POST /api/hooks/attach` · `/restart` | Origin | `{"mode": "attach"\|"spawn"\|null}` | `status()`; 409 `이미 부착된 세션 → 분리 후 재시도`(attach), 409 `전환 진행 중 → 완료 후 재요청`; 서버 종료 중에는 모든 명령이 409 `후킹 서비스 종료 중 → 서버 재시작 후 재요청` |
 | `POST /api/hooks/detach` · `/probe` | Origin | – | `status()` (probe 는 플랫폼 프로브 스크립트를 즉시 적용, 미부착이면 409 `후킹 세션 미부착 → 부착 후 재요청`) |
 | `POST /api/hooks/import` | Origin | `{"session": "hk-…"}` | `status()`; 404 `복원할 후킹 세션 없음: {id}`; 409 `패키지 불일치: {pkg} ≠ {target}` |
 | `POST /api/hooks/scripts/{name:path}/load` · `/unload` · `/post` | Origin | load `{"params": {...}}`, post `{"message": {...}}` | 스크립트 상태 (`post` 는 `{"ok": true}`, 점검자 → 스크립트 `recv`); `{name:path}` 규칙은 `source` 와 같음; 404; 409 공유 훅 대상 규칙; 422 `{"detail": "훅 스크립트 검증 실패", "issues": [...]}` |

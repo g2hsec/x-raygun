@@ -27,6 +27,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -183,6 +184,7 @@ HOOK_ITEM_RX = re.compile(r"^(STORAGE|CRYPTO|AUTH|NETWORK|PLATFORM|CODE|RESILIEN
 HOOK_TEMPLATES: tuple[str, ...] = ("basic", "java-method", "objc-method", "native-export")
 HOOKS_RUN_DURATION = 30                     # xraygun hooks run 기본 관찰 시간(초)
 HOOKS_RUN_POLL = 0.2                        # 부착 대기·관찰 중 상태 확인 주기(초)
+HOOKS_RUN_STOP_TIMEOUT = 8.0                # 신호로 중단할 때 서비스 정상 종료(앱 재개·스크립트 해제·증적 기록)를 기다리는 상한(초)
 MITMPROXY_DEFAULT_CA = Path.home() / ".mitmproxy" / "mitmproxy-ca-cert.pem"
 
 # status 표: 비고 열은 기본적으로 한 줄(말줄임)로 표시하고 --wide 에서만 전체를 접어 보여 준다.
@@ -887,13 +889,21 @@ def cmd_serve(args: argparse.Namespace, io: IO) -> int:
         pass
     finally:
         _remove_server_marker(marker)
+        _print_stop_errors(engine, io)
     return 0
+
+
+def _print_stop_errors(engine: Any, io: IO) -> None:
+    """종료 중의 오류(재개하지 못한 앱 안내 등)는 대시보드·TUI 가 닫힌 뒤에 나온다 → 표준 오류로 알린다."""
+    for msg in engine.stop_errors:
+        io.warn(msg)
 
 
 SIGTERM_EXIT_CODE = 128 + int(signal.SIGTERM)   # SIGTERM 으로 끝난 serve/start 의 종료 코드 (143)
 
 
 def _raise_sigterm_exit(signum: int, frame: Any) -> None:
+    signal.signal(signum, signal.SIG_IGN)               # 정리 중에 다시 받은 SIGTERM 은 엔진 종료(앱 재개, 상태 저장)를 끊지 않는다
     raise SystemExit(128 + int(signum))
 
 
@@ -944,6 +954,7 @@ def cmd_start(args: argparse.Namespace, io: IO) -> int:
             tui_app.run()
     finally:
         _remove_server_marker(marker)
+        _print_stop_errors(engine, io)
     return SIGTERM_EXIT_CODE if getattr(tui_app, "return_code", None) == SIGTERM_EXIT_CODE else 0
 
 
@@ -2397,6 +2408,11 @@ class _CliBridge:
         self.triggers: list[tuple[str, set[str], str]] = []
         self.reachable_changes: list[bool] = []
         self.event_lines: list[str] = []
+        self.stop_from: int | None = None           # 서비스 종료를 시작한 시점의 로그 위치
+
+    def mark_stop(self) -> None:
+        if self.stop_from is None:
+            self.stop_from = len(self.logs)
 
     @property
     def loop(self) -> asyncio.AbstractEventLoop | None:
@@ -2483,6 +2499,71 @@ def _script_load_counts(status: dict[str, Any]) -> tuple[int, int]:
     return loaded, loaded + pending
 
 
+@contextlib.contextmanager
+def _signals_cancel_current_task() -> Iterator[list[int]]:
+    """실행 중인 비동기 작업을 SIGINT·SIGTERM 이 취소하게 한다 (받은 신호 번호 목록을 돌려준다). 기본 처리로는 SIGTERM 이 정리 없이 프로세스를
+    끝내고, Python 3.10 의 Ctrl-C 는 모든 작업을 한꺼번에 취소해 서비스 stop() 이 앱을 재개할 틈이 없다. 첫 신호 뒤에는 기본 처리로 바꿔
+    정리 중 다시 누른 Ctrl-C 로 바로 끝낼 수 있고, 끝나면 원래 처리기를 되돌린다. 무시하도록 지정된 신호(셸의 배경 실행)는 그대로 둔다.
+    주 스레드가 아니면 아무것도 하지 않는다."""
+    loop, task = asyncio.get_running_loop(), asyncio.current_task()
+    received: list[int] = []
+    previous: dict[int, Any] = {}
+    default = {signal.SIGINT: signal.default_int_handler, signal.SIGTERM: signal.SIG_DFL}
+
+    def interrupt(signum: int) -> None:
+        if received:
+            return
+        received.append(int(signum))
+        for number in previous:
+            _reset(number, default[number])
+        if task is not None:
+            task.cancel()
+
+    def _reset(signum: int, handler: Any) -> None:
+        with contextlib.suppress(NotImplementedError, ValueError, RuntimeError):
+            loop.remove_signal_handler(signum)
+        with contextlib.suppress(ValueError, OSError, TypeError):
+            signal.signal(signum, handler)
+
+    if threading.current_thread() is threading.main_thread():
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            before = signal.getsignal(signum)
+            if before is None or before == signal.SIG_IGN:
+                continue
+            try:
+                loop.add_signal_handler(signum, interrupt, signum)
+            except (NotImplementedError, ValueError, RuntimeError):      # Windows 이벤트 루프: 신호를 루프로 넘겨 같은 처리를 한다
+                try:
+                    signal.signal(signum, lambda number, _frame: loop.call_soon_threadsafe(interrupt, number))
+                except (ValueError, OSError):
+                    continue
+            previous[signum] = before
+    try:
+        yield received
+    finally:
+        for signum, before in previous.items():
+            _reset(signum, before)
+
+
+async def _hooks_run_guarded(svc: Any, bridge: _CliBridge, **kw: Any) -> dict[str, Any]:
+    """_hooks_run_async + 중단 처리: 신호로 취소되면 서비스를 정상 종료(일시 정지된 앱 재개, 스크립트 해제, 증적 기록)한 뒤 {"signal": 번호} 를
+    돌려준다."""
+    with _signals_cancel_current_task() as received:
+        try:
+            return await _hooks_run_async(svc, bridge, **kw)
+        except asyncio.CancelledError:
+            bridge.mark_stop()
+            try:
+                await asyncio.wait_for(svc.stop(), HOOKS_RUN_STOP_TIMEOUT)
+            except asyncio.TimeoutError:
+                kw["io"].warn(f"후킹 서비스 종료 시간 초과 ({HOOKS_RUN_STOP_TIMEOUT:.0f}초) → 강제 진행")
+            except Exception as e:  # noqa: BLE001 - 정리 실패가 중단을 막지 않는다
+                kw["io"].warn(f"후킹 서비스 종료 오류: {type(e).__name__}: {e}")
+            if not received:
+                raise
+            return {"signal": received[0]}
+
+
 async def _hooks_run_async(svc: Any, bridge: _CliBridge, *, duration: float, scripts: Sequence[str], wait_timeout: float, io: IO,
                            quiet: bool, sleep: Callable[[float], Any] = asyncio.sleep,
                            clock: Callable[[], float] = time.monotonic, load_budget: float = 0.0) -> dict[str, Any]:
@@ -2528,6 +2609,7 @@ async def _hooks_run_async(svc: Any, bridge: _CliBridge, *, duration: float, scr
         errors.append(f"스크립트 적용 미완료 ({loaded}/{total}, 예산 {int(load_budget)}초 초과) → hooks.load_budget 상향 또는 스크립트 init 단축")
     else:
         errors.append(f"부착 실패: {status.get('state_ko') or status.get('state')} ({status.get('diagnostic') or status.get('detail') or '-'})")
+    bridge.mark_stop()
     try:
         await svc.stop()
     except Exception as e:  # noqa: BLE001
@@ -2583,11 +2665,18 @@ def cmd_hooks_run(args: argparse.Namespace, io: IO) -> int:
     if not quiet:
         io.say(f"후킹 서비스: {getattr(svc, 'description', '-')} / 모드 {cfg.hooks.mode} / 관찰 {args.duration}초", style="bold")
     try:
-        result = asyncio.run(_hooks_run_async(svc, bridge, duration=float(args.duration), scripts=scripts, wait_timeout=wait_timeout,
-                                              io=io, quiet=quiet, load_budget=float(getattr(cfg.hooks, "load_budget", 120))))
+        result = asyncio.run(_hooks_run_guarded(svc, bridge, duration=float(args.duration), scripts=scripts, wait_timeout=wait_timeout,
+                                                io=io, quiet=quiet, load_budget=float(getattr(cfg.hooks, "load_budget", 120))))
     except KeyboardInterrupt:
-        io.warn("사용자 중단")
-        return 130
+        result = {"signal": int(signal.SIGINT)}
+    stopping = bridge.logs[bridge.stop_from:] if quiet and bridge.stop_from is not None else []
+    for level, msg, _item, _category in stopping:           # --json: 종료 중의 오류(재개하지 못한 앱 안내)는 표준 오류로 남긴다
+        if level == "error":
+            io.warn(msg)
+    if result.get("signal"):
+        interrupted = result["signal"] == int(signal.SIGINT)
+        io.warn("사용자 중단" if interrupted else "종료 신호 수신 (SIGTERM) → 관찰 중단")
+        return 128 + int(result["signal"])
     status = result["status"]
     rows = _hooks_run_rows(svc, status) if (result["attached"] or args.json) else []
     session = status.get("session_id")

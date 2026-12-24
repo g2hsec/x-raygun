@@ -1257,7 +1257,7 @@ def test_hooks_run_waits_for_script_loading_within_the_load_budget():
         now[0] += float(seconds)
         await asyncio.sleep(0)
 
-    bridge = SimpleNamespace(event_lines=[])
+    bridge = SimpleNamespace(event_lines=[], mark_stop=lambda: None)
     svc = _LoadingHookService(lambda: now[0], load_seconds=30.0)              # 기한 11초 < 적용 31초
     result = asyncio.run(cli._hooks_run_async(svc, bridge, duration=2.0, scripts=[], wait_timeout=11.0, io=cli.IO(), quiet=True,
                                               sleep=sleep, clock=lambda: now[0], load_budget=60.0))
@@ -1272,6 +1272,221 @@ def test_hooks_run_waits_for_script_loading_within_the_load_budget():
     assert 25.0 <= now[0] <= 28.0
     assert cli._scripts_loading({"state": "connecting", "attached_at": None}) is False
     assert cli._script_load_counts({"scripts": [{"state": "loaded"}, {"state": "pending", "autorun": True}, {"state": "pending"}]}) == (1, 2)
+
+
+class _InterruptedHookService(_LoadingHookService):
+    """관찰이 시작되면 이 프로세스에 신호를 보내는 가짜 서비스. stop() 은 앱 재개처럼 시간이 걸리고 끝나면 stopped_count 를 올린다."""
+
+    description = "시험"
+
+    def __init__(self, signum: int, *, error: str | None = None, earlier: str | None = None, stop_seconds: float = 0.05) -> None:
+        super().__init__(time.monotonic, load_seconds=500.0)
+        self.signum, self.error, self.earlier, self.stop_seconds, self.stopped_count = signum, error, earlier, stop_seconds, 0
+        self.stopping_since: float | None = None
+
+    async def run(self, bridge: Any) -> None:
+        self.bridge = bridge
+        if self.earlier:
+            await bridge.log(self.earlier, "error")
+        if self.signum:
+            asyncio.get_running_loop().call_later(0.05, os.kill, os.getpid(), self.signum)
+        await super().run(bridge)
+
+    async def stop(self) -> None:
+        self.stopping_since = time.monotonic()
+        if self.error:
+            await self.bridge.log(self.error, "error")
+        await asyncio.sleep(self.stop_seconds)
+        self.stopped_count += 1
+        await super().stop()
+
+
+@pytest.fixture
+def own_signal_handlers():
+    """시험 동안의 신호 처리기: 도구가 처리기를 달지 못하면 시험 프로세스가 끝나는 대신 여기에 기록된다."""
+    caught: list[int] = []
+
+    def handler(signum: int, _frame: Any) -> None:
+        caught.append(signum)
+    before = {n: signal.signal(n, handler) for n in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield SimpleNamespace(handler=handler, caught=caught)
+    finally:
+        for n, h in before.items():
+            signal.signal(n, h)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="os.kill 로 신호를 보낼 수 없음")
+@pytest.mark.parametrize("loop_signals", [True, False], ids=["loop", "no-loop-handler"])
+@pytest.mark.parametrize("signum, code, text", [(signal.SIGINT, 130, "사용자 중단"),
+                                                (signal.SIGTERM, 143, "종료 신호 수신 (SIGTERM) → 관찰 중단")])
+def test_hooks_run_stops_the_service_when_interrupted(tmp_path, capsys, monkeypatch, own_signal_handlers, signum, code, text, loop_signals):
+    """Ctrl-C·SIGTERM 으로 중단해도 서비스 stop() 을 끝까지 실행하고(spawn 으로 일시 정지된 앱 재개, 증적 기록) 원래 신호 처리기를 되돌린다.
+    이벤트 루프가 신호 처리기를 지원하지 않는 환경(Windows)에서도 같다."""
+    if not loop_signals:
+        def unsupported(self, *args):
+            raise NotImplementedError
+        monkeypatch.setattr(asyncio.SelectorEventLoop, "add_signal_handler", unsupported)
+        monkeypatch.setattr(asyncio.SelectorEventLoop, "remove_signal_handler", unsupported)
+    svc = _InterruptedHookService(signum)
+    monkeypatch.setattr(cli, "_require_hooks_service", lambda cfg: svc)
+    assert main(["hooks", "run", "-p", str(write_project(tmp_path)), "--duration", "5"]) == code
+    out, err = capsys.readouterr()
+    assert svc.stopped_count == 1 and own_signal_handlers.caught == [] and text in out + err and "Traceback" not in err and _clean(out + err)
+    assert {signal.getsignal(n) for n in (signal.SIGINT, signal.SIGTERM)} == {own_signal_handlers.handler}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="os.kill 로 신호를 보낼 수 없음")
+def test_second_interrupt_ends_hooks_run_without_waiting_for_the_service(tmp_path, capsys, monkeypatch, own_signal_handlers):
+    """정리가 오래 걸릴 때 Ctrl-C 를 다시 누르면 기다리지 않고 끝난다. 그 뒤에도 원래 신호 처리기로 되돌린다."""
+    svc = _InterruptedHookService(signal.SIGINT, stop_seconds=6.0)
+    monkeypatch.setattr(cli, "_require_hooks_service", lambda cfg: svc)
+
+    def again() -> None:
+        deadline = time.monotonic() + 4
+        while svc.stopping_since is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        time.sleep(0.2)
+        os.kill(os.getpid(), signal.SIGINT)
+    thread = threading.Thread(target=again, daemon=True)
+    thread.start()
+    assert main(["hooks", "run", "-p", str(write_project(tmp_path)), "--duration", "5"]) == 130
+    thread.join(timeout=5)
+    assert svc.stopping_since is not None and time.monotonic() - svc.stopping_since < 4 and svc.stopped_count == 0
+    assert own_signal_handlers.caught == [] and "사용자 중단" in "".join(capsys.readouterr())
+    assert {signal.getsignal(n) for n in (signal.SIGINT, signal.SIGTERM)} == {own_signal_handlers.handler}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="os.kill 로 신호를 보낼 수 없음")
+def test_hooks_run_keeps_an_ignored_interrupt_ignored(tmp_path, capsys, monkeypatch, own_signal_handlers):
+    """셸이 배경으로 실행하며 무시하도록 지정한 Ctrl-C 는 관찰을 중단하지 않는다."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    svc = _InterruptedHookService(signal.SIGINT)
+    svc.load_seconds = 0.0
+    monkeypatch.setattr(cli, "_require_hooks_service", lambda cfg: svc)
+    assert main(["hooks", "run", "-p", str(write_project(tmp_path)), "--duration", "1"]) == 0
+    assert "사용자 중단" not in "".join(capsys.readouterr()) and signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="os.kill 로 신호를 보낼 수 없음")
+def test_interrupted_json_run_reports_an_unreleased_app_on_stderr(tmp_path, capsys, monkeypatch, own_signal_handlers):
+    """--json 은 진행 로그를 숨기지만, 재개하지 못한 앱의 안내와 종료 시간 초과는 표준 오류에 남긴다 (표준 출력은 비운다). 중단하기 전에 이미 해결된
+    오류는 다시 꺼내지 않는다."""
+    text = "종료 전 앱 재개 미확인 → 앱이 멈춰 있으면 기기에서 강제 종료 후 재실행 (pid 555)"
+    svc = _InterruptedHookService(signal.SIGTERM, error=text, earlier="기동 후 세션 분리, 재개 불가 (연결 끊김) → 재연결 시 재개 (pid 555)")
+    monkeypatch.setattr(cli, "_require_hooks_service", lambda cfg: svc)
+    monkeypatch.setattr(cli, "HOOKS_RUN_STOP_TIMEOUT", 0.01)
+    assert main(["hooks", "run", "-p", str(write_project(tmp_path)), "--duration", "5", "--json"]) == 143
+    out, err = capsys.readouterr()
+    assert out == "" and "재개 불가" not in err and text in " ".join(err.split()) and "후킹 서비스 종료 시간 초과 (0초) → 강제 진행" in err and _clean(err)
+
+
+@pytest.mark.parametrize("command", ["serve", "start"])
+def test_server_prints_the_errors_of_the_shutdown_when_it_ends(tmp_path, capsys, monkeypatch, command):
+    """serve·start: 재개하지 못한 앱의 안내는 대시보드·TUI 가 닫힌 뒤에 나온다 → 끝날 때 표준 오류로 알린다."""
+    text = "종료 전 앱 재개 미확인 → 앱이 멈춰 있으면 기기에서 강제 종료 후 재실행 (pid 555)"
+    ended: list[Any] = []
+
+    def end(engine: Any) -> None:
+        engine.stop_errors.append(text)
+        ended.append(engine)
+    monkeypatch.setattr("xraygun.server.make_uvicorn_server", lambda app, host, port: SimpleNamespace(run=lambda: end(app.state.engine)))
+    monkeypatch.setattr(cli, "_import_tui", lambda: lambda client, engine, **kw: SimpleNamespace(run=lambda: end(engine), return_code=None))
+    assert main([command, "-p", str(write_project(tmp_path)), "--port", str(_free_port_in_range())]) == 0
+    out, err = capsys.readouterr()
+    assert len(ended) == 1 and text not in out and err.count(text) == 1
+
+
+def test_a_repeated_sigterm_does_not_interrupt_the_cleanup(own_signal_handlers):
+    """serve·start: 첫 SIGTERM 만 종료를 시작한다. 정리 중에 다시 받은 SIGTERM 은 상태 저장을 끊지 않고, 끝나면 원래 처리기로 돌아간다."""
+    cleaned = False
+    with cli._sigterm_as_exit():
+        with pytest.raises(SystemExit) as stop:
+            signal.raise_signal(signal.SIGTERM)
+        signal.raise_signal(signal.SIGTERM)
+        cleaned = True
+    assert cleaned and stop.value.code == 143 and own_signal_handlers.caught == []
+    assert signal.getsignal(signal.SIGTERM) == own_signal_handlers.handler
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="os.kill 로 신호를 보낼 수 없음")
+def test_interrupt_during_the_final_stop_keeps_the_error_already_logged(tmp_path, capsys, monkeypatch, own_signal_handlers):
+    """--json 실행이 관찰을 마치고 서비스를 종료하는 중에 Ctrl-C 를 받아도, 그 전에 나온 앱 재개 미확인 안내를 표준 오류로 알린다."""
+    class Slow(_InterruptedHookService):
+        async def stop(self) -> None:
+            first, error = self.stopping_since is None, self.error
+            if first:
+                asyncio.get_running_loop().call_later(0.1, os.kill, os.getpid(), signal.SIGINT)
+                self.stop_seconds = 5.0
+            else:
+                self.error, self.stop_seconds = None, 0.0
+            try:
+                await super().stop()
+            finally:
+                self.error = error
+
+    text = "종료 전 앱 재개 미확인 → 앱이 멈춰 있으면 기기에서 강제 종료 후 재실행"
+    svc = Slow(0, error=text)
+    status = svc.status
+    svc.status = lambda: {**status(), **({"state": "error", "diagnostic": "시험 오류"} if hasattr(svc, "bridge") else {})}
+    monkeypatch.setattr(cli, "_require_hooks_service", lambda cfg: svc)
+    assert main(["hooks", "run", "-p", str(write_project(tmp_path)), "--duration", "5", "--json"]) == 130
+    out, err = capsys.readouterr()
+    assert out == "" and err.count(text) == 1 and "사용자 중단" in err and svc.stopped_count == 1
+
+
+def test_json_run_that_ends_by_itself_reports_an_unreleased_app_on_stderr(tmp_path, capsys, monkeypatch):
+    """신호 없이 끝난 --json 실행도 재개하지 못한 앱을 표준 오류로 알린다. 결과 JSON 은 그대로 표준 출력에 낸다."""
+    text = "종료 전 앱 재개 미확인 → 앱이 멈춰 있으면 기기에서 강제 종료 후 재실행"
+    svc = _InterruptedHookService(0, error=text, earlier="앱 재개 시간 초과")              # 0: 신호를 보내지 않는다
+    status = svc.status
+    svc.status = lambda: {**status(), **({"state": "error", "diagnostic": "시험 오류"} if hasattr(svc, "bridge") else {})}      # 부착하지 못하고 끝난다
+    monkeypatch.setattr(cli, "_require_hooks_service", lambda cfg: svc)
+    assert main(["hooks", "run", "-p", str(write_project(tmp_path)), "--duration", "5", "--json"]) == 1
+    out, err = capsys.readouterr()
+    assert json.loads(out)["attached"] is False and text in " ".join(err.split()) and "앱 재개 시간 초과" not in err and _clean(err)
+
+
+def test_server_shutdown_resumes_the_app_before_waiting_for_an_open_attach_request(tmp_path):
+    """serve: `hooks attach --mode spawn` 요청이 열려 있을 때 종료해도 스크립트 적용(resume_grace)을 기다리지 않고 앱을 재개하고 요청을 끝낸다."""
+    import httpx
+
+    from tests.fakes.hooks_fakes import FakeFridaDriver
+    from xraygun.config import HooksConfig
+    from xraygun.hooks.service import HookService
+
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    (hooks / "slow.js").write_text("// @xraygun name: slow\n// @xraygun mode: custom\nsend(1);\n", encoding="utf-8")
+    target = Target(platform="android", package=PKG, device="R3CN30ABCD", evidence_dir=str(tmp_path / "evidence"))
+    drv = FakeFridaDriver([("spawn", 555), ("load", "slow", ("delay", 60.0))])
+    cfg = HooksConfig(enabled=True, scripts_dir=str(hooks), builtin="none", autostart=False, resume_grace=60)
+    svc = HookService(target, cfg, driver=drv, evidence_dir=str(tmp_path / "evidence"), project_dir=tmp_path)
+    engine = Engine(load_checklist(str(FIXTURE)), target, run_on_start=False, hooks=svc)
+    port = _free_port_in_range()
+    server = make_uvicorn_server(create_app(engine), "127.0.0.1", port)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    answers: list[int] = []
+    url = f"http://127.0.0.1:{port}/api/hooks/attach"
+    request = threading.Thread(target=lambda: answers.append(httpx.post(url, json={"mode": "spawn"}, timeout=30).status_code), daemon=True)
+
+    def wait(pred, seconds: float = 15.0) -> bool:
+        deadline = time.monotonic() + seconds
+        while not pred() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return pred()
+    try:
+        assert wait(lambda: server.started and svc._started and svc._commands is not None and bool(svc._loops))
+        request.start()
+        assert wait(lambda: bool(drv.calls_named("load"))) and drv.suspended == {555}
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+    assert not thread.is_alive() and drv.suspended == set() and not drv.calls_named("kill")
+    request.join(timeout=5)
+    assert answers == [409]                               # 부착이 끝나지 않았으므로 성공으로 답하지 않는다
+    assert "기동 후 종료 요청 → 일시 정지 프로세스 재개 (pid 555)" in [e["msg"] for e in engine.logs]
 
 
 def test_hooks_run_without_attach_prints_the_reason_instead_of_an_empty_table(tmp_path, capsys, monkeypatch):

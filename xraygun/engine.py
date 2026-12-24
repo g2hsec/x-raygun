@@ -526,6 +526,7 @@ class Engine:
         self._ctx_state: dict[tuple[str, str], dict[str, Any]] = {}
         self._subs: set[asyncio.Queue] = set()
         self._running: set[str] = set()         # run_item 진행 중인 항목 (슬롯 대기 포함)
+        self._before: dict[str, tuple[Status, bool]] = {}  # 진행 중인 항목의 실행 전 (상태, 잠금). 실행 중 초기화하면 (미점검, 해제)
         self._active: set[str] = set()          # 플러그인 스레드가 실제로 실행 중인 항목
         self._active_ctx: dict[str, CheckContext] = {}
         self._next_run: dict[tuple[str, str], float] = {}
@@ -537,6 +538,7 @@ class Engine:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._started = False
         self._stopping = False
+        self.stop_errors: list[str] = []                # 종료 중의 오류 로그: 대시보드·TUI 가 이미 닫히므로 serve/start 가 표준 오류로 알린다
         self._seq = 0                                   # 이벤트·스냅샷 일련번호 (오래된 이벤트 식별용)
         self._startup_notes: list[tuple[str, str]] = []  # load_state 경고 (start 시 로그로 송출)
         # 기기 연결 상태. 시뮬레이션 백엔드는 항상 연결 상태이며, 실기기는 첫 확인(device_poll) 전까지 "확인 전" 으로 둔다
@@ -628,7 +630,23 @@ class Engine:
             t.cancel()
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
-        self.save_state()
+        failure = self.save_state()
+        if failure:
+            await self.log(f"종료 전 상태 저장 실패 ({failure}) → 마지막 저장 이후의 판정 유실, 파일 잠금·권한·디스크 공간 확인", "error")
+
+    async def begin_stop(self) -> None:
+        """종료 신호를 받은 서버가 열린 요청을 기다리기 전에 부른다: 새 점검을 시작하지 않고(후킹 종료에 따른 미부착 판정 방지) 후킹 서비스를 먼저
+        종료한다. 나머지 정리와 오류·시간 초과 안내는 뒤이은 stop() 이 맡는다."""
+        self._stopping = True
+        stop = getattr(self.hooks, "stop", None)
+        if not callable(stop):
+            return
+        try:
+            res = stop()
+            if inspect.isawaitable(res):
+                await asyncio.wait_for(res, self.service_stop_timeout)
+        except Exception:  # noqa: BLE001
+            pass
 
     # ------------------------------------------------------------------ services (hooks / traffic)
     def _services(self) -> list[tuple[str, Any]]:
@@ -1092,6 +1110,8 @@ class Engine:
         """로그 버퍼에만 기록 (이벤트 발행 없음). category 는 로그 출처(hook/flow/device 등, 대시보드 필터용)이며 없으면 null 로 기록된다."""
         entry = {"ts": now_iso(), "level": level, "msg": msg, "item": item_id, "category": category}
         self.logs.append(entry)
+        if self._stopping and level == "error" and item_id is None and msg not in self.stop_errors:
+            self.stop_errors.append(msg)
         return entry
 
     async def log(self, msg: str, level: str = "info", item_id: str | None = None, category: str | None = None) -> None:
@@ -1227,6 +1247,8 @@ class Engine:
             if status == Status.PENDING:
                 # 초기화: 결과·증적과 플러그인 누적 상태(logcat 커서, 누적 탐지 수 등)를 함께 비운다
                 st.locked = False
+                if item_id in self._before:
+                    self._before[item_id] = (Status.PENDING, False)
                 st.results = {}
                 st.evidence = []
                 st.auto_summary = ""
@@ -1334,25 +1356,31 @@ class Engine:
         if st.locked and not unlock:
             return st
         self._running.add(item_id)
+        self._before[item_id] = (st.status, st.locked)
         self._rerun.discard(item_id)
         try:
-            prev = st.status
             unlocked = False
             if unlock and st.locked:
                 st.locked = False
                 unlocked = True
                 await self.log(f"{item_id} {item.title}: 수동 판정 고정 해제 후 재점검 ({by})", "info", item_id)
             specs = list(checks) if checks else list(item.checks)
-            previous = dict(st.results)
-            results = dict(st.results)
             executed: list[tuple[str, CheckResult]] = []       # (스펙 이름, 결과)
             deferred: list[str] = []
             for spec in specs:
                 if self._deferred_now(spec.name):
                     deferred.append(spec.name)
                     continue
-                res = await self._run_check(item, spec)
-                results[spec.name] = res.to_dict()
+                try:
+                    res = await self._run_check(item, spec)
+                except asyncio.CancelledError:       # 종료로 중단: 점검중(RUNNING)으로 저장하면 다음 시작에서 미점검이 된다
+                    self._restore_verdict(item_id)
+                    raise
+                if res is None or (self._stopping and spec.name.startswith("hook.")):
+                    # 종료 중: 차례를 기다리던 점검은 시작하지 않고, 후킹 점검은 서비스가 먼저 분리되어 '관찰 스크립트 미적용' 이 나오므로
+                    # 결과를 버린다. 이전 판정은 유지한다
+                    self._restore_verdict(item_id)
+                    return st
                 executed.append((spec.name, res))
                 if spec.interval and self._schedulable(spec):
                     self._next_run[(item_id, spec.name)] = time.monotonic() + spec.interval
@@ -1365,6 +1393,10 @@ class Engine:
                     st.note = self._waiting_note(st, deferred)
                 await self.log(f"{item_id} {item.title}: {DEVICE_WAIT_NOTE} ({', '.join(deferred)})", "info", item_id)
                 return st
+            prev, was_locked = self._before[item_id]     # 실행 중 초기화했으면 (미점검, 해제)이고 이전 결과도 비어 있다
+            unlocked = unlocked and was_locked
+            previous = st.results
+            results = {**previous, **{name: r.to_dict() for name, r in executed}}
             status, summary, evidence = self._aggregate(results)
             if deferred:
                 summary = f"{summary} | {DEVICE_WAIT_NOTE}: {', '.join(deferred)}"
@@ -1419,13 +1451,21 @@ class Engine:
             await self.log(f"{item_id}: 점검 실행 오류 {e}", "error", item_id)
         finally:
             self._running.discard(item_id)
+            self._before.pop(item_id, None)
             self._active.discard(item_id)
             await self._publish_item(item_id)
             self.save_state()
             self._run_pending_triggers(item_id)      # 실행 중 들어온 서비스 트리거를 1회 재실행
         return st
 
-    async def _run_check(self, item: CheckItem, spec: CheckSpec) -> CheckResult:
+    def _restore_verdict(self, item_id: str) -> None:
+        """결과를 남기지 않고 끝나는 실행: 상태·잠금을 실행 전으로 되돌린다. 실행 중 입력한 수동 판정과 초기화는 유지한다."""
+        st = self.states[item_id]
+        if not st.locked:
+            st.status, st.locked = self._before[item_id]
+
+    async def _run_check(self, item: CheckItem, spec: CheckSpec) -> CheckResult | None:
+        """플러그인 1회 실행 → 결과. 실행 슬롯을 기다리는 사이 종료가 시작됐으면 실행하지 않고 None."""
         try:
             info = get_check(spec.name)
         except KeyError as e:
@@ -1438,6 +1478,8 @@ class Engine:
         st = self.states[item.id]
         timeout = max(1, int(spec.timeout or DEFAULT_CHECK_TIMEOUT))
         async with self._sem:
+            if self._stopping:
+                return None
             self._active.add(item.id)
             self._active_ctx[item.id] = ctx
             if st.status != Status.RUNNING and not st.locked:
@@ -1497,6 +1539,8 @@ class Engine:
         self._seed_schedule()
         while not self._stopping:
             await asyncio.sleep(1)
+            if self._stopping:                       # 기다리는 사이 종료 시작: 이미 종료된 후킹 서비스로 새 점검을 하지 않는다
+                break
             now = time.monotonic()
             for item in self.items.values():
                 st = self.states[item.id]
@@ -1799,10 +1843,10 @@ class Engine:
                 out.setdefault(iid, {})[name] = clean
         return out
 
-    def save_state(self) -> None:
-        """상태 파일 저장(tmp 작성 후 교체). OSError 는 3회 재시도 후 경고 로그로 남기고 예외를 전파하지 않는다."""
+    def save_state(self) -> str:
+        """상태 파일 저장(tmp 작성 후 교체) → 실패 사유 (성공이면 빈 문자열). OSError 는 3회 재시도 후 경고 로그로 남기고 예외를 전파하지 않는다."""
         if not self.state_path:
-            return
+            return ""
         data = {"saved_at": now_iso(), "project": self.project_name, "checklist": self.checklist.name,
                 "target": self.target.to_dict(),
                 "items": {iid: st.to_dict() for iid, st in self.states.items()},
@@ -1813,7 +1857,7 @@ class Engine:
             text = json.dumps(data, ensure_ascii=False, indent=1, default=_json_default)
         except (TypeError, ValueError) as e:
             self._log_soon(f"상태 파일 직렬화 실패 ({e}) → 이번 저장 생략", "warn")
-            return
+            return str(e)
         last: OSError | None = None
         for attempt in range(1, SAVE_RETRIES + 1):
             try:
@@ -1821,13 +1865,14 @@ class Engine:
                 tmp = self.state_path.with_suffix(".tmp")
                 tmp.write_text(text, encoding="utf-8")
                 tmp.replace(self.state_path)
-                return
+                return ""
             except OSError as e:
                 last = e
                 if attempt < SAVE_RETRIES:
                     time.sleep(SAVE_RETRY_DELAY)
         self._log_soon(f"상태 파일 저장 실패 ({last}) → {SAVE_RETRIES}회 재시도 후 보류, 다음 저장 시점에 재시도 "
                        f"(파일 잠금·권한 확인: {self.state_path})", "warn")
+        return str(last)
 
     def load_state(self) -> None:
         """상태 파일 복원. 해석 불가 파일은 .bak 으로 보존하고, 개별 항목 오류는 해당 항목만 미점검으로 둔다.

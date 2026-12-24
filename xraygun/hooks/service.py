@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import copy
 import hashlib
 import inspect
@@ -27,7 +28,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, NamedTuple
 
 from .bridges import BRIDGE_GLOBALS, GLOBAL_TO_BRIDGE, BridgeBundles, assemble_source, bridge_names_for, script_resource_name
 from .driver import FridaDriver, FridaUnavailable, exception_name
@@ -72,11 +73,21 @@ EVENT_BATCH_MAX = 100
 LOG_RATE_PER_SECOND = 20
 INVALID_LOG_LIMIT = 3
 UNLOAD_TIMEOUT = 5
+RELEASE_TIMEOUT = 4.0                      # 일시 정지된 앱의 재개·종료 요청 각각의 상한(초)
+STOP_APP_TIMEOUT = 5.0                     # stop() 이 진행 중인 앱 기동·재개를 기다리는 상한(초)
+SPAWN_SETTLE_SECONDS = 30                  # 응답을 잃은 기동 요청이 기기에서 끝날 수 있는 기간(초). 기기 측 기동 제한(20초)보다 길어야 한다
+LOST_SPAWN_POLL = 0.3                      # stop() 이 그 앱을 찾는 간격(초)
+LOOKUP_TIMEOUT = 1.0                       # 재개하지 못한 앱의 기기를 다시 찾는 상한(초)
+LEFTOVER_POLL_SECONDS = 5                  # 재접속하지 않는 상태에서 재개하지 못한 앱을 다시 확인하는 주기
+STOP_SESSION_LIMIT = 6.5                   # stop() 이 세션 분리까지 마칠 상한(초, 시작 기준). 엔진의 서비스 종료 상한(8초)보다 짧아야 한다
 DEVICE_HINT_SECONDS = 3
 RECONNECT_BACKOFF_CAP = 60
 LOAD_BUDGET_LOG = "적용 지연 스크립트 {n}개 → 백그라운드 계속"
 UNLOAD_REFUSED = "관측 스크립트 해제·재적용은 세션 재시작으로 수행 → xraygun hooks restart"
 BUSY_DETAIL = "전환 진행 중 → 완료 후 재요청"
+SPAWN_BUSY = "already in progress"          # 같은 앱의 이전 기동이 끝나지 않아 frida-server 가 거절한 요청 (InvalidOperationError)
+STUCK_HINT = "앱이 멈춰 있으면 기기에서 강제 종료 후 재실행"
+STOPPING_DETAIL = "후킹 서비스 종료 중 → 서버 재시작 후 재요청"
 ALREADY_ATTACHED = "이미 부착된 세션 → 분리 후 재시도"
 FRIDA_MISSING = "frida 패키지 미설치 → pip install 'xraygun[hooks]' (frida 17.x, 기기 frida-server 와 동일 버전)"
 JAILED_TEXT = ("비탈옥/비루팅 상태(access=jailed) 또는 frida-server 미응답 → 기기에서 frida-server(root) 실행 확인, Gadget 없이는 계측 불가 "
@@ -89,6 +100,9 @@ RUN_LAST_POLL_SECONDS = 1.0
 JSONL_MAX_MIB = JSONL_MAX_BYTES // (1024 * 1024)
 FILES_MAX_MIB = FILES_MAX_BYTES // (1024 * 1024)
 DRIVER_CLOSE_TIMEOUT = 2.0
+# 요청이 처리됐는지 알 수 없는 실패: 연결이 끊겨 응답을 받지 못했거나 서버에 닿지 못함
+NO_ANSWER_ERRORS = ("TransportError", "InvalidOperationError", "ServerNotRunningError", "ProtocolError", "TimedOutError",
+                    "OperationCancelledError")
 WAIT_LOSS_ERRORS = ("TransportError", "ServerNotRunningError", "InvalidArgumentError", "ProtocolError", "InvalidOperationError")
 # frida-server 미응답(ServerNotRunningError, access=jailed): 기기는 닿지만 서버가 아직 없다 → 시도 횟수를 소모하지 않는 느린 폴링으로 기다린다
 # (§4.11 의 error 대신 detached; serve 뒤에 frida-server 를 띄워도 자동 재접속, RD-03)
@@ -185,6 +199,8 @@ def diagnose(exc: BaseException, **ctx: Any) -> str:
             return f"앱 프로세스 소멸 → 재부착 시도 {ctx.get('attempt', 0)}/{ctx.get('attempts_max')}"
         return f"앱 프로세스 소멸 → 재탐지 ({ctx.get('attempt', 1)}/{PROCESS_RETRY_MAX})"
     if name in ("TimedOutError", "TimeoutError") or isinstance(exc, asyncio.TimeoutError):
+        if ctx.get("phase") == "resume":
+            return f"앱 재개 시간 초과 ({ctx.get('attach_timeout', '?')}초) → 기기·frida-server 상태 확인"
         if ctx.get("phase") == "spawn":
             return f"앱 기동 대기 시간 초과 ({ctx.get('attach_timeout', '?')}초, 기기 측 20초 제한) → 패키지명·기기 상태 확인"
         return f"부착 시간 초과 ({ctx.get('attach_timeout', '?')}초) → 기기·frida-server 상태 확인"
@@ -196,7 +212,7 @@ def diagnose(exc: BaseException, **ctx: Any) -> str:
         return (f"frida 연결 끊김 (reason={ctx.get('reason') or 'transport'}) → USB 연결·frida-server 상태 확인 후 자동 재접속 "
                 f"{ctx.get('attempt', 0)}/{ctx.get('attempts_max', 0)}")
     if name == "InvalidOperationError":
-        return ""
+        return "이전 앱 기동 요청 처리 중 → 기동 완료 후 부착" if SPAWN_BUSY in text else ""
     if name == "AddressInUseError":
         return "원격 frida-server 주소 사용 중 → hooks.remote 확인"
     if name == "OperationCancelledError" or isinstance(exc, asyncio.CancelledError):
@@ -206,6 +222,33 @@ def diagnose(exc: BaseException, **ctx: Any) -> str:
     if name == "NotSupportedError":
         return f"기기 백엔드 미지원 동작 → {text}"
     return f"후킹 서비스 오류: {name}: {text}"
+
+
+def device_id(dev: Any) -> str:
+    """기기 객체의 id. 다시 연결하면 객체는 바뀌어도 id 는 같다."""
+    return str(getattr(dev, "id", "?"))
+
+
+class LostSpawn(NamedTuple):
+    """응답을 받지 못한 기동 요청 (새 앱의 pid 를 모름)."""
+    at: float                                             # 요청이 끊긴 시각 (단조 시계)
+    before: int | None                                    # 그때 부착돼 있던 앱의 pid: 앱 목록에 보여도 새로 기동한 앱이 아니다
+
+
+def not_suspended(exc: BaseException) -> bool:
+    """재개·종료 요청의 예외가 '정지된 앱이 없음' 을 뜻하는지: 프로세스 소멸(ProcessNotFoundError), frida-server 가 기동하지 않은
+    pid(InvalidArgumentError: invalid PID, frida-server 가 다시 시작된 경우 포함). 이미 재개한 pid 의 재개 요청은 예외 없이 성공한다."""
+    name = exception_name(exc)
+    return name == "ProcessNotFoundError" or (name == "InvalidArgumentError" and "invalid pid" in str(exc).lower())
+
+
+def _with_phase(exc: Exception, phase: str) -> Exception:
+    """진단 문구가 실패한 단계(attach·resume)를 구분하도록 예외에 표시한다."""
+    try:
+        exc.xraygun_phase = phase                         # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001
+        pass
+    return exc
 
 
 def failure_disposition(exc: BaseException) -> str:
@@ -321,6 +364,16 @@ class HookService:
         self._started = False
         self._tasks: set[asyncio.Task] = set()
         self._loops: set[asyncio.Task] = set()
+        self._app_tasks: set[asyncio.Task] = set()          # 앱 기동·재개: 부른 작업이 취소되어도 끝까지 실행하고 stop() 이 기다린다
+        self._stop_task: asyncio.Task | None = None
+        self._suspended: tuple[Any, int] | None = None      # (기기, pid): spawn 으로 기동해 아직 재개하지 않은 앱
+        # 남은 앱: 기동한 기기로 다시 연결되면 재개한다. 그사이 다른 기기가 연결될 수 있으므로 기기 id 와 함께 기억한다
+        self._stuck_apps: set[tuple[str, int]] = set()      # (기기 id, pid): 재개를 요청했으나 확인하지 못한 앱
+        self._lost_spawns: dict[str, LostSpawn] = {}      # 기기 id → 기동 요청의 응답을 받지 못한 앱: 패키지로 찾는다
+        self._last_spawned: int | None = None
+        self._spawning: list[str] = []                    # 기동 요청을 처리 중인 기기의 id
+        self._resumed: set[tuple[str, int]] = set()       # 재개를 확인한 앱 (기기 id, pid)
+        self._leftover_task: asyncio.Task | None = None
         self._transition: str | None = None
         self._wait_task: asyncio.Task | None = None
         self._reconnect_task: asyncio.Task | None = None
@@ -349,6 +402,7 @@ class HookService:
         self.frida_server: str | None = None
         self.runtime: str | None = None
         self.version_match: bool | None = None
+        self._version_checked = False             # 이번 세션의 첫 hello 로 frida-server 버전을 비교했는지
         self.bypass_active: list[str] = []
         self.probe_active = False
         self._probe_loaded_mono: float | None = None
@@ -1096,7 +1150,7 @@ class HookService:
         if self._driver_error:
             self._set_state(HookState.ERROR, "frida 미설치", diagnostic=FRIDA_MISSING, log=f"후킹 서비스 오류: {FRIDA_MISSING}", level="error")
         elif getattr(self.config, "autostart", True):
-            self._spawn(self._enqueue("attach", {"mode": self.mode}))
+            self._spawn(self._auto_attach(self.mode))
         else:
             self._publish_status()
         assert self._stop_event is not None
@@ -1226,26 +1280,46 @@ class HookService:
                     self.router.bind(meta.name, item, "hook.observe")
 
     async def stop(self) -> None:
-        """멱등 종료: 대기·재부착·로드 작업 취소, 스크립트 해제, 세션 분리(application-requested), 증적 flush."""
-        if self._stopping and self._stop_event is not None and self._stop_event.is_set():
-            return
+        """멱등 종료: 대기·재부착·로드 작업 취소, 일시 정지된 앱 재개, 스크립트 해제, 세션 분리(application-requested), 증적 flush. 서버의 종료
+        신호와 엔진의 stop() 이 겹쳐 불러도 정리는 한 번만 하고 모두 그 완료를 기다린다. 정리 작업이 밖에서 취소되면(Ctrl-C 재입력으로 서버가 모든
+        작업을 취소) 기다리던 엔진의 나머지 정리(트래픽 세션 종료, 상태 저장)까지 끊지 않고 남은 정리를 이어서 한다."""
         self._stopping = True
-        for task in (self._wait_task, self._reconnect_task, self._load_task, self._run_last_task, self._device_attach_task):
+        while self._stop_task is None or not self._stop_task.done() or self._stop_task.cancelled():
+            if self._stop_task is None or self._stop_task.cancelled():
+                self._stop_task = asyncio.get_running_loop().create_task(self._stop())
+            await asyncio.wait({self._stop_task})         # 기다리는 쪽이 취소되어도 정리 작업은 계속된다
+        self._stop_task.result()
+
+    async def _stop(self) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + STOP_SESSION_LIMIT
+        for task in (self._wait_task, self._reconnect_task, self._load_task, self._run_last_task, self._device_attach_task, self._leftover_task):
             if task is not None and not task.done():
                 task.cancel()
         try:
-            await self._teardown_session(reason_log="후킹 세션 종료 (요청)")
-        except Exception as e:  # noqa: BLE001
-            self._log(f"후킹 세션 종료 중 오류: {type(e).__name__}: {e} → 강제 진행", "warn")
-        self._set_state(HookState.IDLE, "종료")
-        if self.writer is not None:
-            self.writer.close()
-        self._lint_cache.save()
-        if self._stop_event is not None:
-            self._stop_event.set()
-        for task in list(self._loops):
-            if not task.done():
-                task.cancel()
+            await self._settle_app()                  # 스크립트 해제가 오래 걸려도 앱은 재개되도록 먼저 처리
+            if self.writer is not None:               # 응답 없는 기기의 세션 분리를 기다리다 중단되어도 관측은 남긴다
+                self.writer.close()
+            try:
+                await asyncio.wait_for(self._teardown_session(reason_log="후킹 세션 종료 (요청)"), max(1.0, deadline - loop.time()))
+            except asyncio.TimeoutError:
+                self._log("후킹 세션 종료 응답 없음 → 분리 확인 없이 종료", "warn")
+            except Exception as e:  # noqa: BLE001
+                self._log(f"후킹 세션 종료 중 오류: {type(e).__name__}: {e} → 강제 진행", "warn")
+        finally:
+            self._set_state(HookState.IDLE, "종료")
+            if self.writer is not None:
+                self.writer.close()
+            self._lint_cache.save()
+            if self._stop_event is not None:
+                self._stop_event.set()
+            for task in list(self._loops):
+                if not task.done():
+                    task.cancel()
+            while self._commands is not None and not self._commands.empty():     # 차례가 오지 않은 명령의 요청자를 기다리게 두지 않는다
+                fut = self._commands.get_nowait()[2]
+                if not fut.done():
+                    fut.set_exception(HookCommandError(409, STOPPING_DETAIL))
         pending = [t for t in self._tasks if not t.done()]
         if pending:                                   # 로그·발행 1회성 작업은 잠시 기다려 마지막 로그가 엔진에 닿게 한다
             try:
@@ -1305,11 +1379,20 @@ class HookService:
                       session: str | None = None) -> dict[str, Any]:
         if action not in COMMAND_ACTIONS:
             raise HookCommandError(400, f"알 수 없는 action: {action}")
+        if self._stopping:
+            raise HookCommandError(409, STOPPING_DETAIL)
         if action in TRANSITION_ACTIONS and self._transition is not None:
             raise HookCommandError(409, BUSY_DETAIL)
         if not self._started or self._commands is None or self.loop is None:
             raise HookCommandError(409, "후킹 서비스 미시작 → 엔진 시작 후 재요청")
         return await self._enqueue(action, {"script": script, "mode": mode, "params": params, "session": session})
+
+    async def _auto_attach(self, mode: str) -> None:
+        """도구가 스스로 시작한 부착: 결과를 받을 요청자가 없으므로 거부·취소(종료 중 포함)는 넘긴다 (실패 사유는 상태와 로그에 남는다)."""
+        try:
+            await self._enqueue("attach", {"mode": mode})
+        except HookCommandError:
+            pass
 
     async def _enqueue(self, action: str, kwargs: dict[str, Any]) -> dict[str, Any]:
         assert self._commands is not None and self.loop is not None
@@ -1323,17 +1406,24 @@ class HookService:
             action, kwargs, fut = await self._commands.get()
             if fut.done():
                 continue
+            result, error = None, None
             try:
                 result = await self._execute(action, kwargs)
+                if self._stopping and action in ("attach", "restart"):    # 기동·부착을 마치기 전에 종료됨
+                    error = HookCommandError(409, STOPPING_DETAIL)
             except HookCommandError as e:
-                fut.set_exception(e)
+                error = e
             except asyncio.CancelledError:
                 if not fut.done():
                     fut.set_exception(HookCommandError(409, "후킹 작업 취소 (요청)"))
                 raise
             except Exception as e:  # noqa: BLE001
                 self._log(f"후킹 명령 오류 ({action}): {type(e).__name__}: {e}", "error")
-                fut.set_exception(HookCommandError(500, f"후킹 명령 오류 ({action}): {type(e).__name__}: {e}"))
+                error = HookCommandError(500, f"후킹 명령 오류 ({action}): {type(e).__name__}: {e}")
+            if fut.done():                                # 요청자가 기다리기를 그만둠(취소): 명령 루프는 계속 돈다
+                continue
+            if error is not None:
+                fut.set_exception(error)
             else:
                 fut.set_result(result)
 
@@ -1371,28 +1461,33 @@ class HookService:
     def _device_label(self) -> str:
         return str(getattr(self.config, "remote", None) or getattr(self.target, "device", None) or "첫 USB 기기")
 
+    async def _find_device(self, timeout: float, margin: float = 5.0, *, known: str | None = None) -> Any:
+        """설정한 기기의 기기 객체를 찾는다 (연결이 끊긴 기기 객체는 되살아나지 않으므로 다시 연결할 때마다 새로 찾는다). known 을 주면 설정 대신
+        그 id 의 기기를 찾는다."""
+        assert self.driver is not None
+        remote = getattr(self.config, "remote", None)
+        wanted = known or getattr(self.target, "device", None)
+        if remote:
+            return await asyncio.wait_for(self.driver.add_remote_device(remote, getattr(self.config, "remote_token", None)), timeout + margin)
+        if wanted:
+            return await asyncio.wait_for(self.driver.get_device(str(wanted), timeout), timeout + margin)
+        devices = await asyncio.wait_for(self.driver.enumerate_devices(), timeout + margin)
+        usb = [d for d in devices if str(getattr(d, "type", "")) == "usb"]
+        if len(usb) > 1:
+            raise HookCommandError(409, "USB 기기 2대 이상 → target.device 에 adb 시리얼 또는 UDID 지정")
+        return await asyncio.wait_for(self.driver.get_usb_device(timeout), timeout + margin)
+
     async def _select_device(self) -> Any:
         assert self.driver is not None
         cfg = self.config
         timeout = float(getattr(cfg, "device_timeout", 10))
-        remote = getattr(cfg, "remote", None)
-        device_id = getattr(self.target, "device", None)
-        if remote:
-            dev = await asyncio.wait_for(self.driver.add_remote_device(remote, getattr(cfg, "remote_token", None)), timeout + 5)
-        elif device_id:
-            dev = await asyncio.wait_for(self.driver.get_device(str(device_id), timeout), timeout + 5)
-        else:
-            devices = await asyncio.wait_for(self.driver.enumerate_devices(), timeout + 5)
-            usb = [d for d in devices if str(getattr(d, "type", "")) == "usb"]
-            if len(usb) > 1:
-                raise HookCommandError(409, "USB 기기 2대 이상 → target.device 에 adb 시리얼 또는 UDID 지정")
-            dev = await asyncio.wait_for(self.driver.get_usb_device(timeout), timeout + 5)
+        dev = await self._find_device(timeout)
         params = await asyncio.wait_for(self.driver.query_system_parameters(dev), timeout + 5)
         os_info = params.get("os") if isinstance(params.get("os"), dict) else {}
         os_id = str(os_info.get("id") or "").lower()
         access = str(params.get("access") or "")
         self.device_info = {
-            "id": str(getattr(dev, "id", "?")), "name": str(getattr(dev, "name", "?")), "type": str(getattr(dev, "type", "?")),
+            "id": device_id(dev), "name": str(getattr(dev, "name", "?")), "type": str(getattr(dev, "type", "?")),
             "os": " ".join(x for x in (str(os_info.get("name") or os_info.get("id") or ""), str(os_info.get("version") or "")) if x).strip() or None,
             "api_level": params.get("api-level"), "arch": params.get("arch"), "access": access or None,
         }
@@ -1411,6 +1506,7 @@ class HookService:
                 self.driver.on_process_crashed(dev, self._on_process_crashed)
             except Exception as e:  # noqa: BLE001
                 self._log(f"기기 신호 등록 실패: {type(e).__name__}: {e}", "warn")
+        await self._resume_leftover(dev, float(getattr(cfg, "attach_timeout", 20)))
         return dev
 
     def _identifier(self) -> Any:
@@ -1447,14 +1543,18 @@ class HookService:
                 raise
             self._process_missing = None
             return int(getattr(proc, "pid", 0)), str(getattr(proc, "name", ident))
-        apps = await asyncio.wait_for(self.driver.enumerate_applications(dev, [self.package], "minimal"), timeout)
-        for app in apps:
-            if str(getattr(app, "identifier", "")) == self.package:
-                self.app_installed = True
-                pid = int(getattr(app, "pid", 0) or 0)
-                return pid, str(getattr(app, "name", None) or self.package)
+        app = await self._package_app(dev, timeout)
+        if app is not None:
+            self.app_installed = True
+            return int(getattr(app, "pid", 0) or 0), str(getattr(app, "name", None) or self.package)
         self.app_installed = None if str(getattr(dev, "type", "")) == "local" else False
         return 0, self.package
+
+    async def _package_app(self, dev: Any, timeout: float) -> Any:
+        """기기 앱 목록의 대상 패키지 (설치됐지만 미실행이면 pid 0, 목록에 없으면 None)."""
+        assert self.driver is not None
+        apps = await asyncio.wait_for(self.driver.enumerate_applications(dev, [self.package], "minimal"), timeout)
+        return next((app for app in apps if str(getattr(app, "identifier", "")) == self.package), None)
 
     async def _pid_alive(self, dev: Any, pid: int, timeout: float) -> bool:
         """지정 pid 가 프로세스 목록에 있는지. 목록 조회 자체가 실패하면 살아 있다고 보고 attach 의 오류 처리에 맡긴다."""
@@ -1569,7 +1669,7 @@ class HookService:
         if name == "OperationCancelledError":
             self._set_state(HookState.IDLE, "작업 취소", log=CANCELLED_TEXT)
             return
-        if name == "InvalidOperationError":
+        if name == "InvalidOperationError" and SPAWN_BUSY not in str(exc):
             self._mark_device_lost()
             self._set_state(HookState.DETACHED, "기기 연결 끊김", diagnostic=DEVICE_LOST_TEXT, log=DEVICE_LOST_TEXT, level="warn")
             self._schedule_reconnect(reason="device-lost", count_attempt=False)
@@ -1611,6 +1711,7 @@ class HookService:
     async def _attach_pid(self, dev: Any, pid: int, name: str, *, stage: str) -> None:
         assert self.driver is not None
         timeout = float(getattr(self.config, "attach_timeout", 20))
+        await self._resume_leftover(dev, timeout)             # 기기를 선택한 뒤에 늦게 기동된 앱도 재개한 뒤에 부착한다
         session = None
         for attempt in range(1, PROCESS_RETRY_MAX + 1):
             try:
@@ -1655,6 +1756,7 @@ class HookService:
         self.detached_info = None
         self.probe_active = False
         self._probe_loaded_mono = None
+        self._version_checked = False
         try:
             self.driver.on_detached(session, self._on_detached_factory(session))
         except Exception as e:  # noqa: BLE001
@@ -1668,18 +1770,82 @@ class HookService:
         if not isinstance(ident, int) and str(ident) != self.package:
             self._log_once("spawn-selector", SPAWN_SELECTOR_TEXT.format(process=ident, package=self.package))
         aux = dict(getattr(self.config, "spawn_aux", None) or {})
-        pid = await asyncio.wait_for(self.driver.spawn(dev, program, **aux), timeout)
+        if self._stopping:
+            return
+        try:
+            pid = await self._spawn_app(dev, program, aux, timeout)
+            if self._stopping:
+                return
+            try:
+                await self._observe_spawned(dev, pid, program, timeout)
+            except Exception:
+                self._effective_mode = "attach"       # 앱은 이미 기동됨: 기기 재연결 때 다시 기동하지 않는다
+                raise
+        finally:
+            await self._release_suspended("기동 후 부착 실패")
+
+    async def _spawn_app(self, dev: Any, program: str, aux: dict[str, Any], timeout: float) -> int:
+        """앱 기동 → pid. 기동 요청은 취소해도 기기에서는 끝까지 처리되어 앱이 일시 정지 상태로 남으므로(frida-server 로 확인) 취소하지 않는다:
+        기다리던 쪽이 시간 초과·취소로 먼저 끝나면 늦게 받은 pid 를 바로 재개한다. 연결이 끊겨 응답을 받지 못하면 pid 를 모르므로
+        _lost_spawns 에 남기고, 다시 연결되면 패키지로 찾아 재개한다(_resume_leftover)."""
+        abandoned, here, before = False, device_id(dev), self.pid
+
+        async def call() -> int:
+            assert self.driver is not None
+            self._spawning.append(here)
+            try:
+                pid = int(await self.driver.spawn(dev, program, **aux))
+            except asyncio.CancelledError:                # 서버가 모든 작업을 취소함(Ctrl-C 재입력): 기기는 기동을 마친다
+                self._lost_spawns[here] = LostSpawn(self.clock.monotonic(), before)
+                raise
+            except Exception as e:
+                # 이전 기동이 아직 끝나지 않아 거절된 요청(already in progress)은 응답을 받은 것이다: 이전 요청이 앱을 맡는다
+                if exception_name(e) in ("TransportError", "InvalidOperationError") and SPAWN_BUSY not in str(e):
+                    self._lost_spawns[here] = LostSpawn(self.clock.monotonic(), before)
+                    self._watch_leftover()
+                    self._log(f"앱 기동 응답 유실 (연결 끊김) → 재연결 시 재개, {STUCK_HINT}", "warn")
+                if abandoned:                         # 결과를 받을 쪽이 없다
+                    return 0
+                raise
+            finally:
+                self._spawning.remove(here)
+            self._last_spawned = pid
+            self._resumed.discard((here, pid))
+            self._lost_spawns.pop(here, None)         # 새로 기동하면 이전 프로세스는 기기가 종료한다
+            if abandoned or self._stopping:
+                await self._release_spawned(dev, pid, "기동 후 종료 요청" if self._stopping else "기동 대기 종료 뒤 기동 완료")
+            else:
+                self._suspended = (dev, pid)
+            return pid
+
+        try:
+            return await asyncio.wait_for(asyncio.shield(self._keep(call())), timeout)
+        except BaseException:
+            abandoned = True
+            raise
+
+    async def _observe_spawned(self, dev: Any, pid: int, program: str, timeout: float) -> None:
+        """기동한 앱에 부착 → 초기화 전 스크립트 적용 → 재개. 재개 전에 끝나면 앱을 재개한다. 부착한 뒤의 실패(재개 실패 포함)는 세션을 닫는다:
+        멈춘 앱에 세션을 남기면 관측이 없는 것을 '미관측' 근거로 쓰게 된다."""
+        assert self.driver is not None
         try:
             session = await asyncio.wait_for(self.driver.attach(dev, pid), timeout)
-        except BaseException as e:
-            await self._release_spawned(dev, pid)     # 일시 정지된 앱을 정지 상태로 남기지 않는다
-            if isinstance(e, Exception):
-                try:
-                    e.xraygun_phase = "attach"             # type: ignore[attr-defined]  # 진단은 기동이 아니라 부착 실패로
-                except Exception:  # noqa: BLE001
-                    pass
-            raise
+        except Exception as e:
+            raise _with_phase(e, "attach")                # 진단은 기동이 아니라 부착 실패로
         self._bind_session(session, pid, program)
+        if self._stopping:                                # 세션은 stop() 이 분리한다
+            return
+        try:
+            await self._load_and_resume(dev, session, pid, program, timeout)
+        except Exception as e:
+            if self._session is not session:              # 그사이 세션이 끊김: 앱 재개와 재접속은 분리 처리가 이미 시작함
+                return
+            await self._release_suspended("기동 후 재개 실패" if getattr(e, "xraygun_phase", None) == "resume" else "기동 후 스크립트 적용 중단")
+            await self._teardown_session(reason_log=None)
+            raise
+
+    async def _load_and_resume(self, dev: Any, session: Any, pid: int, program: str, timeout: float) -> None:
+        assert self.driver is not None
         self._ensure_session_id(pid)
         self._attachments.append({"pid": pid, "process": program, "stage": "early", "ts": _iso(self.clock.now()), "mode": "spawn"})
         autorun = self._autorun_scripts("early")
@@ -1687,34 +1853,220 @@ class HookService:
         grace = float(getattr(self.config, "resume_grace", 10))
         started = self.clock.monotonic()
         loaded = await self._load_batch(autorun, "early", budget=grace, resume_pid=pid)
-        if self._session is not session:
+        if self._session is not session or self._stopping:
             return
         elapsed_ms = int((self.clock.monotonic() - started) * 1000)
         try:
             await asyncio.wait_for(self.driver.resume(dev, pid), timeout)
-        except Exception as e:  # noqa: BLE001
-            if exception_name(e) != "InvalidOperationError":
-                self._log(f"앱 재개 실패: {diagnose(e)}", "warn")
+        except Exception as e:
+            if not not_suspended(e):
+                raise _with_phase(e, "resume")
+            self._log(f"앱 재개 실패: {diagnose(e)}", "warn")
+        self._suspended = None
+        self._resumed.add((device_id(dev), pid))
+        if self._session is not session or self._stopping:
+            return
         self._attempt = 0
         self._set_state(HookState.ATTACHED, f"{program} pid {pid} (spawn)",
                         log=f"앱 재개: pid {pid} (스크립트 {loaded}/{len(autorun)} 적용, {elapsed_ms}ms)")
         self._after_loaded_all()
         self._start_run_last("late")
 
-    async def _release_spawned(self, dev: Any, pid: int) -> None:
-        """기동(spawn) 뒤 부착 실패: 일시 정지된 프로세스를 재개하고, 재개가 안 되면 종료한다."""
+    def _keep(self, coro: Any) -> asyncio.Task:
+        """앱 기동·재개 작업 생성: 부른 작업의 취소와 무관하게 끝까지 실행되고 stop() 이 완료를 기다린다."""
+        assert self.loop is not None
+        task = self.loop.create_task(coro)
+        self._app_tasks.add(task)
+        task.add_done_callback(self._app_tasks.discard)
+        return task
+
+    def _start_release(self, why: str) -> asyncio.Task | None:
+        """아직 재개하지 않은 앱이 있으면 재개 작업을 한 번만 띄운다."""
+        held, self._suspended = self._suspended, None
+        if held is None or self.loop is None or self.loop.is_closed():
+            return None
+        self._stuck_apps.add((device_id(held[0]), held[1]))        # 작업이 시작되기 전에 취소되어도 남은 앱으로 기억한다
+        return self._keep(self._release_spawned(held[0], held[1], why))
+
+    async def _release_suspended(self, why: str) -> None:
+        task = self._start_release(why)
+        if task is not None:
+            await asyncio.shield(task)
+
+    async def _release_spawned(self, dev: Any, pid: int, why: str) -> None:
+        """기동(spawn)한 앱을 일시 정지 상태로 남기지 않는다: 재개하고, 기기가 재개를 거절하면 종료한다. 연결 끊김·시간 초과는 요청이 처리됐는지
+        알 수 없으므로 종료하지 않는다(이미 재개된 앱을 종료하게 된다). 이때는 _stuck_apps 에 남겨 다음 연결에서 재개한다:
+        frida-server 는 접속이 끊겨도 앱을 정지 상태로 붙잡고 있고, 새 접속의 재개 요청을 받는다."""
+        assert self.driver is not None
+        app = (device_id(dev), pid)
+        self._stuck_apps.add(app)                         # 확인 전에 새로 연결한 쪽(_resume_leftover)도 재개할 수 있게 먼저 기록
+        failure = ""
+        for _ in range(2):                                # 연결 끊김은 한 번 더: 다음 요청은 새 연결로 나간다
+            try:
+                await asyncio.wait_for(self.driver.resume(dev, pid), RELEASE_TIMEOUT)
+            except asyncio.TimeoutError:                  # 요청은 전송됨: 응답이 늦을 뿐이면 기기가 재개한다
+                failure = f"재개 응답 없음 ({RELEASE_TIMEOUT:.0f}초) → {STUCK_HINT}"
+                break
+            except Exception as e:  # noqa: BLE001
+                if not_suspended(e):
+                    self._stuck_apps.discard(app)
+                    return
+                if exception_name(e) not in NO_ANSWER_ERRORS:
+                    if app not in self._stuck_apps or await self._kill_refused(dev, pid, why):     # 그사이 새 연결에서 재개했으면 종료하지 않는다
+                        self._stuck_apps.discard(app)
+                    else:
+                        self._watch_leftover()
+                    return
+                failure = f"재개 불가 (연결 끊김) → 재연결 시 재개, {STUCK_HINT}"
+            else:
+                self._stuck_apps.discard(app)
+                self._resumed.add(app)
+                self._log(f"{why} → 일시 정지 프로세스 재개 (pid {pid})", "warn")
+                return
+        if app in self._stuck_apps and not self._stopping:                       # 종료 중에는 _settle_app 이 마지막 결과를 알린다
+            self._log(f"{why}, {failure} (pid {pid})", "error")
+            self._watch_leftover()
+
+    async def _kill_refused(self, dev: Any, pid: int, why: str) -> bool:
+        """기기가 재개를 거절한 앱을 종료한다 → 정지된 앱이 더는 없으면 True."""
         assert self.driver is not None
         try:
-            await asyncio.wait_for(self.driver.resume(dev, pid), UNLOAD_TIMEOUT)
-            self._log(f"기동 후 부착 실패 → 일시 정지 프로세스 재개 (pid {pid})", "warn")
-            return
-        except Exception:  # noqa: BLE001
-            pass
+            await asyncio.wait_for(self.driver.kill(dev, pid), RELEASE_TIMEOUT)
+        except Exception as e:  # noqa: BLE001
+            if not not_suspended(e):
+                if not self._stopping:                    # 종료 중에는 _settle_app 이 마지막 결과를 알린다
+                    self._log_once(f"stuck:{pid}", f"{why}, 재개·종료 불가 → {STUCK_HINT} (pid {pid})", "error")
+                return False
+        else:
+            self._log(f"{why}, 재개 불가 → 일시 정지 프로세스 종료 (pid {pid})", "warn")
+        return True
+
+    def _leftover(self) -> set[str]:
+        """재개를 확인하지 못한 앱이 있는 기기의 id."""
+        return {device for device, _pid in self._stuck_apps} | set(self._lost_spawns)
+
+    async def _resume_app(self, dev: Any, pid: int, timeout: float, *, own: bool) -> bool:
+        """새 연결에서의 재개 요청 → 재개했거나 거절되어 종료했으면 True, 정지된 앱이 아니면 False. 응답을 받지 못하면 예외로 올려 멈춘 앱에
+        부착하지 않고 다시 시도하게 한다. own=False(기동한 기기와 id 가 다름)면 거절되어도 종료하지 않는다."""
+        assert self.driver is not None
         try:
-            await asyncio.wait_for(self.driver.kill(dev, pid), UNLOAD_TIMEOUT)
-            self._log(f"기동 후 부착 실패, 재개 불가 → 일시 정지 프로세스 종료 (pid {pid})", "warn")
-        except Exception:  # noqa: BLE001
-            self._log(f"기동 후 부착 실패, 재개·종료 불가 → 기기에서 앱 프로세스 상태 확인 (pid {pid})", "error")
+            await asyncio.wait_for(self.driver.resume(dev, pid), timeout)
+        except Exception as e:
+            if not_suspended(e):
+                return False
+            if isinstance(e, asyncio.TimeoutError) or exception_name(e) in NO_ANSWER_ERRORS:
+                raise _with_phase(e, "resume")
+            if not own:
+                return False
+            if not await self._kill_refused(dev, pid, "재연결"):
+                raise _with_phase(e, "resume")
+        else:
+            app = (device_id(dev), pid)
+            if app not in self._resumed:                  # 겹친 요청이 먼저 재개했으면 한 번만 남긴다
+                self._resumed.add(app)
+                self._log(f"재연결 → 일시 정지 프로세스 재개 (pid {pid})", "warn")
+        return True
+
+    async def _resume_leftover(self, dev: Any, timeout: float) -> None:
+        """이전 연결에서 재개를 확인하지 못한 앱을 재개한다. 같은 기기가 다른 id 로 돌아올 수 있으므로(USB 시리얼 → 무선 adb 주소) id 가 달라도
+        요청하고, 응답이 없으면 멈춘 앱에 부착하지 않게 예외로 올린다. 다른 기기는 기동하지 않은 pid 를 거절할 뿐이고, 그 답으로는 남은 앱을 지우지
+        않는다."""
+        here = device_id(dev)
+        for device in sorted(self._leftover(), key=lambda name: (name != here, name)):       # 이 기기에서 기동한 앱부터 확인한다
+            for app in sorted(self._stuck_apps):
+                if app[0] == device and (await self._resume_app(dev, app[1], timeout, own=device == here) or device == here):
+                    self._stuck_apps.discard(app)
+            await self._resume_lost(dev, device, timeout)
+
+    async def _resume_lost(self, dev: Any, device: str, timeout: float) -> None:
+        """기기 device 에서 기동 응답을 잃어 pid 를 모르는 앱을 dev 에서 패키지로 찾아 재개한다(target.extra.process 는 부착 대상일 뿐이고 기동하는
+        앱은 항상 패키지). 기기가 기동을 아직 마치지 않아 앱이 없거나 이전 앱이 보일 수 있으므로 SPAWN_SETTLE_SECONDS 까지는 재개에 성공해야 끝낸다."""
+        lost, own, asked = self._lost_spawns.get(device), device == device_id(dev), self.clock.monotonic()
+        if lost is None:
+            return
+        try:
+            app = await self._package_app(dev, timeout if own else min(timeout, RELEASE_TIMEOUT))
+        except Exception:
+            if own:
+                raise
+            return                                        # 다른 기기의 앱을 찾는 요청일 뿐이므로 이 기기의 부착은 계속한다
+        if self._lost_spawns.get(device) is not lost or device_id(dev) in self._spawning:
+            return                                        # 기다리는 사이 새로 기동함: 이 pid 는 스크립트를 적용 중인 앱일 수 있다
+        pid = int(getattr(app, "pid", 0) or 0)
+        other = pid <= 0 or pid in (lost.before, self._last_spawned) or (device_id(dev), pid) in self._resumed      # 이전 앱이나 다른 앱
+        done = not other and await self._resume_app(dev, pid, timeout, own=own)
+        # 다른 기기에서 전에 기동한 앱이면 효과 없이 성공하므로, 다른 기기의 답으로는 기록을 지우지 않는다
+        if self._lost_spawns.get(device) is lost and own and (done or asked - lost.at > SPAWN_SETTLE_SECONDS):
+            del self._lost_spawns[device]
+
+    async def _find_leftover_device(self, where: str) -> Any:
+        """앱을 기동한 기기를 id 로 찾는다. 그 id 의 기기가 없으면 설정대로 찾는다 (같은 기기가 다른 id 로 돌아온 경우)."""
+        try:
+            return await self._find_device(LOOKUP_TIMEOUT, LOOKUP_TIMEOUT, known=where)
+        except Exception as e:
+            if exception_name(e) != "InvalidArgumentError" or getattr(self.config, "remote", None) or getattr(self.target, "device", None):
+                raise
+        return await self._find_device(LOOKUP_TIMEOUT, LOOKUP_TIMEOUT)
+
+    async def _release_leftover(self, until: float = 0.0, timeout: float = 0.0) -> None:
+        """재접속을 기다리지 않고 앱을 기동한 기기에 재개를 요청한다 (분리 요청, 종료, 재접속하지 않는 상태). 실패하면 기기를 새로 찾아 한 번 더
+        요청한다. until(루프 시각)을 주면 그때까지 되풀이한다: 끊긴 연결이 곧 돌아오거나, 응답을 잃은 기동이 그사이 끝날 수 있다."""
+        loop = asyncio.get_running_loop()
+        found = {} if self._device is None else {device_id(self._device): self._device}
+        while self._leftover():
+            stale = False                                 # 쓰던 기기 객체의 요청이 실패함 → 바로 새로 찾아 요청한다
+            for where in sorted(self._leftover()):
+                dev = found.pop(where, None)
+                used = dev is not None
+                try:
+                    if dev is None:
+                        dev = await self._find_leftover_device(where)
+                    await self._resume_leftover(dev, max(timeout, RELEASE_TIMEOUT))
+                    if device_id(dev) == where:           # 설정대로 찾은 다른 기기면 다음에도 이 기기부터 찾는다
+                        found[where] = dev
+                except Exception as e:  # noqa: BLE001 - 결과는 남은 앱으로 판단한다
+                    stale = stale or (used and not isinstance(e, asyncio.TimeoutError))
+            if stale:
+                continue
+            if loop.time() + LOST_SPAWN_POLL >= until:
+                return
+            await asyncio.sleep(LOST_SPAWN_POLL)
+
+    def _watch_leftover(self) -> None:
+        """재개하지 못한 앱이 남음 → 연결이 돌아오는지 지켜보는 작업을 띄운다."""
+        if not self._stopping and (self._leftover_task is None or self._leftover_task.done()):
+            self._leftover_task = self._spawn(self._leftover_loop(), loop_task=True)
+
+    async def _leftover_loop(self) -> None:
+        """부착·재접속이 돌지 않는 동안(분리 요청, 오류, hooks.reconnect: false, 다른 프로세스에 부착됨)과 재접속을 기다리는 동안(최대 60초)에도
+        남은 앱을 재개한다. 앱을 기동한 기기에서 앱을 기다리는 동안에는 _wait_loop 가 재개한다."""
+        while self._leftover() and not self._stopping:
+            await self._sleep(LEFTOVER_POLL_SECONDS)
+            waiting = self._wait_task is not None and not self._wait_task.done() and self._leftover() == {device_id(self._device)}
+            if self._transition is None and not waiting:          # 기다리는 명령이 없으므로 응답이 느린 기기도 부착할 때만큼 기다린다
+                await self._release_leftover(timeout=float(getattr(self.config, "attach_timeout", 20)))
+
+    async def _settle_app(self) -> None:
+        """종료 전 앱 정리: 일시 정지된 앱의 재개를 요청하고, 진행 중인 기동·재개를 STOP_APP_TIMEOUT 까지 기다린다. 그 결과를 포함해 재개하지 못한
+        앱이 남으면 그 시간 안에서 다시 요청하고, 그래도 확인하지 못하면 알린다."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + STOP_APP_TIMEOUT
+        until = deadline - LOOKUP_TIMEOUT                 # 마지막 요청의 응답을 기다릴 시간을 남긴다
+        release = self._start_release("기동 후 종료 요청")
+        pending: set[asyncio.Task] = set()
+        while not pending:
+            if self._leftover() and (release is None or release.done()) and loop.time() + LOST_SPAWN_POLL < until:
+                release = self._keep(self._release_leftover(until))
+            if not self._app_tasks:
+                break
+            _done, pending = await asyncio.wait(set(self._app_tasks), timeout=max(0.0, deadline - loop.time()))
+        if pending:
+            self._log(f"앱 기동·재개 응답 없음 ({STOP_APP_TIMEOUT:.0f}초) → {STUCK_HINT}", "error")
+            for task in pending:
+                task.cancel()
+        elif self._leftover():
+            pids = f" (pid {', '.join(str(pid) for _device, pid in sorted(self._stuck_apps))})" if self._stuck_apps else ""
+            self._log(f"종료 전 앱 재개 미확인 → {STUCK_HINT}{pids}", "error")
 
     def _waiting_detail(self) -> tuple[str, str]:
         """waiting 상태의 (detail, 로그): 지정 pid 소멸 / 지정 프로세스명 미실행 / 패키지 미검출 / 앱 미실행."""
@@ -1758,11 +2110,16 @@ class HookService:
             if self._stopping or self.state != HookState.WAITING or self._device is None:
                 return
             try:
+                if self._leftover():                       # 지정 프로세스를 기다리는 동안에도 기동한 앱은 재개한다
+                    await self._resume_leftover(self._device, float(getattr(self.config, "attach_timeout", 20)))
                 pid, name = await self._resolve_pid(self._device)
             except Exception as e:  # noqa: BLE001
                 name_ = exception_name(e)
                 if name_ in WAIT_LOSS_ERRORS:
                     self._on_wait_lost("device-lost" if name_ in ("InvalidArgumentError", "InvalidOperationError") else "connection-terminated")
+                    return
+                if getattr(e, "xraygun_phase", None) == "resume":     # 앱은 있지만 재개되지 않음: '앱 미실행' 으로 남기지 않는다
+                    self._handle_connect_failure(e, phase="resume")
                     return
                 continue
             if pid <= 0:
@@ -1778,10 +2135,9 @@ class HookService:
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:  # noqa: BLE001
-                    self._handle_connect_failure(e, phase="attach")
+                    self._handle_connect_failure(e, phase=getattr(e, "xraygun_phase", None) or "attach")
                 finally:
-                    self._transition = None
-                return
+                    self._transition = None               # 부착 직전에 앱이 종료되어 다시 대기 상태면 재확인을 계속한다
 
     def _on_wait_lost(self, reason: str) -> None:
         """waiting 중 기기·frida-server 연결 소실 → detached + 재탐지 예약 (시도 미소모). 앱 실행·frida-server 재기동을 다시 감지한다."""
@@ -1844,6 +2200,7 @@ class HookService:
         task = self._spawn(loader(), loop_task=True)
         if task is None:
             return 0
+        self._load_task = task                            # 세션을 닫으면(분리·종료·버전 불일치) 바로 취소된다
         started = self.clock.monotonic()
         while not task.done():
             remaining = float(budget) - (self.clock.monotonic() - started)
@@ -1856,7 +2213,6 @@ class HookService:
                 self._log(f"재개 후 적용: {', '.join(r.meta.name for r in pending)}")
             else:
                 self._log(LOAD_BUDGET_LOG.format(n=len(pending)), "warn")
-            self._load_task = task
         return progress["done"]
 
     def _merged_params(self, rt: ScriptRuntime) -> dict[str, Any]:
@@ -1885,7 +2241,8 @@ class HookService:
         스크립트를 두 번 만들지 않는다). 재적용은 호출자가 먼저 해제(unloaded)한다.
         """
         assert self.driver is not None
-        if self._session is None:
+        session = self._session
+        if session is None:
             return False
         if rt.state in ("loading", "loaded"):
             return rt.state == "loaded"
@@ -1921,12 +2278,16 @@ class HookService:
         rt.line_offset = offset
         runtime = getattr(self.config, "runtime", "default")
         try:
-            script = await asyncio.wait_for(self.driver.create_script(self._session, source, script_resource_name(meta.name), runtime), timeout)
+            script = await asyncio.wait_for(self.driver.create_script(session, source, script_resource_name(meta.name), runtime), timeout)
         except asyncio.TimeoutError:
+            if self._session is not session:              # 닫힌 세션의 실패를 새 세션의 상태로 남기지 않는다 (아래 실패 경로도 같다)
+                return False
             rt.state, rt.error = "error", f"스크립트 생성 시간 초과 ({timeout}초): {meta.name}"
             self._log(rt.error, "warn")
             return False
         except Exception as e:  # noqa: BLE001
+            if self._session is not session:
+                return False
             text = str(e)
             if "script(line" in text:
                 m = re.search(r"script\(line (\d+)\):\s*(.*)", text)
@@ -1940,12 +2301,16 @@ class HookService:
             rt.state = "error"
             self._log(rt.error, "warn")
             return False
+        if self._session is not session:                  # 만드는 사이 세션이 닫힘: 상태는 닫은 쪽이 정한다
+            return False
         rt.handle = script
         self.driver.on_message(script, self._message_handler(rt))
         self.driver.on_log(script, self._log_handler(rt))
         try:
             await asyncio.wait_for(self.driver.load(script), timeout)
         except asyncio.TimeoutError:
+            if self._session is not session:
+                return self._load_outdated(rt, script)
             rt.state = "error"
             rt.error = (f"스크립트 로드 시간 초과 ({timeout}초): {meta.name} → 초기화 코드의 동기 대기(enumerateLoadedClasses, "
                         f"recv().wait) 확인")
@@ -1956,12 +2321,16 @@ class HookService:
                 pass
             return False
         except Exception as e:  # noqa: BLE001
+            if self._session is not session:
+                return self._load_outdated(rt, script)
             if exception_name(e) == "InvalidOperationError":
                 rt.state = "destroyed"
                 return False
             rt.state, rt.error = "error", f"스크립트 로드 실패: {diagnose(e) or str(e)}"
             self._log(f"{rt.error}: {meta.name}", "warn")
             return False
+        if self._session is not session:
+            return self._load_outdated(rt, script)
         if rt.state == "error":          # load 중 도착한 오류 메시지(브리지 ReferenceError 등)가 상태를 바꿨을 때
             return False
         if meta.is_bundle:
@@ -1978,6 +2347,8 @@ class HookService:
                 await asyncio.wait_for(self.driver.rpc(script, "init", stage, init["params"]), timeout)
             except Exception as e:  # noqa: BLE001
                 self._log(f"init RPC 실패: {meta.name} ({type(e).__name__}: {e})", "warn")
+        if self._session is not session:
+            return self._load_outdated(rt, script)
         if rt.state == "error":
             return False
         rt.state, rt.loaded_at, rt.loaded_mono = "loaded", _iso(self.clock.now()), self.clock.monotonic()
@@ -1999,6 +2370,15 @@ class HookService:
         if meta.timeout and meta.mode in ("probe", "technique") and "timeout" in (self._header_keys(meta)):
             self._spawn(self._auto_unload(rt, int(meta.timeout)), loop_task=True)
         return True
+
+    def _load_outdated(self, rt: ScriptRuntime, script: Any) -> bool:
+        """적용이 끝나기 전에 세션이 닫혔거나 바뀜 → 항상 False. 로드됨으로 남기면 다음 부착이 이 스크립트를 건너뛰고, 관측이 없는 것을 '미관측'
+        근거로 쓰게 된다. 새 세션에서 이미 다시 적용 중이면(핸들이 다름) 그 상태를 건드리지 않는다."""
+        if rt.handle is script:
+            rt.handle = None
+            if rt.state in ("loading", "loaded"):
+                rt.state = "unloaded"
+        return False
 
     def _probe_grace_for(self, rt: ScriptRuntime) -> float:
         """프로브 유예 시간(초): 스펙 grace_seconds(hook.probe → ensure_loaded params) > 머리말 params > PROBE_GRACE_DEFAULT."""
@@ -2202,7 +2582,7 @@ class HookService:
         info = event.extra
         server = str(info.get("fridaVersion") or "")
         self.runtime = str(info.get("runtime") or self.runtime or "")
-        first = self.frida_server is None
+        first, changed = self.frida_server is None, server != self.frida_server
         self.frida_server = server or self.frida_server
         self.signals.frida_server = self.frida_server
         bridges = info.get("bridges") if isinstance(info.get("bridges"), dict) else {}
@@ -2217,18 +2597,17 @@ class HookService:
                 self.signals.skew_ms = self.skew_ms
                 if abs(self.skew_ms) > SKEW_WARN_MS:
                     self._log(f"기기·호스트 시각 차이 {abs(self.skew_ms) / 1000:.1f}초 → 귀속 창 보정 적용", "warn")
-            if server and host != "?":
-                self.version_match = (server == host)
-                policy = getattr(self.config, "version_policy", "warn")
-                if not self.version_match:
-                    text = f"frida-server 버전 차이: 호스트 {host}, 기기 {server} → 동일 버전 권고 (minor 차이는 일부 기능 미동작 가능)"
-                    if policy == "strict":
-                        self._log(text, "error")
-                        self._spawn(self._fail_version(text))
-                    elif policy == "warn":
-                        self._log(text, "warn")
-                    else:
-                        self._log(text, "info")
+        if server and host != "?" and not self._version_checked:      # 부착마다 비교: 서버를 바꾼 뒤의 재부착, 불일치 서버에 다시 부착
+            self._version_checked = True
+            self.version_match = (server == host)
+            policy = getattr(self.config, "version_policy", "warn")
+            if not self.version_match:
+                text = f"frida-server 버전 차이: 호스트 {host}, 기기 {server} → 동일 버전 권고 (minor 차이는 일부 기능 미동작 가능)"
+                if policy == "strict":
+                    self._log(text, "error")
+                    self._spawn(self._fail_version(text))
+                elif changed:                                         # 같은 서버의 재부착마다 같은 안내를 반복하지 않는다
+                    self._log(text, "warn" if policy == "warn" else "info")
         self._log(f"스크립트 적용: {rt.meta.name} (Frida {server or '?'}, {self.runtime or '?'})")
 
     async def _fail_version(self, text: str) -> None:
@@ -2325,6 +2704,12 @@ class HookService:
         if self._stopping or self._session is None:
             return
         self._session = None
+        if self._load_task is not None and not self._load_task.done() and self._load_task is not asyncio.current_task():
+            self._load_task.cancel()                      # 닫힌 세션에 적용을 이어 가지 않는다 (다음 부착이 처음부터 다시 적용)
+        if reason == "process-terminated":
+            self._suspended = None
+        else:
+            self._start_release("기동 후 세션 분리")
         now_mono = self.clock.monotonic()
         if self._attached_mono is not None:
             self._live_seconds_before += int(now_mono - self._attached_mono)
@@ -2414,7 +2799,7 @@ class HookService:
             if self._stopping or self.state != HookState.DETACHED or self.driver is None:
                 return
             self._transition = "attach"
-            attaching = False
+            attaching = reattach = False
             try:
                 dev = await self._select_device()
                 pid, name = await self._resolve_pid(dev)
@@ -2468,7 +2853,7 @@ class HookService:
                 disposition = failure_disposition(e)
                 text = diagnose(e, device_id=self._device_label(), host_version=self._host_version(), package=self.package,
                                 attach_timeout=getattr(cfg, "attach_timeout", 20), attempt=self._attempt, attempts_max=attempts_max,
-                                reason=reason)
+                                reason=reason, phase=getattr(e, "xraygun_phase", None))
                 if disposition == "error":
                     self._set_state(HookState.ERROR, self.detail, diagnostic=text, log=f"후킹 서비스 오류: {text}", level="error")
                     return
@@ -2482,7 +2867,7 @@ class HookService:
                                     log=None if quiet else f"{text}, {wait_text}", level="warn")
                     continue
                 if attaching or count_attempt or exception_name(e) == "TransportError":   # attach() 자체의 실패는 항상 시도를 소모한다
-                    self._attempt += 1
+                    self._attempt += not reattach         # 재부착은 요청하기 전에 이미 셌다
                     if self._attempt > attempts_max:
                         self._set_state(HookState.ERROR, "재부착 실패", diagnostic=exhausted, log=exhausted, level="error")
                         return
@@ -2497,6 +2882,7 @@ class HookService:
         for task in (self._wait_task, self._load_task):
             if task is not None and not task.done() and task is not asyncio.current_task():
                 task.cancel()
+        await self._release_suspended("기동 후 세션 종료")
         if session is not None and self.driver is not None:
             for rt in self.runtimes.values():
                 if rt.state == "loaded" and rt.handle is not None:
@@ -2504,6 +2890,8 @@ class HookService:
                         await asyncio.wait_for(self.driver.unload(rt.handle), UNLOAD_TIMEOUT)
                     except Exception:  # noqa: BLE001 - InvalidOperationError(이미 소멸) 포함
                         pass
+                    rt.state = "unloaded"
+                elif rt.state == "loading":              # 적용 작업이 취소됨: 다음 부착에서 다시 적용
                     rt.state = "unloaded"
                 rt.handle = None
             try:
@@ -2526,6 +2914,8 @@ class HookService:
                     task.cancel()
             had_session = self._session is not None
             await self._teardown_session(reason_log="후킹 세션 종료 (요청)")
+            if self._leftover():                           # 재접속을 멈추므로 재개하지 못한 앱은 지금 재개를 요청한다 (실패하면 _leftover_loop)
+                await asyncio.shield(self._keep(self._release_leftover()))
             self._set_state(HookState.IDLE, "분리됨 (요청)")
             if had_session:
                 self.router.session_end("hook-end")

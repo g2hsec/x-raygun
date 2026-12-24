@@ -18,7 +18,7 @@ MASTG v2.0.0, Mobile Top 10 2024 에 매핑된 98개 항목을 하나의 점검 
 | [docs/CHECKLIST.md](docs/CHECKLIST.md) | 98개 항목 전체 표(플러그인·주기·시간 상한 포함), 표준 커버리지 매트릭스, 플랫폼 상세 점검 코드 (자동 생성) |
 | [docs/SPEC.md](docs/SPEC.md) | 아키텍처, 플러그인 로스터와 결과 규칙, YAML 스키마, 엔진·API·UI/CLI 사양, 후킹·트래픽 서비스 사양(13절), Windows 실행 조건, 표현 규칙 |
 | [docs/HOOKS.md](docs/HOOKS.md) | 후킹 스크립트 작성 안내: 머리말 문법, `xr.*` API, 메시지 규약 `xraygun.hook/1`, 마스킹, Frida 17 호환 규칙, 브리지, 템플릿, 작성 예제, 자동 연결, 내장 스크립트 카탈로그, 문제 해결, 실기기 수용 점검 절차 |
-| [docs/HANDOFF.md](docs/HANDOFF.md) | 다음 작업자용 인수인계: 설치·시험·갱신 절차, 개발 규칙, 남은 작업과 알려진 결함 |
+| [docs/HANDOFF.md](docs/HANDOFF.md) | 다음 작업자용 인수인계: 설치·시험·갱신 절차, 개발 규칙, 남은 작업 |
 | [docs/standards/](docs/standards/) | MASVS 카테고리별 MASWE 약점·MASTG v2 테스트 요약 (`MASVS-STORAGE.md` 등 8개) |
 
 목차
@@ -815,7 +815,8 @@ xraygun serve --demo ios --no-run-on-start   # iOS 시뮬레이션, 시작 시 �
   `아티팩트 변경 감지: ... 전체 재점검 필요`(warn), 입력 파일이 바뀌면 `입력 변경 감지: <경로> → 정적 점검 재실행`.
 - `run_on_start` 가 켜져 있으면 첫 기기 상태 확인(최대 15초, 초과 시 `기기 상태 확인 지연(15초 초과) → 자동 점검 먼저 시작`)을 기다린 뒤
   자동 점검이 있는 모든 항목(잠금 항목 제외)을 1회 실행하고, 이후 `interval` 이 있는 플러그인을 주기적으로 실행한다. 종료(Ctrl-C) 시
-  실행 중인 플러그인에 협조 중단을 요청하고 상태 파일을 저장한다.
+  실행 중인 플러그인에 협조 중단을 요청하고 상태 파일을 저장한다(중단된 점검은 실행 전 판정 유지). 종료 중의 오류(재개하지 못한 앱 안내, 상태 저장 실패 등)는
+  표준 오류에 출력한다.
 - 백엔드 표기: `adb`, `adb -s <시리얼>`, `libimobiledevice`, `libimobiledevice -u <UDID>`, `demo(시뮬레이션)`(Android 시뮬레이션),
   `demo(시뮬레이션, iOS)`.
 - 후킹·트래픽 서비스가 켜져 있으면 시작 출력에 `후킹 서비스: {상태} ({설명})`(실기기는 `frida 17.26.2 → R3CT10ABCDE (usb)` 형태)와
@@ -887,7 +888,7 @@ REST API (브라우저 교차 출처 요청은 `Origin` 검사로 차단, 비브
 | `GET /api/report.md` | Markdown 리포트 (후킹 세션·캡처 세션 표·호스트 인벤토리·우회 구간을 보강해 렌더링) |
 | `POST /api/items/{id}/pins` `{action: pin\|unpin, kind: flow\|hook, ref, note}` | 플로우(`f-…`) 또는 후킹 이벤트(`hk-…:<seq>`)를 항목의 수동 지정 증적으로 기록·해제 (응답은 항목 페이로드, `item` 이벤트 발행). 404 `알 수 없는 증적 참조: …`, 400 `지정 증적 상한 초과 (50건)` |
 | `GET /api/hooks` · `GET /api/hooks/scripts` · `GET /api/hooks/events?script=&item=&kind=&since=&limit=` · `GET /api/hooks/scripts/{name}/source` | 후킹 세션 상태(`HookService.status()` + `scripts`), 스크립트 카탈로그, 이벤트 조회(`{events, last_seq}`, 1000건 이하; `since=0`(기본)은 최신 `limit` 건을 오름차순으로, `since>0` 은 그 seq 뒤의 증분; `item=` 은 그 항목을 지목한 이벤트와 그 항목에 연결된 스크립트(머리말 `items`, 스펙 `scripts`, 최근 `hook.*` 결과)의 항목 미지정 이벤트), 스크립트 원문(`text/plain` 내려받기). `{name}` 은 내장·프로젝트 이름 또는 프로젝트 상대 경로(`custom/sub_observe.js`; 절대 경로·`..` 는 400). 서비스가 없거나 꺼져 있으면 404 `후킹 서비스 비활성 (hooks.enabled: false)` |
-| `POST /api/hooks/attach` `{mode}` · `/detach` · `/restart` `{mode}` · `/import` `{session}` · `/probe` · `/scripts/{name}/load` `{params}` · `/unload` · `/post` `{message}` | 세션 제어와 스크립트 적용(`{name}` 은 이름 또는 프로젝트 상대 경로, `mode` 는 `attach`·`spawn`·null 만: 400). 409 `이미 부착된 세션 → 분리 후 재시도`, `전환 진행 중 → 완료 후 재요청`, `관측 스크립트 해제·재적용은 세션 재시작으로 수행 → xraygun hooks restart`, `패키지 불일치: …`; 404 `알 수 없는 스크립트: …`, `복원할 후킹 세션 없음: …`; 422 `훅 스크립트 검증 실패` + `issues` |
+| `POST /api/hooks/attach` `{mode}` · `/detach` · `/restart` `{mode}` · `/import` `{session}` · `/probe` · `/scripts/{name}/load` `{params}` · `/unload` · `/post` `{message}` | 세션 제어와 스크립트 적용(`{name}` 은 이름 또는 프로젝트 상대 경로, `mode` 는 `attach`·`spawn`·null 만: 400). 409 `이미 부착된 세션 → 분리 후 재시도`, `전환 진행 중 → 완료 후 재요청`, `후킹 서비스 종료 중 → 서버 재시작 후 재요청`, `관측 스크립트 해제·재적용은 세션 재시작으로 수행 → xraygun hooks restart`, `패키지 불일치: …`; 404 `알 수 없는 스크립트: …`, `복원할 후킹 세션 없음: …`; 422 `훅 스크립트 검증 실패` + `issues` |
 | `POST /api/flows` (애드온 수신) | `xraygun.flow/1` 이벤트 1건 또는 `{"schema", "events": [...]}` 배치 (gzip/deflate 허용). 루프백 피어만 수락(`traffic.allow_remote_ingest` 로 확장, 토큰 필수), `Authorization: Bearer` 토큰 비교, `Content-Length` 필수(411), 본문 8 MiB·500건 상한(413), 압축 해제 32 MiB(413), 대기열 포화 429. 응답 `{ok, accepted, rejected[{index, reason}], session}` |
 | `GET /api/flows?session=&host=&kind=&scheme=&status=&tag=&attr_min=&since=&until=&q=&limit=&offset=` · `GET /api/flows/{id}?body=preview\|full` · `GET /api/flows/stats?session=` · `GET /api/flows/hosts?session=` · `GET /api/flows/sessions` | 플로우 목록(`{total, flows}`, limit 500 이하)·상세(마스킹 본문, `full` 은 디스크의 전체 마스킹 본문)·통계·호스트 인벤토리·캡처 세션 목록(`{active, sessions}`). 서비스가 없으면 404 `트래픽 분석 비활성 (traffic.enabled: false)` |
 | `POST /api/flows/session` `{action: start\|stop\|update\|mark\|resume, id, name, ca_trust, tls_floor_lowered, transport, tweaks, notes, marker, retag}` · `POST /api/flows/import` `{path, kind, session, responses, force}` | 캡처 세션 제어(409 `진행 중인 캡처 세션 {id} → 먼저 종료`, 404 `알 수 없는 캡처 세션: …`; `stop` 은 `flow.*` 스펙 전체를 `flow-end` 로 재평가)와 파일 가져오기(`ImportReport`; 400 `가져오기 경로 허용 범위 밖 → traffic.import_dirs·프로젝트·증적 디렉터리만 허용`, 404 `가져오기 파일 없음: …`; `force: true` 는 이미 가져온(sha256 동일) 파일 재가져오기). `update` 의 `retag: true` 는 CA 신뢰 변경 시 다른 신뢰 상태로 수락된 플로우도 새 값으로 재지정 |
@@ -1297,7 +1298,8 @@ $ xraygun hooks import hk-20261113-143952-4242
 
 - `hooks run` 은 서버 없이 `hooks.builtin: auto` 선택(체크리스트 `hook.*` 스펙 기준, `내장 스크립트 자동 선택 N개`)과 `autorun` 프로젝트 스크립트(`--script REF` 로 추가)를
   적용해 `--duration`(기본 30초) 동안 관찰한 뒤 스크립트별 `관찰 · 판정 메시지 · 파일` 표와 증적 디렉터리를 출력한다 (부착 실패·적용 거부 시 종료 코드 1). 서버 실행 중에는
-  같은 기기에 두 번 부착하지 않도록 `hooks status/attach` 를 쓴다.
+  같은 기기에 두 번 부착하지 않도록 `hooks status/attach` 를 쓴다. Ctrl-C(종료 코드 130)·SIGTERM(143)으로 중단하면 spawn 으로 일시 정지된
+  앱을 재개하고 스크립트를 해제한 뒤 표 없이 끝난다.
 - `hooks status` 의 첫 줄은 `상태 {상태} ({상세}) / 기기 … / frida 호스트 … 기기 … (일치|불일치|미확인) / 스크립트 N (로드됨 M) / 관찰 K건 / 우회 {이름|없음}`,
   둘째 줄은 세션 id·복원 세션·재부착 횟수·기기 시각 차이다. 상태 값: `미부착`(idle) · `연결 중` · `앱 대기`(앱 미실행 또는 지정 프로세스 미실행, 3초 주기 재확인) · `기동 후 부착 중`(spawn) ·
   `부착됨` · `분리됨`(재부착 대기; frida-server 대기의 30초 주기 자동 재접속 포함) · `오류`(진단 문구, docs/HOOKS.md 19절).
@@ -2322,6 +2324,8 @@ ca_trust=user … / ca_trust=system … → 결론`; Markdown 은 같은 행을 
 - 앱이 계측 아래에서 종료될 수 있다(RASP·anti-Frida·핫 훅·UI 스레드 오용). 관측 스크립트는 반환값을 바꾸지 않고 빈도를 제한하며 프로브는 마지막에 적용하지만, 부착 직후
   종료는 증적(`startup_terminated`, 크래시 보고)으로 남기고 자동 재기동하지 않는다. 크래시 보고 내용은 frida-server 가 제공하는 범위에 의존한다.
 - 호스트 `frida` 와 기기 `frida-server` 의 마이너 버전 차이 허용 범위는 보증되지 않는다 (`version_policy: warn` 기본, 동일 버전 권고).
+- spawn 모드로 앱을 기동하는 중에 도구를 종료하거나 연결이 끊겼을 때의 앱 재개는 Linux 용 frida-server 와 대역 프로세스로만 확인했다. 실기기 미검증 사항: USB 를 뽑았다 꽂은 뒤의 재개,
+  Android·iOS 의 기동 요청이 도중에 끊겼을 때 앱의 상태, 재개를 거절하는 오류의 형식 (재개가 보장되지 않는 경우는 docs/HOOKS.md).
 - 지연 브리지의 `recv().wait()` 는 엔진 루프가 멈추면 에이전트 스레드를 막는다 (루프는 항상 비동기, `prepend` 레시피로 대체 가능). 실기기 프로세스에서의 브리지 동작은 점검자
   기기에서 확인한다.
 - 같은 Java 메서드를 여러 스크립트가 후킹할 때 먼저 적용한 스크립트의 해제가 나중 훅을 끊을 가능성이 있어 관측 스크립트의 해제·재적용을 제한한다 (실기기 수용 절차 4단계로 확인).
@@ -2333,7 +2337,7 @@ ca_trust=user … / ca_trust=system … → 결론`; Markdown 은 같은 행을 
   - 소켓 소유자 UID: Android 버전·빌드별 셸 권한의 `/proc/net/tcp`·`tcp6` 읽기 가능 여부, `adb root`·`su -c` 동작(Magisk 승인 대화상자 지연 포함),
     셸 권한의 `/proc/sys/kernel/random/boot_id` 읽기(읽지 못하는 빌드는 재연결 때만 UID 표 초기화, 엔진 기기 감시 주기(5초) 안의 기기 교체는 판별 불가),
     `pm list packages -U` 출력 형식과 Android 8 미만 `dumpsys package` 대체 경로, 다중 사용자·업무 프로필 uid, 소켓 표 조회 비용(1초 간격, 대기 플로우가
-    있을 때만)·표에 없는 앱 UID 의 패키지 표 즉시 재조회·300초 갱신 비용과 실기기 adb 지연, Wi-Fi NAT·에뮬레이터(10.0.2.2)·테더링 환경의 클라이언트
+    있을 때만)·표에 없는 앱 UID 의 패키지 표 즉시 재조회·300초 갱신 비용과 실기기 adb 지연, Android 13 이상 SDK 샌드박스 프로세스의 uid, Wi-Fi NAT·에뮬레이터(10.0.2.2)·테더링 환경의 클라이언트
     소스 포트·주소 보존(보존되지 않으면 UID 귀속 미적용, 근거 없음).
   - WireGuard 앱별 터널: mitmproxy WireGuard 모드에서 실제 앱(Android WireGuard 앱 Included Applications)의 클라이언트 주소(예: 10.0.0.1)와
     sockname = 원 목적지 동작, 터널 소켓의 `/proc/net/tcp*` 행, iOS WireGuard 앱의 앱별 터널 미지원(iOS 대상은 `traffic.wireguard_apps` 무시로 처리).
@@ -2387,7 +2391,7 @@ ca_trust=user … / ca_trust=system … → 결론`; Markdown 은 같은 행을 
 
 ```bash
 . .venv/bin/activate
-pytest -q -p no:cacheprovider        # 기기·네트워크 없이 DemoAdb/DemoIos·FakeAdb/StubIos·DemoFrida/FakeFridaDriver·DemoTraffic·가짜 idevice* 스크립트·임시 디렉터리로 실행 (3,444개 테스트, 전체 실행 약 5분)
+pytest -q -p no:cacheprovider        # 기기·네트워크 없이 DemoAdb/DemoIos·FakeAdb/StubIos·DemoFrida/FakeFridaDriver·DemoTraffic·가짜 idevice* 스크립트·임시 디렉터리로 실행 (3,607개 테스트, 전체 실행 약 5분)
 python3.10 -m venv .venv310 && .venv310/bin/pip install -e '.[dev]' && .venv310/bin/python -m pytest -q -p no:cacheprovider   # 지원 하한 버전 회귀 확인 (3.11 도 같은 방식, frida·mitmproxy 가 없는 환경은 해당 시험 skip)
 XRAYGUN_MITM_PYTHON=/path/to/mitm-venv/bin/python pytest -q -p no:cacheprovider tests/test_proxy_addon.py tests/test_flows_parsers.py  # 별도 venv 의 mitmproxy 로 애드온 자체 시험·mitmdump 재생·.mitm 가져오기까지 실행 (변수 없으면 해당 케이스 skip)
 pytest -q -p no:cacheprovider tests/test_contrib_burp.py              # Burp 전송 확장: 수집 계약·애드온 동일성·상수 동기화, gradle·java 가 있으면 빌드·JUnit·실제 수집 서버 전송 (없으면 해당 시험 skip)
