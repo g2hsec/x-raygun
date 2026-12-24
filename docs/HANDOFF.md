@@ -12,8 +12,8 @@
 | 내장 후킹 관측 스크립트 | 59개 (Android·iOS) |
 | 화면 | 터미널 TUI, 웹 대시보드, 명령행 (같은 엔진 상태 공유) |
 | 프록시 연동 | mitmproxy 애드온, Burp Suite 확장, Caido 플러그인, HAR·Burp·Caido 파일 가져오기 |
-| 자동 시험 | 3,392개, 실패 0건 |
-| 실기기 시험 | 미수행 → 4.2절 |
+| 자동 시험 | 3,444개, 실패 0건 |
+| 실기기 시험 | 미수행 → 4.1절 |
 
 ## 2. 설치와 실행
 
@@ -61,16 +61,7 @@ node contrib/caido-xraygun-forwarder/build.mjs --out /tmp/caido-pkg         # Ca
 
 ## 4. 남은 작업
 
-### 4.1 알려진 결함: 후킹 세션 디렉터리가 정리되지 않는 경우
-
-- 증상: `hooks.restore_hours`(기본 24시간) 안에 서버를 반복해서 재시작하면 `hooks.keep_sessions` 를 넘겨도 이전 세션 디렉터리가 삭제되지 않음.
-  개발 중 249개, 1.3 GB 까지 증가한 사례 확인.
-- 원인: `xraygun/hooks/service.py` 의 `_protected_sessions` 가 보존 대상 세션의 병합 이력(`_session_chain`) 전체를 보호하고, 이 이력은 재시작마다 이어져 계속 길어짐.
-- 제안: 병합 이력 보호를 `restore_hours` 안에 시작한 세션으로 한정. 수동 지정 증적(pin)이 있는 세션은 항상 보존.
-- 함께 할 일: README·HOOKS 의 보존 규칙 설명 수정, `tests/test_hooks_service.py` 에 회귀 시험 추가.
-- 임시 조치: 진단이 끝난 프로젝트의 `evidence_dir/hooks/` 에서 필요 없는 세션 디렉터리를 직접 삭제.
-
-### 4.2 실기기 검증
+### 4.1 실기기 검증
 
 자동 시험은 가짜 기기와 시뮬레이션 자료로만 수행했다. 루팅 Android 와 탈옥 iOS 에서 HOOKS 20절의 수용 점검 절차를 먼저 수행하고,
 아래 항목을 확인한다. 전체 목록은 README 13절 `한계와 위험`.
@@ -82,7 +73,7 @@ node contrib/caido-xraygun-forwarder/build.mjs --out /tmp/caido-pkg         # Ca
 
 실기기에서 다른 출력 형식을 발견하면 원문에서 고객 정보를 지운 뒤 시뮬레이션 자료와 시험에 추가해 고정한다.
 
-### 4.3 운영자가 채울 설정
+### 4.2 운영자가 채울 설정
 
 - `target.package`, `target.device`: 점검 대상 앱과 기기
 - `traffic.first_party_hosts`: 점검 대상 서버 도메인
@@ -91,7 +82,15 @@ node contrib/caido-xraygun-forwarder/build.mjs --out /tmp/caido-pkg         # Ca
 - `traffic.ca_file`: 사용하는 프록시의 CA 인증서
 - 기기의 `frida-server`: PC 의 `frida` 와 같은 버전
 
-### 4.4 범위에서 제외한 기능
+### 4.3 범위에서 제외한 기능
 
 HTTP 재전송·퍼징, Frida Gadget 삽입, 추적기 목록 내장. Burp 확장과 Caido 플러그인은 두 도구의 API 에
 값이 없어 기기 소스 포트(`client.port`)와 프록시 모드(`client.mode`)를 전달하지 못한다.
+
+### 4.4 알려진 결함: spawn 모드에서 스크립트 적용 중 종료
+
+- 증상: `hooks.mode: spawn` 에서 앱을 일시 정지 상태로 기동한 뒤 스크립트를 적용하는 동안 서버를 종료하거나 세션이 끊기면, 도구가 앱 재개도 종료도
+  요청하지 않음. 시뮬레이션 드라이버로 확인했고 실기기에서 앱이 정지 상태로 남는지는 미확인.
+- 원인: `xraygun/hooks/service.py` 의 `_spawn_flow` 가 부착 실패일 때만 `_release_spawned` 를 호출.
+- 제안: 부착 성공 뒤에도 재개 전에 흐름이 끝나면 `_release_spawned` 를 호출하고, 로그의 `부착 실패` 문구를 상황에 맞게 구분.
+- 임시 조치: 앱이 멈춰 있으면 기기에서 앱을 강제 종료한 뒤 다시 실행.

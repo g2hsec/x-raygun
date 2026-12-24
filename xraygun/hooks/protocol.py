@@ -14,9 +14,11 @@ import binascii
 import collections
 import copy
 import hashlib
+import heapq
 import json
 import os
 import re
+import shutil
 import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
@@ -69,6 +71,7 @@ FILES_MAX_BYTES = 256 * 1024 * 1024       # 세션당 file 종류 증적 저장 
 HOOK_EVENT_RATE = 500                     # 스크립트별 초당 수집 상한 (evidence·log·file·legacy·console), 순간 허용량은 2배
 APP_EVENT_KINDS = ("evidence", "finding", "verdict")   # 앱 동작에서 나온 관측 (부재 판정 근거). hello·progress·log 는 제외
 SESSION_ID_RX = re.compile(r"^hk-\d{8}-\d{6}-\d+(?:-\d+)?$")   # hk-<YYYYmmdd-HHMMSS>-<pid>[-n] (같은 초 재시작은 -n 접미사)
+_SESSION_REF_RX = re.compile(SESSION_ID_RX.pattern.strip("^$"))   # 다른 글 안에 나오는 세션 id (referenced_sessions)
 
 # 비밀 값을 담는 키 이름 (키=값·키: 값 형태). 키 이름이 이 단어로 끝나야 하며(auth_token, x-session-id, userPin), 단어 앞은
 # 영숫자가 아니거나 camelCase 경계여야 한다 (authenticators=·pins=·tokenID= 같은 관측 라벨은 제외)
@@ -1027,6 +1030,7 @@ class BufferSet:
         self.lock = threading.Lock()
         self.buffers: dict[str, ScriptBuffer] = {}
         self.verdicts: dict[tuple[str, str], HookEvent] = {}
+        self.origins: dict[int, str] = {}        # 재생한 이벤트의 seq → 원본 참조 <세션>:<seq> (replay_session)
         self.invalid = 0
         self.legacy = 0
 
@@ -1129,6 +1133,7 @@ class BufferSet:
             for buf in self.buffers.values():
                 buf.clear()
             self.verdicts.clear()
+            self.origins.clear()
             self.invalid = 0
             self.legacy = 0
             self.counter = SeqCounter()
@@ -1179,6 +1184,14 @@ def session_dir(evidence_dir: str | os.PathLike[str] | None, session: str) -> Pa
     return directory
 
 
+def evidence_session_id(path: Any) -> str | None:
+    """증적 상대 경로 `hooks/<세션>/…` 의 세션 id. 다른 경로·형식이 맞지 않는 값은 None."""
+    if not isinstance(path, str):
+        return None
+    parts = path.replace("\\", "/").lstrip("/").split("/")
+    return parts[1] if len(parts) > 2 and parts[0] == "hooks" and is_session_id(parts[1]) else None
+
+
 class RateGate:
     """스크립트별 토큰 버킷 (초당 rate 건, 순간 burst 건). allow(key, now) → 통과 여부. 시계는 호출자가 넘긴다 (단조 초)."""
 
@@ -1225,8 +1238,8 @@ def to_posix_rel(evidence_dir: str | os.PathLike[str] | None, path: str | os.Pat
 class SessionWriter:
     """세션 증적 디렉터리 `evidence_dir/hooks/<session_id>/` 기록기 (evidence_dir 가 없으면 아무것도 쓰지 않는다).
 
-    <script>.jsonl (마스킹된 이벤트 1줄씩, 중복 병합은 100회마다 evidence_count 줄), <script>.log, <script>/<seq:06d>_<name>,
-    crash_<ts>.txt (≤ 1 MiB), session.json (schema xraygun.hooks/1). jsonl 은 1초 또는 200줄마다 flush 한다.
+    <script>.jsonl (마스킹된 이벤트 1줄씩, 중복 병합은 100회마다 evidence_count 줄, 이월한 파일은 evidence_path 줄), <script>.log,
+    <script>/<seq:06d>_<name>, crash_<ts>.txt (≤ 1 MiB), session.json (schema xraygun.hooks/1). jsonl 은 1초 또는 200줄마다 flush 한다.
     """
 
     def __init__(self, evidence_dir: str | os.PathLike[str] | None, session_id: str, *, monotonic: Callable[[], float] = time.monotonic,
@@ -1248,7 +1261,8 @@ class SessionWriter:
         self.files_max_bytes = int(files_max_bytes)
         self._sizes: dict[str, int] = {}          # 파일 이름 → 현재 크기 (첫 기록 시 디스크 크기에서 시작)
         self._files_bytes = 0
-        self.capped: set[str] = set()             # 상한에 도달해 기록을 멈춘 파일 이름 (files = 파일 증적 합계)
+        self._copied_bytes = 0                    # 이월하면서 복사한 파일 합계 (새 파일 증적의 _files_bytes 와 별도)
+        self.capped: set[str] = set()             # 상한에 도달해 기록을 멈춘 파일 이름 (files = 파일 증적 합계, copied = 이월 복사 합계)
         self.on_cap: Callable[[str], None] | None = None
         if self.root is not None:
             try:
@@ -1326,19 +1340,26 @@ class SessionWriter:
     def append(self, event: HookEvent) -> None:
         if self.root is None:
             return
-        line = json.dumps(event.to_dict(), ensure_ascii=False, default=str)
+        self._queue_line(event, event.to_dict())
+        self.flush()
+
+    def _queue_line(self, event: HookEvent, data: dict[str, Any]) -> None:
+        line = json.dumps(data, ensure_ascii=False, default=str)
         with self.lock:
             self._pending.setdefault(event.script, []).append(line)
             self._pending_lines += 1
+
+    def path_line(self, event: HookEvent) -> None:
+        """이미 기록한 file 이벤트의 경로가 바뀌었음을 `{"kind": "evidence_path", "ref": seq, "path": p}` 줄로 남긴다 (파일 증적 이월)."""
+        if self.root is None:
+            return
+        self._queue_line(event, {"kind": "evidence_path", "ref": event.seq, "path": event.path})
         self.flush()
 
     def _queue_count_line(self, event: HookEvent) -> None:
         self._count_written[event.seq] = event.count
         self._count_dirty.pop(event.seq, None)
-        line = json.dumps({"kind": "evidence_count", "ref": event.seq, "count": event.count, "last_ts": event.last_ts}, ensure_ascii=False)
-        with self.lock:
-            self._pending.setdefault(event.script, []).append(line)
-            self._pending_lines += 1
+        self._queue_line(event, {"kind": "evidence_count", "ref": event.seq, "count": event.count, "last_ts": event.last_ts})
 
     def count_line(self, event: HookEvent) -> None:
         """count 를 바로 기록하는 evidence_count 줄 (병합 가져오기처럼 count 가 한 번에 늘어난 경우)."""
@@ -1444,6 +1465,47 @@ class SessionWriter:
         self.files.append(rel)
         return rel
 
+    def adopt_files(self, events: Iterable[HookEvent]) -> dict[int, str]:
+        """다른 세션 디렉터리에 저장된 file 증적을 이 세션으로 이월한다 → {seq: 새 상대 경로}. 이벤트는 바꾸지 않는다 (워커 스레드용).
+
+        하드 링크를 우선 쓰고(디스크 추가 사용 없음), 링크가 안 되는 파일 시스템이면 세션당 files_max_bytes 까지 복사한다. 원본이 없거나 이월하지
+        못한 이벤트는 결과에서 빠져 기존 경로를 유지한다 (그 원본 세션은 정리에서 제외된다: file_evidence_sessions)."""
+        moved: dict[int, str] = {}
+        if self.root is None:
+            return moved
+        for event in events:
+            sid = evidence_session_id(event.path) if event.kind == "file" else None
+            origin = session_dir(self.evidence_dir, sid) if sid and sid != self.session_id else None
+            if origin is None:
+                continue
+            directory = self.root / event.script
+            target = directory / f"{event.seq:06d}_{safe_file_name(event.name or 'file')}"
+            try:
+                source = (self.evidence_dir / event.path).resolve()          # type: ignore[operator]
+                if not source.is_relative_to(origin) or not source.is_file() or directory.resolve().parent != self.root.resolve():
+                    continue
+                directory.mkdir(parents=True, exist_ok=True)
+            except (OSError, ValueError):
+                continue
+            try:
+                os.link(source, target)
+            except FileExistsError:
+                continue
+            except (OSError, NotImplementedError):
+                try:
+                    size = source.stat().st_size
+                    if self._copied_bytes + size > self.files_max_bytes:
+                        self._cap("copied")
+                        continue
+                    shutil.copyfile(source, target)
+                    self._copied_bytes += size
+                except OSError:
+                    target.unlink(missing_ok=True)
+                    continue
+            moved[event.seq] = self.relpath(target)
+        self.files.extend(moved.values())
+        return moved
+
     def save_crash(self, summary: str | None, report: str | None, ts: float | None = None, *, markers: Any = None) -> str | None:
         """crash_<ts>.txt: 요약과 frida 크래시 보고(레지스터·백트레이스·메모리 덤프)를 다른 증적과 같은 규칙으로 마스킹해 저장한다 (SEC-G9)."""
         if self.root is None:
@@ -1479,6 +1541,21 @@ def read_session_info(directory: Path) -> dict[str, Any] | None:
     return data
 
 
+def referenced_sessions(path: str | os.PathLike[str]) -> set[str]:
+    """엔진 상태 파일이 참조하는 후킹 세션 id: 지정 증적·점검 결과·메모 등 본문에 나오는 것 전부 (지정·해제 기록인 history 는 제외).
+    파일이 없으면 빈 집합, 읽거나 해석하지 못하면 예외 (참조를 모르는 상태와 참조가 없는 상태를 구분한다)."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return set()
+    if not isinstance(data, dict) or not isinstance(data.get("items"), dict):
+        raise ValueError("상태 파일에 items 매핑 없음")
+    for state in data["items"].values():
+        if isinstance(state, dict):
+            state.pop("history", None)
+    return set(_SESSION_REF_RX.findall(json.dumps(data)))
+
+
 def list_sessions(evidence_dir: str | os.PathLike[str] | None) -> list[dict[str, Any]]:
     """evidence_dir/hooks/*/session.json 목록 (시작 시각 내림차순, 없는 것은 디렉터리 mtime)."""
     if not evidence_dir:
@@ -1497,43 +1574,69 @@ def list_sessions(evidence_dir: str | os.PathLike[str] | None) -> list[dict[str,
             except OSError:
                 continue
         out.append(info)
+    return sorted(out, key=lambda info: session_started(info) or 0.0, reverse=True)
 
-    def key(info: dict[str, Any]) -> float:
-        started = info.get("started")
-        try:
-            return datetime.fromisoformat(str(started)).timestamp() if started else 0.0
-        except ValueError:
-            return 0.0
-    return sorted(out, key=key, reverse=True)
+
+def session_started(info: dict[str, Any]) -> float | None:
+    """session.json 의 시작 시각 (epoch 초). 없거나 형식 오류이거나 플랫폼이 다루지 못하는 연도면 None."""
+    try:
+        return datetime.fromisoformat(str(info.get("started") or "")).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 def session_age_hours(info: dict[str, Any], now: float | None = None) -> float | None:
-    started = info.get("started")
-    if not started:
-        return None
+    started = session_started(info)
+    return None if started is None else max(0.0, ((now if now is not None else time.time()) - started) / 3600.0)
+
+
+def has_file_evidence(directory: str | os.PathLike[str]) -> bool:
+    """세션 디렉터리에 file 증적(`<스크립트>/<seq>_<이름>`)이 있는지. 읽지 못하면 있는 것으로 본다."""
     try:
-        t = datetime.fromisoformat(str(started))
-    except ValueError:
+        return any(entry.is_dir() and any(entry.iterdir()) for entry in Path(directory).iterdir())
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def _moved_path(raw: Any) -> tuple[int, str] | None:
+    """evidence_path 줄(SessionWriter.path_line)이면 (이벤트 seq, 새 경로)."""
+    if not isinstance(raw, dict) or raw.get("kind") != "evidence_path" or not isinstance(raw.get("ref"), int) or not isinstance(raw.get("path"), str):
         return None
-    ts = t.timestamp()
-    return max(0.0, ((now if now is not None else time.time()) - ts) / 3600.0)
+    return raw["ref"], raw["path"]
+
+
+def file_evidence_sessions(directory: str | os.PathLike[str]) -> set[str]:
+    """세션 jsonl 의 file 이벤트가 가리키는 다른 세션 id (파일을 이월하지 않던 버전이 만든 세션, 이월하지 못한 파일). 읽지 못하면 OSError."""
+    directory = Path(directory)
+    out: set[str] = set()
+    for path in directory.glob("*.jsonl"):
+        paths: dict[int, Any] = {}                       # seq → 마지막으로 기록된 경로
+        with open(path, "rb", buffering=1 << 20) as f:   # 세션마다 수 MB: 읽기 횟수를 줄이고 file·evidence_path 줄만 해석한다
+            for line in f:
+                if b'"kind": "file"' not in line and b'"kind": "evidence_path"' not in line:
+                    continue
+                try:
+                    raw = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                moved = _moved_path(raw)
+                if moved is not None:
+                    paths[moved[0]] = moved[1]
+                elif isinstance(raw, dict) and raw.get("kind") == "file" and isinstance(raw.get("seq"), int):
+                    paths[raw["seq"]] = raw.get("path")
+        out |= {sid for sid in map(evidence_session_id, paths.values()) if sid is not None and sid != directory.name}
+    return out
 
 
 def prune_sessions(evidence_dir: str | os.PathLike[str] | None, keep: int = HOOK_SESSIONS_KEEP, *, exclude: Iterable[str] = ()) -> list[str]:
-    """오래된 세션 디렉터리 정리 (최신 keep 개 유지, exclude 의 세션은 개수에 넣지 않고 항상 보존: 지정 증적·복원 사슬이 참조하는
-    세션, D3). 삭제한 세션 id 목록."""
-    import shutil
-    sessions = list_sessions(evidence_dir)
+    """오래된 세션 디렉터리 정리: 최신 keep 개와 exclude 의 세션(지정 증적·복원에 쓰이는 세션, D3)만 남긴다. 삭제한 세션 id 목록."""
     protected = set(exclude)
-    keep = max(1, int(keep))
     removed: list[str] = []
-    kept = 0
-    for info in sessions:
+    for info in list_sessions(evidence_dir)[max(1, int(keep)):]:
         sid = str(info.get("_id"))
         if sid in protected:
-            continue
-        kept += 1
-        if kept <= keep:
             continue
         try:
             shutil.rmtree(info["_dir"])
@@ -1544,33 +1647,45 @@ def prune_sessions(evidence_dir: str | os.PathLike[str] | None, keep: int = HOOK
 
 
 def iter_jsonl_events(path: Path, seq: int) -> HookEvent | None:
-    """`<script>.jsonl` 에서 seq 의 이벤트 줄 1개 (evidence_count 줄 제외). 줄 단위로 읽어 파일 전체를 메모리에 올리지 않는다 (D7)."""
+    """`<script>.jsonl` 에서 seq 의 이벤트 1개 (evidence_count 줄 제외, 이월한 파일은 evidence_path 줄의 경로). 줄 단위로 읽어 파일 전체를
+    메모리에 올리지 않는다 (D7)."""
     needle_a, needle_b = f'"seq": {seq},', f'"seq": {seq}}}'
+    found: HookEvent | None = None
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
-                if needle_a in line or needle_b in line:
-                    try:
-                        raw = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(raw, dict) and raw.get("seq") == seq and raw.get("kind") != "evidence_count":
-                        return HookEvent.from_dict(raw)
+                wanted = (needle_a in line or needle_b in line) if found is None else '"evidence_path"' in line
+                if not wanted:
+                    continue
+                try:
+                    raw = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(raw, dict):
+                    continue
+                if found is None and raw.get("seq") == seq and raw.get("kind") != "evidence_count":
+                    found = HookEvent.from_dict(raw)
+                    if found.kind != "file":
+                        return found
+                moved = _moved_path(raw)
+                if found is not None and moved is not None and moved[0] == seq:
+                    found.path = moved[1]
     except OSError:
-        return None
-    return None
+        return found
+    return found
 
 
-_COUNT_LINE_NEEDLE = '"evidence_count"'
+_SEQ_RX = re.compile(r'"seq": ?(\d{1,18})')
+_NOTE_LINE_NEEDLE = '"evidence_'                  # 앞선 이벤트를 고치는 줄: evidence_count, evidence_path
 
 
 def replay_session(session_dir: str | os.PathLike[str], buffers: BufferSet, *, new_session: str | None = None,
                    markers: Any = None, scripts: Iterable[str] | None = None) -> dict[str, Any]:
     """`<session>/<script>.jsonl` 을 버퍼에 재생 (restored=True, seq 는 복원 최대값 위로 이어짐, 중복표 재구성).
 
-    파일은 줄 단위로 흘려 읽고 스크립트별로 마지막 max_events 줄만 해석·마스킹·추가한다 (앞선 줄은 링 버퍼에서 어차피 밀려난다):
-    64 MiB 파일도 전체 파싱·메모리 적재 없이 복원된다 (D7). evidence_count 줄은 파일 전체에서 모아 해당 원 seq 의 count 로
-    반영한다. 반환 {"events": n, "max_seq": m, "scripts": [...], "files": [...], "per_script": {스크립트: 새 이벤트 수},
+    파일은 줄 단위로 흘려 읽고 스크립트별로 seq 가 큰 max_events 줄만 seq 순으로 해석·마스킹·추가한다 (앞선 이벤트는 링
+    버퍼에서 어차피 밀려난다. 가져오기 도중의 실시간 이벤트처럼 줄 순서와 seq 순서가 다를 수 있다): 64 MiB 파일도 전체 파싱·메모리 적재 없이 복원된다 (D7). evidence_count·evidence_path 줄은 파일 전체에서 모아 해당 원 seq 의
+    count·경로로 반영한다. 반환 {"events": n, "max_seq": m, "scripts": [...], "files": [...], "per_script": {스크립트: 새 이벤트 수},
     "merged_seqs": [...]} (merged_seqs 는 기존 버퍼 이벤트에 병합되어 count 만 늘어난 이벤트의 seq).
     """
     directory = Path(session_dir)
@@ -1586,12 +1701,14 @@ def replay_session(session_dir: str | os.PathLike[str], buffers: BufferSet, *, n
         script = path.name[:-6]
         if wanted is not None and script not in wanted:
             continue
-        tail: collections.deque[str] = collections.deque(maxlen=tail_len)
+        tail: list[tuple[int, int, str]] = []            # (seq, 줄 번호, 줄) 최소 힙
+        seq = 0
         counts: dict[int, tuple[int, Any]] = {}
+        paths: dict[int, str] = {}
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    if _COUNT_LINE_NEEDLE in line:
+                for number, line in enumerate(f):
+                    if _NOTE_LINE_NEEDLE in line:
                         try:
                             raw = json.loads(line)
                         except ValueError:
@@ -1605,20 +1722,27 @@ def replay_session(session_dir: str | os.PathLike[str], buffers: BufferSet, *, n
                             if prev is None or n >= prev[0]:
                                 counts[ref] = (n, raw.get("last_ts") or (prev[1] if prev else None))
                             continue
+                        moved = _moved_path(raw)
+                        if moved is not None:
+                            paths[moved[0]] = moved[1]
+                            continue
                     if line.strip():
-                        tail.append(line)
+                        found = _SEQ_RX.search(line)
+                        seq = int(found.group(1)) if found else seq
+                        push = heapq.heappush if tail_len is None or len(tail) < tail_len else heapq.heappushpop
+                        push(tail, (seq, number, line))
         except OSError:
             continue
         names.append(script)
-        for line in tail:
+        for _seq, _number, line in sorted(tail):
             try:
                 raw = json.loads(line)
             except ValueError:
                 continue
-            if not isinstance(raw, dict) or raw.get("kind") == "evidence_count":
+            if not isinstance(raw, dict) or raw.get("kind") in ("evidence_count", "evidence_path"):
                 continue
             ev = HookEvent.from_dict(raw)
-            ev.script = ev.script or script
+            ev.script = script               # 파일 이름이 기준: 줄 안의 값은 경로 조각일 수 있다
             ev.restored = True
             original_seq = ev.seq
             recorded = counts.get(original_seq)
@@ -1626,6 +1750,7 @@ def replay_session(session_dir: str | os.PathLike[str], buffers: BufferSet, *, n
                 ev.count = max(int(ev.count or 1), int(recorded[0]))
                 if recorded[1]:
                     ev.last_ts = recorded[1]
+            ev.path = paths.get(original_seq, ev.path)
             ev.seq = 0                       # 버퍼 전역 seq 로 다시 번호를 매긴다 → 참조는 새 세션 기준 (원 참조는 원 세션 jsonl 로 조회)
             ev.session = None                # 새 세션 id (부착 전이면 부착 시 기록)
             mask_event(ev, markers)
@@ -1634,6 +1759,7 @@ def replay_session(session_dir: str | os.PathLike[str], buffers: BufferSet, *, n
                 if stored.seq not in merged_seqs:
                     merged_seqs.append(stored.seq)
                 continue
+            buffers.origins[stored.seq] = f"{directory.name}:{original_seq}"
             count += 1
             per_script[stored.script] = per_script.get(stored.script, 0) + 1
             max_seq = max(max_seq, stored.seq)
@@ -1764,6 +1890,7 @@ __all__ = ["SCHEMA", "SESSION_SCHEMA", "KINDS", "STATUSES", "LOG_LEVELS", "PROGR
            "SKEW_WARN_MS", "HOOK_SESSIONS_KEEP", "INIT_POST_TYPE", "EXTRA_PATTERNS", "MASK_PATTERNS", "HookEvent", "SessionSignals",
            "BufferSnapshot", "ParsedMessage", "mask_text", "mask_event", "normalize_markers", "parse_message", "SeqCounter", "dedupe_key",
            "ScriptBuffer", "BufferSet", "session_id_for", "safe_file_name", "to_posix_rel", "SessionWriter", "read_session_info",
-           "list_sessions", "session_age_hours", "prune_sessions", "replay_session", "compute_skew_ms", "Router", "SECRET_KEY_WORDS",
+           "list_sessions", "session_started", "session_age_hours", "evidence_session_id", "has_file_evidence", "file_evidence_sessions",
+           "referenced_sessions", "prune_sessions", "replay_session", "compute_skew_ms", "Router", "SECRET_KEY_WORDS",
            "JSONL_MAX_BYTES", "FILES_MAX_BYTES", "HOOK_EVENT_RATE", "APP_EVENT_KINDS", "SESSION_ID_RX", "unique_session_id", "is_session_id",
            "session_dir", "RateGate", "TEXT_UNSAFE_RX", "TS_FUTURE_SLACK_MS", "copy_event", "iter_jsonl_events"]

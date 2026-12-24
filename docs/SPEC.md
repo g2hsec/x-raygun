@@ -164,7 +164,7 @@ Burp Suite 확장 contrib/burp-xraygun-forwarder : 같은 xraygun.flow/1 이벤�
 | `hooks.wait_for_app` | true | bool | attach 모드에서 앱 미실행 시 `앱 대기`(3초 주기 무제한 재확인); false 면 `attach_timeout` 뒤 백오프 |
 | `hooks.load_budget` | 120 | 30–900 | 초기 순차 적용 총 예산(초), 초과분은 `부착됨` 상태에서 백그라운드 적용 |
 | `hooks.restore_hours` | 24 | 0–720 | 서비스 시작 시 같은 패키지·기기의 최근 세션 복원 창(시간, 0 이면 복원 안 함) |
-| `hooks.keep_sessions` | 20 | 1–1000 | 서비스 시작 시 보존할 후킹 세션 디렉터리 수 (지정 증적·복원 사슬 세션은 개수 외 보존) |
+| `hooks.keep_sessions` | 20 | 1–1000 | 서비스 시작 시 보존할 후킹 세션 디렉터리 수 (항목이 참조하는 증적·복원에 쓰는 세션은 개수 외 보존) |
 
 `traffic` 매핑(`TrafficConfig.from_dict`, 같은 오류 형식; 키 간 제약 `traffic.allow_remote_ingest 는 ingest_token 설정 시에만 true 가능`):
 
@@ -720,7 +720,7 @@ stdout/stderr 가 UTF-8 이 아니면(Windows cp949 콘솔·파이프) `reconfig
   8927–8929 Burp 전송 확장 시험. 환경 변수 `XRAYGUN_SKIP_REAL_FRIDA`(로컬 프로세스 주입
   시험 생략), `XRAYGUN_MITM_PYTHON`(mitmproxy 가 설치된 별도 Python, 없으면 애드온 자체 시험·mitmdump 재생 시험 skip). `frida`·`mitmproxy`·`mitmdump`·Chrome·`node` 가
   필요한 시험은 없으면 사유와 함께 skip 하고 실패하지 않는다. `gradle`·`java` 가 없거나 Maven Central 의존성을 해석할 수 없으면(오프라인 캐시 없음) Burp 빌드 시험은
-  사유와 함께 skip. 시험은 주입 시계·가짜 대역으로 50 ms 를 넘는 sleep 없이 돈다. 전체 `pytest -q`(3,392개)는
+  사유와 함께 skip. 시험은 주입 시계·가짜 대역으로 50 ms 를 넘는 sleep 없이 돈다. 전체 `pytest -q`(3,444개)는
   검증 환경에서 약 5분(P14 최종 측정: 3,390개 통과·2개 skip(프로젝트 venv 의 mitmproxy 부재, AF_INET6 미지원 환경의 실제 `[::1]` 바인드 시험), 285.7초,
   `XRAYGUN_MITM_PYTHON` 지정, 실 Frida 주입·헤드리스 Chromium·mitmdump 재생·Burp 전송 확장 Gradle 빌드와 JUnit·Caido 전달 플러그인 node 시험 포함).
   지원 하한 Python 3.10.20(약 100자 `TMPDIR`)은 3,383개 통과·9개 skip(305.9초), 3.11.18(126자 `TMPDIR`)은 3,383개 통과·9개 skip(293.6초), 두 버전 모두
@@ -788,7 +788,7 @@ stdout/stderr 가 UTF-8 이 아니면(Windows cp949 콘솔·파이프) `reconfig
 | 팩토리 | `make_hooks(target, config, *, evidence_dir, project_dir, markers=None) -> HookService \| None`(`target.device == "demo"` 면 `DemoFrida`, 데모 `custom_demo.js` 를 `scripts_dir` 로 복사; `markers` 는 `traffic.pii_markers`), `make_traffic(target, config, *, evidence_dir, project_dir) -> FlowService \| None`(`demo` 면 `DemoTraffic`). 둘 다 `enabled: false` 면 None. CLI `_build_engine` 이 만들고 `checks/__init__.py` 의 가져오기 실패는 None 으로 처리 |
 | 서비스 프로토콜 (엔진이 호출) | `enabled`, `description`, `async run(bridge)`, `async stop()`, `async on_device(connected)`, `reset_item(item_id)`, `status()`; 후킹 서비스는 `reachable()`, `on_scripts_changed(paths)`, `scripts()`, 트래픽 서비스는 `end_active_session(reason)` 을 추가로 제공 |
 | 수명 | `Engine.start()` 는 `_autobind_hooks()` 를 `_seed_schedule()` 전에 실행하고 기기 감시 뒤 `hooks.run(bridge)`·`traffic.run(bridge)` 를 task 로 띄운다. `Engine.stop()` 은 아직 실행되지 않은 서비스 task(코루틴 `CORO_CREATED`)를 먼저 취소하고, 서비스마다 `asyncio.wait_for(service.stop(), 8)`(`SERVICE_STOP_TIMEOUT`, 초과 시 `{후킹\|트래픽} 서비스 종료 시간 초과 → 강제 진행`) 뒤 task 를 취소한다. 서비스의 `stop()` 은 `run()` 전에 불려도 유지된다 (`run()` 이 준비·부착·자동 세션 없이 반환, 준비 단계마다 종료 요청 확인). 트래픽 서비스는 종료 시 활성 캡처 세션을 `ended_reason: server-stop` 으로 닫는다. 기기 연결 변화는 `await service.on_device(connected)` 로 전달 |
-| `EngineBridge` | `loop`, `target`, `evidence_dir`, `platform`, `items`(id → `CheckItem`), `states`(읽기 전용 보기), `device_connected`, `async log(msg, level="info", item_id=None, category=None)`, `async publish(event)`, `trigger_checks(item_id, names, by)`, `hooks_reachable_changed(reachable)`, `is_locked(item_id)`, `item_status(item_id)`, `run_in_thread(fn, *args)`, `hook_specs()`, `flow_specs()`(항목 id → 해당 접두 스펙 목록), `active_bypass()`(후킹 상태의 `bypass_active`), `ca_trust()`(활성 캡처 세션의 신뢰 단계, 없으면 `unknown`), `hook_session_id()`, `hook_skew_ms()` |
+| `EngineBridge` | `loop`, `target`, `evidence_dir`, `state_path`, `platform`, `items`(id → `CheckItem`), `states`(읽기 전용 보기), `device_connected`, `async log(msg, level="info", item_id=None, category=None)`, `async publish(event)`, `trigger_checks(item_id, names, by)`, `hooks_reachable_changed(reachable)`, `is_locked(item_id)`, `item_status(item_id)`, `run_in_thread(fn, *args)`, `hook_specs()`, `flow_specs()`(항목 id → 해당 접두 스펙 목록), `active_bypass()`(후킹 상태의 `bypass_active`), `ca_trust()`(활성 캡처 세션의 신뢰 단계, 없으면 `unknown`), `hook_session_id()`, `hook_skew_ms()` |
 | `Engine.trigger_checks(item_id, names, by="hook")` | 루프 스레드 전용 동기 호출. `names ∩ 항목의 스펙 이름` 만 실행하며 비면 무시, 잠금·해당없음 항목은 무시, 실행 중인 항목은 `_pending_triggers[item_id]` 에 합쳐 두었다가 `run_item` 종료 시 이어서 실행한다. `by` 는 `hook`, `hook-end`, `flow`, `flow-end` 이며 `updated_by` 와 이력의 판정자는 `auto(<by>)` |
 | 기기 보류 (`Engine._deferred_now(name)`) | `is_device_check(name)` 이 아니면 보류하지 않는다. `hook.*` 는 `device_connected` 또는 `hooks.reachable()` 중 하나라도 참이면 실행, 나머지 기기 플러그인은 `device_connected` 기준. `run_item` 보류·스케줄러 필터·기기 해제 비고(`기기 미연결 대기: …`) 세 지점이 이 함수를 쓴다. 후킹 서비스는 도달성이 바뀔 때마다 `bridge.hooks_reachable_changed(reachable)` 를 호출하고 엔진은 true 면 보류된 `hook.*` 스펙을 즉시 실행·대기 비고를 걷으며, false 이고 기기도 미연결이면 비고를 다시 쓴다 |
 | 입력 감시 | `_watch_targets` 에 `hooks.scripts_dir` 가 추가되고 `_input_debounce` 는 그 아래 경로를 정적 재점검 대신 `hooks.on_scripts_changed(paths)` 로 넘긴다 (재스캔·lint·`stale` 표시, 13.4) |
@@ -853,7 +853,7 @@ version, author, timeout, is_bundle, sha256, lint{errors, warnings}, disabled, d
 progress, bridges_loaded, error, load_seq`(로드 순서: 마지막으로 로드된 관측 스크립트만 해제 가능).
 
 공개 메서드: `command(...) -> dict`, `status()`, `reachable()`, `scripts()`,
-`events(scripts=None, since_seq=0, *, kinds=None, items=None, limit=1000) -> list[HookEvent]`, `event(ref)`(`"<세션>:<seq>"`, 버퍼 다음 jsonl 순으로 조회),
+`events(scripts=None, since_seq=0, *, kinds=None, items=None, limit=1000) -> list[HookEvent]`, `event(ref)`(`"<세션>:<seq>"`, 버퍼 다음 jsonl 순으로 조회), `event_ref(ref)`(세션을 생략한 참조에 현재 세션을, 첫 부착 전이면 복원 이벤트의 원본 세션을 붙임; 증적 지정이 저장하는 참조),
 `snapshot(scripts) -> BufferSnapshot`, `ensure_loaded(names, args=None) -> {name: pending|loading|loaded|error|unsupported-platform|disabled|unloaded}`(비차단, 필요 시
 루프에 적용 예약; `hooks.disabled` 와 `autorun: false` 인 probe·technique 는 적용하지 않음; `unloaded` 는 운영자가 `hooks unload` 로 내린 스크립트로 명시적
 `load`·`probe`·`restart` 전까지 재적용·재부착 자동 적용에서 제외), `resolve_scripts(refs, platform)`(타 플랫폼 참조는 조용히 제외, 없는
@@ -997,17 +997,23 @@ Frida 17 은 `Java`/`ObjC`/`Swift` 전역을 내장하지 않는다. `assemble_s
   만든다.
 - 레이아웃 `evidence_dir/hooks/<세션>/`: `session.json`(schema `xraygun.hooks/1`: `package, device, platform, started, attached_seconds, skew_ms, restored_from,
   attachments, timeline(전이 시점 상태, 최근 50건), mode, frida{host, server}`), `<script>.jsonl`(마스킹 이벤트 1줄씩; 중복 병합 건수는 100회 단위마다 즉시, 그 사이 변화는
-  `flush_counts()`(10초 주기·`close()`)가 `{"kind": "evidence_count", "ref": seq, "count": n, "last_ts"}` 줄로 기록, 1초 또는 200줄마다 flush), `<script>.log`, `<script>/<seq:06d>_<name>`(파일 증적),
+  `flush_counts()`(10초 주기·`close()`)가 `{"kind": "evidence_count", "ref": seq, "count": n, "last_ts"}` 줄로, 이월한 파일의 새 경로는 `{"kind": "evidence_path", "ref": seq, "path"}` 줄로 기록, 1초 또는 200줄마다 flush), `<script>.log`, `<script>/<seq:06d>_<name>`(파일 증적),
   `crash_<ts>.txt`(1 MiB 이하). `evidence_dir/hooks/lint-cache.json` 은 세션 밖. 경로는 `evidence_dir` 기준 POSIX 상대 경로로 기록되어 `GET /evidence/…` 로
-  열린다. 서비스 시작 시 최신 `hooks.keep_sessions`개(기본 20 = `HOOK_SESSIONS_KEEP`, 1–1000) 세션 디렉터리만 남기되, 항목에 지정된 후킹 증적이 가리키는 세션과 남는
-  세션의 `restored_from`/`merged_sessions` 사슬 세션은 개수와 무관하게 보존한다 (`prune_sessions(exclude=)`).
+  열린다. 서비스 시작 시 최신 `hooks.keep_sessions`개(기본 20 = `HOOK_SESSIONS_KEEP`, 1–1000) 세션 디렉터리만 남기되 다음 세션은 개수와
+  무관하게 보존한다(`_protected_sessions` → `prune_sessions(exclude=)`): 상태 파일이 참조하는
+  세션(지정 증적, 현재 점검 결과, 메모. 판정 이력 `history` 는 제외; `referenced_sessions`), 손상된 상태 파일의 보존본(`.bak`)이 있으면 그 시각까지 시작한 세션, 앱·기기별 복원 후보(`restore_hours` 이내
+  최신 `RESTORE_TRIES` = 3개), 남는 최신 세션의 `restored_from`, 남는 세션의 `file` 이벤트가 아직 가리키는 원본 세션(이월 전 형식·이월 실패). `merged_sessions` 는
+  재시작마다 길어지는 이력이므로 보존 근거로 쓰지 않는다. 보존할 세션을 정하지 못하면(상태 파일이나 남는 세션의 jsonl 읽기 실패 등) 그 시작에서는 아무것도 삭제하지 않는다
+  (`후킹 세션 정리 오류: … → 이번 시작은 정리 생략`).
 - 복원: 서비스 시작(`xraygun serve` 재시작, `hooks run`)에서 `hooks.restore_hours > 0` 이면 `package` 와 `device.id` 가 현재 대상과 같고 `started` 가
   `restore_hours` 안인 가장 최근 `session.json` 을 골라 `<script>.jsonl` 을 버퍼에 재생한다(중복 표 재구성, 새 `seq` 는 복원 최대값 위에서 이어짐,
   `HookEvent.restored = True`). `status.restored_from`, `counts.restored`, `signals.restored_seconds`(이전 부착 시간, 부재 판정 기준에 합산)가 채워지고
   `후킹 관측 복원: 세션 {old}, 이벤트 {n}건 ({age}시간 전) → 새 세션 {new} 에 병합` 을 남긴다. `hooks restart` 는 복원하지 않는다.
 - 복원 시점·체인(구현): 복원은 `run()` 에서 카탈로그 준비·오래된 세션 정리 뒤, 부착 전(`앱 대기` 중에도) 수행한다(`_restore_at_start`). `target.device` 가 비어
   있으면 기기 조건 없이 같은 패키지의 최신 세션을 고르고, 최신 3개 후보를 차례로 시도하며 이벤트가 없는 세션은 건너뛴다. 세션 id 는 첫 부착 때 정해지며 그때
-  복원·병합한 이벤트가 새 세션의 `<script>.jsonl` 에 함께 기록된다(`_carry_into_session`: 다음 복원이 체인을 다시 따라가지 않도록). `session.json` 의
+  버퍼에 있는 복원·병합 이벤트(스크립트별 최신 `max_events`건)가 원래 순서대로 새 세션의 `<script>.jsonl` 에 함께 기록된다(`_carry_events`: 다음 복원이 체인을
+  다시 따라가지 않도록). `file` 증적은 부착·앱 재개를 늦추지 않도록 배경 작업(`_carry_files`)이 새 세션 디렉터리로 이월하고, 옮긴 파일마다 `evidence_path` 줄을 남긴다
+  (`SessionWriter.adopt_files`, 워커 스레드: 하드 링크, 불가하면 새 파일 증적의 상한과 별도로 세션당 256 MiB 까지 복사, 실패분은 원본 경로 유지). `session.json` 의
   `attached_seconds` 는 누적값(이 세션의 `live_seconds` + 복원·병합 세션의 `restored_seconds`), `merged_sessions` 는 버퍼에 병합된 세션 id 목록(복원·`hooks import`·
   그 세션들이 이미 병합한 세션)이며 부착 중 주기적으로 갱신된다. 같은 초에 재시작해 디렉터리가 겹치면 세션 id 에 `-n` 접미사가 붙는다(`unique_session_id`).
 - 병합 규칙(구현): `hooks import` 는 세션 id 형식(`SESSION_ID_RX`, `session_dir` 로 `evidence_dir/hooks/` 아래만)을 검사하고 현재 세션·이미 병합된 세션을

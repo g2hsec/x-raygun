@@ -2327,7 +2327,8 @@
     const session = cut >= 0 ? text.slice(0, cut) : '';
     const seq = Number(cut >= 0 ? text.slice(cut + 1) : text);
     if (!Number.isInteger(seq) || seq <= 0) return null;
-    if (session && state.hooks && state.hooks.session_id && session !== state.hooks.session_id) return null;
+    const current = (state.hooks && state.hooks.session_id) || ''; // 첫 부착 전에는 빈 값: 복원한 버퍼의 seq 는 원본 세션과 다르다
+    if (session && session !== current) return null;
     try {
       const res = await api('GET', `/api/hooks/events?since=${seq - 1}&limit=1`);
       const ev = res && Array.isArray(res.events) ? res.events.find((e) => Number(e.seq) === seq) : null;

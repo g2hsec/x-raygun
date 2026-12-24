@@ -548,21 +548,29 @@ signals, files` 가 실린다.
 - 세션 id 는 첫 부착 시 `hk-<YYYYmmdd-HHMMSS>-<pid>` 로 정해지고 attach 모드 재부착은 같은 id 를 유지한다 (`session.json` 의 `attachments[]`).
   증적 디렉터리 `evidence_dir/hooks/<세션 id>/`: `session.json`(schema `xraygun.hooks/1`: package, device, platform, started, attached_seconds, skew_ms,
   restored_from, attachments, timeline), `<스크립트>.jsonl`(마스킹된 이벤트 1줄씩; 중복 병합 건수는 100회 단위마다 즉시, 그 사이 변화는 10초 주기와 세션 종료 시
-  `evidence_count` 줄로 기록), `<스크립트>.log`, `<스크립트>/<seq:06d>_<파일명>`, `crash_<ts>.txt`(1 MiB 이하), `lint-cache.json`(hooks/ 바로 아래). 오래된 세션
-  디렉터리는 최신 `hooks.keep_sessions`개(기본 20, 1–1000)만 남기고, 항목에 지정한 후킹 증적의 세션과 복원·병합 사슬 세션은 개수와 무관하게 보존한다.
+  `evidence_count` 줄로, 이전 세션에서 이월한 파일의 새 경로는 `evidence_path` 줄로 기록), `<스크립트>.log`, `<스크립트>/<seq:06d>_<파일명>`, `crash_<ts>.txt`(1 MiB 이하), `lint-cache.json`(hooks/ 바로 아래). 오래된 세션
+  디렉터리는 서비스 시작 때 최신 `hooks.keep_sessions`개(기본 20, 1–1000)만 남기고 삭제한다. 상태 파일이 참조하는 세션(지정 증적, 현재 점검 결과), 앱·기기별
+  복원 후보(`hooks.restore_hours` 안의 최신 3개), 최신 세션의 직전 복원 원본, 남는 세션의 파일 증적이 아직 가리키는 원본 세션은 개수와 무관하게 보존한다
+  (`오래된 후킹 세션 정리: {n}개 (최신 {keep}개 유지, 증적·복원 참조 세션 {m}개 보존)`). 새 세션으로 이월되는 것은 버퍼에 남은 이벤트(스크립트별 최신
+  `hooks.max_events`건)와 그 파일 증적이다. 그보다 오래된 이벤트는 원본 세션에만 있고 함께 삭제되므로, 계속 남겨야 하면 `hooks pin` 으로 지정한다.
+  하드 링크를 지원하지 않는 파일 시스템에서는 파일 증적을 세션당 256 MiB 까지 복사하며, 넘는 파일의 원본 세션은 그 이벤트가 버퍼에서 밀려날 때까지 남는다.
+  상태 파일을 읽지 못하면 그 시작에서는 아무 세션도 지우지 않고(`후킹 세션 정리 오류: … → 이번 시작은 정리 생략`), 손상된 상태 파일의 보존본(`.bak`)이 있으면
+  그때까지 시작한 세션을 모두 남긴다. `.bak` 에서 필요한 내용을 확인한 뒤 지우면 다시 개수대로 정리한다.
+  상태 파일은 프로젝트마다 따로이므로 여러 프로젝트가 같은 `evidence_dir` 를 쓰지 않는다(다른 프로젝트가 참조하는 세션은 알 수 없음).
 - 복원: 서비스 시작(`xraygun serve` 재시작, `hooks run`)에서 `hooks.restore_hours`(기본 24, 0 이면 비활성) 안에 시작된 같은 패키지·같은 기기의 가장 최근
   세션을 찾아 jsonl 을 버퍼에 재생한다 (`후킹 관측 복원: 세션 {old}, 이벤트 {n}건 ({age}시간 전) → 새 세션 {new} 에 병합`). 복원 이벤트는 시각 뒤 `복원` 표시,
   `signals.restored_seconds` 가 부착 시간에 합산되어 부재 기반 판정의 기준이 유지되고 상태의 `restored_from`·`counts.restored` 로 확인한다. 설정 파일 수정 뒤
   서버를 다시 시작해도 그날의 관측이 사라지지 않는다.
 - 복원 시점·병합 체인: 복원은 서비스 시작 직후(앱 대기 중에도) 이루어지며 `target.device` 가 비어 있으면 같은 패키지의 최신 세션(기기 무관)을, 지정돼 있으면
   같은 기기의 세션을 고른다(최신 3개 후보, 이벤트 없는 세션은 건너뜀). 첫 부착에서 새 세션 id 가 정해지면 복원·병합한 이벤트가 새 세션의 `<스크립트>.jsonl` 에도
-  기록되어 다음 복원은 체인을 따라가지 않는다. `session.json` 의 `attached_seconds` 는 누적값(이 세션의 `live_seconds` + 복원·병합 세션의 `restored_seconds`),
+  기록되고 `file` 증적도 부착 뒤 배경 작업으로 새 세션 디렉터리에 이월되어(하드 링크, 불가하면 복사) 다음 복원은 체인을 따라가지 않는다. `session.json` 의 `attached_seconds` 는 누적값(이 세션의 `live_seconds` + 복원·병합 세션의 `restored_seconds`),
   `merged_sessions` 는 버퍼에 병합된 세션 목록이며 부착 중 주기적으로 갱신된다. 같은 초에 재시작하면 세션 id 에 `-n` 접미사가 붙는다.
 - 이벤트 참조(`hooks pin SEQ --session ID`, REST `<세션>:<seq>`): 세션을 생략하거나 현재 세션이면 버퍼에서, 다른 세션이면 그 세션의 jsonl 에서 찾는다.
+  증적 지정은 항상 세션을 붙여 저장한다. 첫 부착 전(앱 대기 중)에 복원된 이벤트를 대시보드에서 지정하면 원본 세션의 참조로 저장된다.
 - 유입 상한: 스크립트별 초당 500건(순간 1000건)을 넘는 `evidence`·`log`·`file`·원시 `send()`·console 메시지는 버린다(`counts.dropped`, 로그 1회
   `후킹 이벤트 유입 과다 ({script}: 초당 500건 초과) → 초과분 폐기`; `hello`·`progress`·`finding`·`verdict` 는 예외). `<스크립트>.jsonl`·`.log` 는 파일당 64 MiB,
   `file` 증적은 세션당 256 MiB 까지 기록한다(초과 시 파일 기록만 중단, 버퍼 축적은 계속, 로그 1회). 핫 패스는 `xr.ratelimit` 로 미리 줄인다.
-  링 버퍼에서 밀려난 이벤트는 폐기가 아니라 `counts.evicted` 로 따로 세며(jsonl 에 남아 증적 참조 조회·`hooks pin` 에서 읽힘) `hook.observe` 증적 첫 줄에
+  링 버퍼에서 밀려난 이벤트는 폐기가 아니라 `counts.evicted` 로 따로 세며(세션 디렉터리가 정리되기 전까지 jsonl 에 남아 증적 참조 조회·`hooks pin` 에서 읽힘) `hook.observe` 증적 첫 줄에
   `버퍼 밖 N건 (파일 보존)` 으로 표시된다. `폐기 {d}건` 은 실제 유실만 뜻한다.
 - 부재 판정 근거: 플러그인이 보는 `events_total` 은 앱 동작에서 나온 `evidence`·`finding`·`verdict` 만 세고(복원 포함) `hello`·`progress`·`log` 는 세지 않는다
   (`hooks status` 의 관찰 건수는 버퍼 전체).

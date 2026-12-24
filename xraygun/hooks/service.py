@@ -35,8 +35,9 @@ from .bridges import LOAD_BRIDGE_TYPE
 from ..models import escape_controls
 from .protocol import (FILES_MAX_BYTES, HOOK_EVENT_RATE, HOOK_SESSIONS_KEEP, JSONL_MAX_BYTES, INIT_POST_TYPE, SKEW_WARN_MS, TEXT_MIME_RX,
                        TEXT_UNSAFE_RX, BufferSet, BufferSnapshot, HookEvent, RateGate, Router, SessionSignals, SessionWriter, compute_skew_ms,
-                       is_session_id, iter_jsonl_events, list_sessions, mask_event, mask_text, parse_message, prune_sessions, read_session_info,
-                       replay_session, session_age_hours, session_dir, session_id_for, unique_session_id)
+                       evidence_session_id, file_evidence_sessions, has_file_evidence, is_session_id, iter_jsonl_events, list_sessions,
+                       mask_event, mask_text, parse_message, prune_sessions, read_session_info, referenced_sessions, replay_session,
+                       session_age_hours, session_dir, session_id_for, session_started, unique_session_id)
 from .scripts import (LINT_RULES_VERSION, ScriptMeta, LintIssue, LintResult, LintCache, builtin_catalog, builtin_names, complete_platform_suffix,
                       count_issues, frida_requirement_ok, lint_result, lint_script, load_script_file, resolve_ref, scan_scripts)
 
@@ -111,6 +112,8 @@ SPAWN_SELECTOR_TEXT = "target.extra.process ({process}) 는 attach 모드 선택
 FILE_MASK_INLINE_BYTES = 64 * 1024         # 이보다 큰 텍스트 file 증적의 마스킹·저장은 워커 스레드에서 (루프 정지 방지, SEC-G3)
 LOG_LIMIT_SECONDS = 10.0                   # 메시지마다 나올 수 있는 경고(처리 오류·용량 초과)의 키별 최소 간격, 생략분은 다음 줄에 합산 (SEC-G10)
 KEEP_SESSIONS_RANGE = (1, 1000)
+FILE_CARRY_BATCH = 20                      # 파일 증적 이월 단위: 종료 요청이 남은 파일 전부를 기다리지 않게 한다
+RESTORE_TRIES = 3                          # 시작 시 차례로 시도하는 복원 후보 수 (관측이 없는 세션은 건너뛴다)
 _BRIDGE_REF_RX = re.compile(r"ReferenceError: '(Java|ObjC|Swift)' is not defined")
 
 
@@ -364,6 +367,7 @@ class HookService:
         self._last_status_publish = 0.0
         self.logs: list[tuple[str, str]] = []     # (level, msg) 사본 (bridge 없이 돌 때·테스트용)
         self._rate_gate = RateGate(HOOK_EVENT_RATE)
+        self._carried: set[int] = set()           # 첫 부착 때 새 세션에 기록한 복원·병합 이벤트의 seq
         self._merged_sessions: set[str] = set()   # 버퍼에 병합된 세션 (자동 복원·hooks import·그 세션들이 이미 병합한 세션)
         self._used_session_ids: set[str] = set()  # 이 프로세스에서 만든 세션 id (같은 초 재시작의 id 재사용 방지)
         self._spec_args: dict[str, dict[str, Any]] = {}   # 스크립트 → 체크리스트 hook.* 스펙 args 병합 (항목 id 순, 충돌 시 앞 항목 우선)
@@ -478,6 +482,15 @@ class HookService:
                 ev.session = ev.session or session
                 return ev
         return None
+
+    def event_ref(self, ref: str) -> str:
+        """세션을 생략한 참조(':<seq>'·'<seq>') → '<세션>:<seq>': 현재 세션, 첫 부착 전이면 복원한 이벤트의 원본 세션. 세션이 없는 참조를
+        저장하면 다음 시작에서 다른 이벤트를 가리키고, 그 이벤트의 세션도 정리에서 보존되지 않는다. 바꿀 수 없으면 그대로 돌려준다."""
+        text = str(ref or "").strip()
+        session, _, seq = text.rpartition(":")
+        if session or not seq.isdigit():
+            return text
+        return f"{self.session_id}:{int(seq)}" if self.session_id else self.buffers.origins.get(int(seq), text)
 
     def _evidence_file_exists(self, rel: str) -> bool:
         if not self.evidence_dir:
@@ -1054,14 +1067,17 @@ class HookService:
             self._log_once(f"bridges:{warning}", warning, "warn")
         if self.evidence_dir:
             keep = self._keep_sessions()
-            pinned = self._pinned_sessions()                    # 루프 스레드에서 엔진 상태를 읽는다
-            protected = await asyncio.to_thread(self._protected_sessions, keep, pinned)
-            if self._stopping:
-                return
-            removed = await asyncio.to_thread(prune_sessions, self.evidence_dir, keep, exclude=protected)
-            if removed:
-                kept = f", 지정 증적·복원 사슬 세션 {len(protected)}개 보존" if protected else ""
-                self._log(f"오래된 후킹 세션 정리: {len(removed)}개 (최신 {keep}개 유지{kept})")
+            try:
+                protected = await asyncio.to_thread(self._protected_sessions, keep)
+                if self._stopping:
+                    return
+                removed = await asyncio.to_thread(prune_sessions, self.evidence_dir, keep, exclude=protected)
+            except Exception as e:  # noqa: BLE001 - 보존할 세션을 정하지 못하면 아무것도 지우지 않는다
+                self._log(f"후킹 세션 정리 오류: {type(e).__name__}: {e} → 이번 시작은 정리 생략", "warn")
+            else:
+                if removed:
+                    kept = f", 증적·복원 참조 세션 {len(protected)}개 보존" if protected else ""
+                    self._log(f"오래된 후킹 세션 정리: {len(removed)}개 (최신 {keep}개 유지{kept})")
             if self._stopping:
                 return
         self.detail = "이전 세션 관측 복원 중"
@@ -1098,31 +1114,51 @@ class HookService:
             keep = HOOK_SESSIONS_KEEP
         return max(KEEP_SESSIONS_RANGE[0], min(KEEP_SESSIONS_RANGE[1], keep))
 
-    def _pinned_sessions(self) -> set[str]:
-        """점검자가 항목에 지정한 후킹 증적(ItemState.pinned, kind=hook, ref=<세션>:<seq>)이 가리키는 세션 id (bridge.states, D3)."""
-        out: set[str] = set()
-        states = getattr(self.bridge, "states", None) if self.bridge is not None else None
-        if states is None:
-            return out
+    def _linked_sessions(self, sessions: list[dict[str, Any]]) -> set[str]:
+        """상태 파일이 참조하는 세션 (D3): 점검자가 지정한 증적과 현재 점검 결과(판정을 고정한 항목은 다시 평가되지 않아 이전 세션을 계속
+        가리킨다). 상태 파일을 읽지 못하면 예외. 엔진이 해석하지 못해 따로 보존한 상태 파일(.bak)이 있으면, 그때까지 시작한 세션은 무엇이
+        참조되었는지 알 수 없으므로 모두 남긴다."""
+        path = getattr(self.bridge, "state_path", None)
+        if not path:
+            return set()
+        linked = referenced_sessions(path)
         try:
-            for st in list(states.values()):
-                for pin in list(getattr(st, "pinned", None) or []):
-                    if not isinstance(pin, dict) or pin.get("kind") != "hook":
-                        continue
-                    session, _sep, _seq = str(pin.get("ref") or "").rpartition(":")
-                    if is_session_id(session):
-                        out.add(session)
-        except Exception:  # noqa: BLE001 - 상태 모양이 달라도 정리는 계속한다 (보호 집합만 비어 있을 뿐)
-            return out
-        return out
+            damaged = os.stat(f"{path}.bak").st_mtime
+        except FileNotFoundError:
+            return linked
+        return linked | {str(info.get("_id")) for info in sessions if (session_started(info) or 0.0) <= damaged}
 
-    def _protected_sessions(self, keep: int, pinned: Iterable[str]) -> set[str]:
-        """정리에서 제외할 세션: 지정 증적이 참조하는 세션 + 보존되는 최신 세션들이 복원·병합한 세션(session.json 의 restored_from·
-        merged_sessions) → 복원 사슬과 지정 증적 링크가 끊기지 않는다 (D3)."""
-        protected = set(pinned)
-        for info in list_sessions(self.evidence_dir)[:keep]:
-            protected |= self._session_chain(info)
-        return protected
+    def _restorable_sessions(self, sessions: list[dict[str, Any]]) -> set[str]:
+        """앱·기기별 복원 후보 (restore_hours 이내 최신 RESTORE_TRIES 개): 다른 대상을 여러 번 점검한 뒤 돌아와도 관측을 복원할 수 있다."""
+        hours = int(getattr(self.config, "restore_hours", 24))
+        now = self.clock.now()
+        groups: dict[tuple[str, str], list[str]] = {}
+        for info in sessions if hours > 0 else []:
+            age = session_age_hours(info, now)
+            if not info.get("package") or age is None or age > hours:
+                continue
+            device = info.get("device") if isinstance(info.get("device"), dict) else {}
+            groups.setdefault((str(info["package"]), str(device.get("id") or "")), []).append(str(info.get("_id")))
+        return {sid for group in groups.values() for sid in group[:RESTORE_TRIES]}
+
+    def _protected_sessions(self, keep: int) -> set[str]:
+        """최신 keep 개 밖에서 보존할 세션 (D3): 상태 파일이 참조하는 세션, 복원 후보, 최신 세션의 직전 복원 원본(restored_from), 그리고 남는
+        세션의 file 이벤트가 아직 가리키는 원본 세션(이월 전 형식·이월 실패).
+
+        병합 이력 전체(merged_sessions)는 보호하지 않는다: 버퍼에 남아 있던 관측과 파일 증적은 새 세션으로 이월되어 있고, 이력은 재시작마다
+        길어지므로 이력을 보호하면 restore_hours 안의 재시작이 이어지는 동안 아무 세션도 정리되지 않는다."""
+        sessions = list_sessions(self.evidence_dir)
+        newest, expired = sessions[:keep], {str(info.get("_id")): str(info["_dir"]) for info in sessions[keep:]}
+        if not expired:
+            return set()
+        protected = self._linked_sessions(sessions) | self._restorable_sessions(sessions) | {str(info.get("restored_from") or "") for info in newest}
+        if any(sid not in protected and has_file_evidence(directory) for sid, directory in expired.items()):
+            scan = [str(info["_dir"]) for info in newest] + [directory for sid, directory in expired.items() if sid in protected]
+            for directory in scan:                          # 새로 보존하는 원본도 이어서 확인한다 (순회 중 추가)
+                origins = (file_evidence_sessions(directory) & expired.keys()) - protected
+                protected |= origins
+                scan.extend(expired[sid] for sid in origins)
+        return protected & expired.keys()
 
     def _router_bind_from_bridge(self) -> None:
         bridge = self.bridge
@@ -1443,22 +1479,55 @@ class HookService:
     # ------------------------------------------------------------------ 부착·기동
     def _ensure_session_id(self, pid: int) -> None:
         """첫 부착 시 세션 id(같은 초 재시작이면 -n 접미사로 고유) 와 증적 기록기를 만든다. 그때 버퍼에 있는 이벤트(시작 시 복원·
-        부착 전 가져오기)는 새 세션 id 를 받고 새 세션 jsonl 로 이월된다 → 다음 재시작에서 이 세션만 복원해도 이전 관측이 이어진다."""
+        부착 전 가져오기)는 새 세션 id 를 받고 파일 증적과 함께 새 세션으로 이월된다 → 다음 재시작에서 이 세션만 복원해도 이전 관측이
+        이어지고, 이전 세션 디렉터리는 정리할 수 있다."""
         if self.session_id:
             return
         self.session_id = unique_session_id(self.evidence_dir, pid, self.clock.now(), taken=self._used_session_ids)
         self._used_session_ids.add(self.session_id)
         self.writer = SessionWriter(self.evidence_dir, self.session_id, monotonic=self.clock.monotonic)
         self.writer.on_cap = self._on_writer_cap
-        for ev in self.buffers.stored():
+        self._restore_done = True
+        writer, events = self.writer, self.buffers.stored()
+        for ev in events:
             if ev.session is None:
                 ev.session = self.session_id
-            self.writer.append(ev)
-        self._restore_done = True
+        self._carried = {ev.seq for ev in events}
+        self._carry_events(writer, events)
+
+    def _carry_events(self, writer: SessionWriter, events: list[HookEvent]) -> None:
+        """복원·병합한 이벤트를 현재 세션에 순서대로 기록하고, 다른 세션의 파일을 가리키는 file 증적은 배경 작업으로 이월한다 (부착과 앱
+        재개가 파일 수만큼 늦어지지 않게)."""
+        for ev in events:
+            writer.append(ev)
+        writer.flush(force=True)
+        files = [ev for ev in events if ev.kind == "file" and evidence_session_id(ev.path) not in (None, writer.session_id)]
+        if files:
+            self._spawn(self._carry_files(writer, files))
+
+    async def _carry_files(self, writer: SessionWriter, files: list[HookEvent]) -> None:
+        """file 증적 이월 (링크·복사는 워커 스레드): 옮긴 파일마다 이벤트의 경로를 바꾸고 evidence_path 줄을 남긴다. 옮기지 못했거나 종료로
+        중단된 이벤트는 원본 세션의 경로를 유지하며, 그 원본 세션은 정리에서 제외된다."""
+        try:
+            for start in range(0, len(files), FILE_CARRY_BATCH):
+                batch = files[start:start + FILE_CARRY_BATCH]
+                moved = await asyncio.to_thread(writer.adopt_files, batch)
+                for ev in batch:
+                    if ev.seq in moved:
+                        ev.path = moved[ev.seq]
+                        writer.path_line(ev)
+                writer.flush(force=True)
+                for script in {ev.script for ev in batch}:
+                    self.buffers.buffer(script).touch()
+        except Exception as e:  # noqa: BLE001
+            self._log(f"파일 증적 이월 오류: {type(e).__name__}: {e} → 원본 세션 경로 유지", "warn")
 
     def _on_writer_cap(self, filename: str) -> None:
         if filename == "files":
             self._log_once("cap:files", f"파일 증적 저장 합계 상한 초과 (세션당 {FILES_MAX_MIB} MiB) → 이후 파일 증적 저장 생략", "warn")
+            return
+        if filename == "copied":
+            self._log_once("cap:copied", f"파일 증적 이월 복사 상한 초과 (세션당 {FILES_MAX_MIB} MiB) → 나머지는 원본 세션 경로 유지", "warn")
             return
         self._log_once(f"cap:{filename}", f"후킹 증적 파일 용량 상한 초과 ({filename}, {JSONL_MAX_MIB} MiB) → 이후 이벤트는 버퍼에만 유지", "warn")
 
@@ -2106,23 +2175,26 @@ class HookService:
             self.buffers.buffer(rt.meta.name).touch()        # 스냅샷 사본에 경로 반영
 
     async def _store_file_async(self, rt: ScriptRuntime, stored: HookEvent, data: bytes) -> None:
-        """큰 텍스트 file 증적: 워커 스레드에서 마스킹·저장한 뒤 jsonl 줄과 WS 이벤트를 남긴다 (루프 스레드는 막히지 않는다)."""
+        """큰 텍스트 file 증적: 워커 스레드에서 마스킹·저장하고 jsonl 줄까지 남긴 뒤 WS 이벤트를 보낸다 (루프 스레드는 막히지 않는다). 도중에
+        서비스가 종료되거나 hooks restart 로 세션이 바뀌어도 파일과 이벤트 줄은 받은 세션에 함께 남는다."""
         limit = int(getattr(self.config, "max_file_bytes", 5242880))
         writer = self.writer
-        saved = None
+
+        def store(writer: SessionWriter) -> None:
+            try:
+                stored.path = writer.save_file(stored, data, max_bytes=limit, markers=self.markers)
+            finally:
+                writer.append(stored)
+                writer.flush(force=True)                # 이미 닫힌 기록기일 수 있다
         if writer is not None:
             try:
-                saved = await asyncio.to_thread(writer.save_file, stored, data, max_bytes=limit, markers=self.markers)
+                await asyncio.to_thread(store, writer)
             except Exception as e:  # noqa: BLE001
                 self._log_limited(f"file-error:{rt.meta.name}", f"파일 증적 저장 오류 ({rt.meta.name}): {type(e).__name__}: {e}", "warn")
-        if saved is None:
-            if len(data) > limit:
-                self._log_limited(f"file-cap:{rt.meta.name}", f"파일 증적 용량 상한 초과 → 저장 생략: {stored.name}", "warn")
-        else:
-            stored.path = saved
+        if stored.path is not None:
             self.buffers.buffer(rt.meta.name).touch()
-        if self.writer is not None:
-            self.writer.append(stored)
+        elif len(data) > limit:
+            self._log_limited(f"file-cap:{rt.meta.name}", f"파일 증적 용량 상한 초과 → 저장 생략: {stored.name}", "warn")
         self._queue_ws_event(stored)
 
     def _handle_hello(self, rt: ScriptRuntime, event: HookEvent) -> None:
@@ -2657,7 +2729,7 @@ class HookService:
         if self._restore_done:
             return
         self._restore_done = True
-        for info in self._restore_candidates()[:3]:      # 관측이 없는 최신 세션(즉시 분리 등)은 건너뛰고 그다음 세션
+        for info in self._restore_candidates()[:RESTORE_TRIES]:      # 관측이 없는 최신 세션(즉시 분리 등)은 건너뛰고 그다음 세션
             result = await asyncio.to_thread(replay_session, info["_dir"], self.buffers, new_session=self.session_id, markers=self.markers)
             if result["events"] <= 0:
                 continue
@@ -2682,17 +2754,21 @@ class HookService:
                 rt.events += int(n)
 
     def _carry_into_session(self, before_seq: int, merged_seqs: list[int]) -> None:
-        """가져온 이벤트를 현재 세션 jsonl 로 이월 (새 이벤트 + count 만 늘어난 기존 이벤트의 evidence_count 줄)."""
-        if self.writer is None:
+        """가져온 이벤트를 현재 세션으로 이월 (새 이벤트와 그 파일 증적 + count 만 늘어난 기존 이벤트의 evidence_count 줄). 재생 중에 도착한
+        실시간 이벤트와, 재생 중에 앱이 시작되어 첫 부착이 기록한 이벤트는 이미 기록되어 있다."""
+        writer = self.writer
+        if writer is None:
             return
-        merged = set(merged_seqs)
+        merged, added = set(merged_seqs), []
         for ev in self.buffers.stored():
             if ev.session is None and self.session_id:
                 ev.session = self.session_id
-            if ev.seq > before_seq:
-                self.writer.append(ev)
+            replayed = ev.restored or "restored_count" in ev.extra       # 재생 직후 같은 실시간 관측이 병합되면 restored 표시가 지워진다
+            if replayed and ev.seq > before_seq and ev.seq not in self._carried:
+                added.append(ev)
             elif ev.seq in merged:
-                self.writer.count_line(ev)
+                writer.count_line(ev)
+        self._carry_events(writer, added)
 
     async def _import_command(self, session: str) -> dict[str, Any]:
         """hooks import SESSION_ID / POST /api/hooks/import: 지정 세션의 관측을 현재 버퍼에 병합.

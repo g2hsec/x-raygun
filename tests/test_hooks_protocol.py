@@ -328,6 +328,156 @@ def test_prune_sessions_keeps_newest(tmp_path):
     assert all(int(r.rsplit("-", 1)[1]) in (1, 2, 3, 4) for r in removed)
 
 
+def test_prune_sessions_counts_protected_sessions_among_the_newest(tmp_path):
+    """exclude 의 세션이 최신 keep 개 안에 있으면 추가로 남기지 않는다: 남는 수 = keep + (그 밖의 보호 세션 수)."""
+    for i in range(10):
+        _write_session(tmp_path, f"hk-20260101-0000{i:02d}-{i}", started=f"2026-01-01T00:{i:02d}:00+00:00", events=1)
+    removed = P.prune_sessions(tmp_path, keep=3, exclude=["hk-20260101-000009-9", "hk-20260101-000008-8", "hk-20260101-000001-1", "없는 세션"])
+    assert {int(p.name.rsplit("-", 1)[1]) for p in (tmp_path / "hooks").iterdir()} == {9, 8, 7, 1} and len(removed) == 6
+
+
+@pytest.mark.parametrize("path,expected", [
+    ("hooks/hk-20260101-000000-1/s.jsonl", "hk-20260101-000000-1"), ("/hooks/hk-20260101-000000-1-2/s/000001_a.bin", "hk-20260101-000000-1-2"),
+    ("hooks\\hk-20260101-000000-1\\s.jsonl", "hk-20260101-000000-1"), ("hooks/hk-20260101-000000-1", None), ("hooks/lint-cache.json", None),
+    ("hooks/../hk-20260101-000000-1/x", None), ("flows/hk-20260101-000000-1/x", None), ("", None), (None, None), (7, None)])
+def test_evidence_session_id(path, expected):
+    assert P.evidence_session_id(path) == expected
+
+
+def _file_event(seq: int, path: str | None, *, script: str = "s", name: str = "dump.bin") -> P.HookEvent:
+    return P.HookEvent(seq=seq, ts=1.0, script=script, kind="file", name=name, path=path)
+
+
+@pytest.mark.parametrize("links", [True, False])
+def test_adopt_files_links_or_copies_file_evidence(tmp_path, monkeypatch, links):
+    """다른 세션의 file 증적을 새 세션 디렉터리로 이월한다: 하드 링크, 링크를 지원하지 않는 파일 시스템이면 합계 상한까지 복사."""
+    old = tmp_path / "hooks" / "hk-20260101-000000-1" / "s"
+    old.mkdir(parents=True)
+    for i in range(1, 4):
+        (old / f"00000{i}_dump.bin").write_bytes(bytes([i]) * 400)
+    if not links:
+        monkeypatch.setattr(P.os, "link", lambda *a, **kw: (_ for _ in ()).throw(PermissionError("링크 미지원")))
+    writer = P.SessionWriter(tmp_path, "hk-20260102-000000-2", files_max_bytes=1000)
+    base = "hooks/hk-20260101-000000-1/s"
+    events = [_file_event(10 + i, f"{base}/00000{i}_dump.bin") for i in range(1, 4)]
+    events += [_file_event(20, f"{base}/000009_gone.bin"), _file_event(21, None), _file_event(22, "hooks/hk-20260102-000000-2/s/000022_x.bin"),
+               P.HookEvent(seq=23, ts=1.0, script="s", kind="evidence", path=f"{base}/000001_dump.bin")]
+    moved = writer.adopt_files(events)
+    assert moved == {n: f"hooks/hk-20260102-000000-2/s/{n:06d}_dump.bin" for n in ((11, 12, 13) if links else (11, 12))}
+    assert all((tmp_path / rel).read_bytes() == bytes([n - 10]) * 400 for n, rel in moved.items())
+    assert [e.path for e in events[:3]] == [f"{base}/00000{i}_dump.bin" for i in range(1, 4)]          # 이벤트는 호출자가 바꾼다
+    assert (old / "000001_dump.bin").stat().st_nlink == (2 if links else 1)
+    import shutil
+    shutil.rmtree(old.parent)
+    assert all((tmp_path / rel).read_bytes() == bytes([n - 10]) * 400 for n, rel in moved.items())
+
+
+def test_adopt_files_removes_a_partial_copy_and_refuses_paths_outside_the_session(tmp_path, monkeypatch):
+    old = tmp_path / "hooks" / "hk-20260101-000000-1" / "s"
+    old.mkdir(parents=True)
+    (old / "000001_a.bin").write_bytes(b"a")
+    (tmp_path / "secret.txt").write_text("x", encoding="utf-8")
+    (old / "000002_link.bin").symlink_to(tmp_path / "secret.txt")
+    writer = P.SessionWriter(tmp_path, "hk-20260102-000000-2")
+    base = "hooks/hk-20260101-000000-1"
+    outside = [_file_event(1, f"{base}/../../secret.txt"), _file_event(2, f"{base}/s/000002_link.bin"), _file_event(3, f"{base}/s"),
+               _file_event(4, f"{base}/s/000001_a.bin", script="../../out"), _file_event(5, f"{base}/s/\x00")]
+    assert writer.adopt_files(outside) == {} and not (tmp_path / "out").exists()
+
+    def broken_copy(source, target):
+        Path(target).write_bytes(b"par")
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(P.os, "link", lambda *a, **kw: (_ for _ in ()).throw(OSError(18, "EXDEV")))
+    monkeypatch.setattr(P.shutil, "copyfile", broken_copy)
+    assert writer.adopt_files([_file_event(6, f"{base}/s/000001_a.bin")]) == {}
+    assert [p.name for p in (writer.root / "s").iterdir()] == []
+    assert P.SessionWriter(None, "hk-20260102-000000-2").adopt_files([_file_event(6, f"{base}/s/000001_a.bin")]) == {}
+
+
+def test_adopt_files_copy_limit_is_per_session(tmp_path, monkeypatch):
+    """복사 상한은 호출마다가 아니라 세션 전체에 적용되고 1회 통지된다. 새 파일 증적의 저장 한도(files)는 줄지 않는다."""
+    old = tmp_path / "hooks" / "hk-20260101-000000-1" / "s"
+    old.mkdir(parents=True)
+    for i in range(3):
+        (old / f"00000{i}_a.bin").write_bytes(b"x" * 600)
+    monkeypatch.setattr(P.os, "link", lambda *a, **kw: (_ for _ in ()).throw(PermissionError("링크 미지원")))
+    writer, caps = P.SessionWriter(tmp_path, "hk-20260102-000000-2", files_max_bytes=1000), []
+    writer.on_cap = caps.append
+    moved = [writer.adopt_files([_file_event(10 + i, f"hooks/hk-20260101-000000-1/s/00000{i}_a.bin")]) for i in range(3)]
+    assert [len(m) for m in moved] == [1, 0, 0] and caps == ["copied"]
+    assert writer.save_file(_file_event(20, None), b"y" * 900, max_bytes=1000) is not None
+
+
+def test_replay_takes_the_script_name_from_the_file_name(tmp_path):
+    """jsonl 줄 안의 script 값은 이월 때 파일 이름으로 쓰이므로 믿지 않는다 (경로 조각·NUL 로 증적 디렉터리 밖에 쓰는 것을 막음)."""
+    directory = tmp_path / "hooks" / "hk-20260101-000000-1"
+    directory.mkdir(parents=True)
+    rows = [{**P.HookEvent(seq=i, ts=i, script="s", kind="evidence", api=f"A{i}").to_dict(), "script": name} for i, name in enumerate(["../../x", "a\x00b", "s"], 1)]
+    (directory / "s.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    buffers = P.BufferSet(100)
+    assert P.replay_session(directory, buffers)["per_script"] == {"s": 3} and {e.script for e in buffers.stored()} == {"s"}
+
+
+def test_referenced_sessions_reads_the_saved_state(tmp_path):
+    """상태 파일 본문의 세션 id 전부 (항목의 지정·해제 기록인 history 제외). 없는 파일은 빈 집합, 해석하지 못하면 예외."""
+    path = tmp_path / "state.json"
+    assert P.referenced_sessions(path) == set()
+    item = {"pinned": [{"kind": "hook", "ref": "hk-20260101-000000-1:7"}], "note": "세션 hk-20260101-000002-4 | 참고", "history": [{"note": "증적 해제: hook hk-20260101-000009-9:1"}],
+            "results": {"hook.observe": {"data": {"files": ["hooks/hk-20260101-000001-2-3/s.jsonl"]}}}}
+    path.write_text(json.dumps({"items": {"A": item, "B": None}, "plugin_state": {"x": "hk-2026-1 xhk-"}}, ensure_ascii=False), encoding="utf-8")
+    assert P.referenced_sessions(path) == {"hk-20260101-000000-1", "hk-20260101-000001-2-3", "hk-20260101-000002-4"}
+    for damaged in ("", "\0\0\0", '{"items": {"A": {"ref": "hk-20260101-000000-1:7"', "[]", '{"items": []}'):
+        path.write_text(damaged, encoding="utf-8")
+        with pytest.raises(ValueError):
+            P.referenced_sessions(path)
+
+
+def test_evidence_path_lines_replace_the_recorded_path(tmp_path):
+    """이월한 file 이벤트의 새 경로(evidence_path 줄)는 복원·참조 조회·원본 세션 확인에 모두 반영된다."""
+    writer = P.SessionWriter(tmp_path, "hk-20260102-000000-2")
+    events = [_file_event(n, f"hooks/hk-20260101-000000-{n}/s/00000{n}_a.bin") for n in (1, 2)]
+    for event in events:
+        writer.append(event)
+    events[0].path = "hooks/hk-20260102-000000-2/s/000001_a.bin"
+    writer.path_line(events[0])
+    writer.append(P.HookEvent(seq=3, ts=1.0, script="s", kind="evidence", api="A", args=['{"kind": "evidence_path", "ref": 2, "path": "x"}']))
+    writer.close()
+    with open(writer.root / "s.jsonl", "a", encoding="utf-8") as f:
+        f.write('{"kind": "evidence_path", "ref": [2], "path": "x"}\n{"kind": "evidence_path", "ref": 2, "path": 7}\n"evidence_path"\n')
+    buffers = P.BufferSet(100)
+    assert P.replay_session(writer.root, buffers)["events"] == 3
+    paths = [events[0].path, "hooks/hk-20260101-000000-2/s/000002_a.bin"]
+    assert [e.path for e in buffers.stored() if e.kind == "file"] == paths
+    assert P.file_evidence_sessions(writer.root) == {"hk-20260101-000000-2"} and P.iter_jsonl_events(writer.root / "s.jsonl", 2).path == paths[1]
+    assert P.iter_jsonl_events(writer.root / "s.jsonl", 1).path == paths[0] and P.iter_jsonl_events(writer.root / "s.jsonl", 3).api == "A"
+    assert P.SessionWriter(None, "hk-20260102-000000-2").path_line(events[0]) is None
+
+
+def test_file_evidence_sessions_lists_other_sessions_only(tmp_path, monkeypatch):
+    directory = tmp_path / "hooks" / "hk-20260102-000000-2"
+    directory.mkdir(parents=True)
+    rows = [_file_event(1, "hooks/hk-20260101-000000-1/s/000001_a.bin").to_dict(), _file_event(2, "hooks/hk-20260102-000000-2/s/000002_b.bin").to_dict(),
+            _file_event(3, None).to_dict(),
+            P.HookEvent(seq=4, ts=1.0, script="s", kind="evidence", args=['"kind": "file"', "hooks/hk-20260101-000000-9/s/x"]).to_dict()]
+    (directory / "s.jsonl").write_bytes("\n".join(json.dumps(r, ensure_ascii=False) for r in rows).encode() + b'\n{"kind": "file", \xff broken\n')
+    assert P.file_evidence_sessions(directory) == {"hk-20260101-000000-1"} and P.file_evidence_sessions(tmp_path / "none") == set()
+    assert not P.has_file_evidence(directory) and not P.has_file_evidence(tmp_path / "none")
+    (directory / "s").mkdir()
+    assert not P.has_file_evidence(directory)
+    (directory / "s" / "000002_b.bin").write_bytes(b"b")
+    assert P.has_file_evidence(directory)
+    # 읽지 못하는 디렉터리는 파일 증적이 있는 것으로 보고, 읽지 못하는 jsonl 은 참조가 없는 것으로 보지 않는다
+    (directory / "s" / "000002_b.bin").unlink()
+    (directory / "t.jsonl").mkdir()
+    with pytest.raises(OSError):
+        P.file_evidence_sessions(directory)
+
+    def denied(self):
+        raise PermissionError(13, "denied")
+    monkeypatch.setattr(P.Path, "iterdir", denied)
+    assert P.has_file_evidence(directory)
+
+
 def test_compute_skew_and_session_id():
     assert P.compute_skew_ms(1_700_000_003_000, 1_700_000_000_500) == 2500 and P.compute_skew_ms(5, 10) == -5
     sid = P.session_id_for(4242, 1_700_000_000)

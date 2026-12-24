@@ -540,12 +540,13 @@ class FakeEngineBridge:
     """EngineBridge 표면 (§4.9) 기록용 가짜. items 는 {id: CheckItem 또는 사전}, states 는 {id: 상태 객체(locked/status)}."""
 
     def __init__(self, items: dict[str, Any] | None = None, *, platform: str = "android", target: Any = None, evidence_dir: str | None = None,
-                 device_connected: bool = True, states: dict[str, Any] | None = None) -> None:
+                 device_connected: bool = True, states: dict[str, Any] | None = None, state_path: Any = None) -> None:
         self.items = dict(items or {})
         self._states = dict(states or {})
         self.platform = platform
         self.target = target
         self.evidence_dir = evidence_dir
+        self.state_path = state_path
         self.device_connected = device_connected
         self.logs: list[tuple[str, str, str | None, str | None]] = []
         self.published: list[dict[str, Any]] = []

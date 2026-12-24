@@ -94,7 +94,11 @@ class Harness:
             setattr(self.cfg, key, value)
         self.svc = HookService(self.target, self.cfg, driver=self.drv, evidence_dir=str(tmp_path / "evidence") if evidence else None,
                                project_dir=tmp_path, clock=self.vt.clock, sleep=self.vt.sleep, schedule=self.vt.schedule, markers=markers)
-        self.bridge = FakeEngineBridge(items=items or {}, target=self.target, evidence_dir=str(tmp_path / "evidence"), states=states)
+        state_path = tmp_path / "state.json"
+        if states is not None:                       # 세션 정리는 엔진이 저장한 상태 파일에서 참조 세션을 읽는다
+            state_path.write_text(json.dumps({"items": {iid: st.to_dict() for iid, st in states.items()}}), encoding="utf-8")
+        self.bridge = FakeEngineBridge(items=items or {}, target=self.target, evidence_dir=str(tmp_path / "evidence"), states=states,
+                                       state_path=state_path)
         self.task: asyncio.Task | None = None
 
     async def start(self, advance: float = 1.0) -> "Harness":
@@ -112,6 +116,10 @@ class Harness:
         await self.svc.stop()
         if self.task is not None:
             await asyncio.wait_for(self.task, 5)
+
+    async def carried(self) -> None:
+        """파일 증적 이월(배경 작업, 실제 스레드)이 끝날 때까지 실시간으로 기다린다."""
+        assert await self.vt.wait_real(lambda: not self.svc._tasks)
 
     async def command(self, action: str, *, advance: float = 30.0, **kw):
         """attach/restart 처럼 가상 시간을 소비하는 명령: 작업으로 띄우고 끝날 때까지 가상 시간을 전진시킨다."""
@@ -1811,14 +1819,609 @@ def test_pinned_and_chained_sessions_survive_pruning(tmp_path):
         h = await Harness(tmp_path, [], states={"CRYPTO-01": st}).start(1.0)
         remaining = {p.name for p in (tmp_path / "evidence" / "hooks").iterdir() if p.is_dir()}
         assert pinned_sid in remaining and chained_sid in remaining and h.svc.session_id in remaining and len(remaining) == 23
-        assert any(m.startswith("오래된 후킹 세션 정리: 3개 (최신 20개 유지, 지정 증적·복원 사슬 세션 2개 보존)") for m in h.logs())
+        assert any(m.startswith("오래된 후킹 세션 정리: 3개 (최신 20개 유지, 증적·복원 참조 세션 2개 보존)") for m in h.logs())
         assert h.svc.event(f"{pinned_sid}:1") is not None
         await h.stop()
         g = await Harness(tmp_path, [], cfg={"keep_sessions": 5}, states={"CRYPTO-01": st}).start(1.0)
         remaining = {p.name for p in (tmp_path / "evidence" / "hooks").iterdir() if p.is_dir()}
         assert pinned_sid in remaining and chained_sid in remaining and len(remaining) == 8 and g.svc.session_id in remaining
-        assert any(m.startswith("오래된 후킹 세션 정리: 16개 (최신 5개 유지, 지정 증적·복원 사슬 세션 2개 보존)") for m in g.logs())
+        assert any(m.startswith("오래된 후킹 세션 정리: 16개 (최신 5개 유지, 증적·복원 참조 세션 2개 보존)") for m in g.logs())
         await g.stop()
+    run(main())
+
+
+def _session_names(root: Path) -> set[str]:
+    return {p.name for p in (root / "evidence" / "hooks").iterdir() if p.is_dir()}
+
+
+def _file_message(name: str, seq: int = 9) -> dict:
+    return {"schema": P.SCHEMA, "kind": "file", "script": "cus", "seq": seq, "ts": 1, "tid": 1, "name": name, "mime": "application/octet-stream"}
+
+
+def _add_file_event(directory: Path, path: str | None = None, *, seq: int = 50, script: str = "my_custom", name: str = "dump.bin") -> str:
+    """세션 디렉터리에 file 증적과 그 이벤트 줄을 추가한다. path 를 주면 파일 없이 그 경로만 가리키는 줄 (이월 전 버전의 복원 세션)."""
+    if path is None:
+        (directory / script).mkdir(exist_ok=True)
+        (directory / script / f"{seq:06d}_{name}").write_bytes(directory.name.encode())
+        path = f"hooks/{directory.name}/{script}/{seq:06d}_{name}"
+    event = P.HookEvent(seq=seq, ts=2000 + seq, script=script, kind="file", name=name, mime="application/octet-stream", path=path, session=directory.name)
+    with open(directory / f"{script}.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(event.to_dict()) + "\n")
+    return path
+
+
+def test_repeated_restarts_keep_a_bounded_number_of_sessions(tmp_path):
+    """restore_hours 안에서 재시작을 반복해도 세션 디렉터리는 hooks.keep_sessions 를 기준으로 정리되고, 관측과 파일 증적은 마지막 세션까지
+    이어진다 (이전: 병합 이력 merged_sessions 전체를 보호해 재시작 횟수만큼 디렉터리가 쌓임)."""
+    write_script(tmp_path, "cus", mode="custom", platforms="android")
+    sids: list[str] = []
+
+    async def one(i: int) -> tuple[set[str], list, list[str]]:
+        steps = [("message", "cus", evidence("cus", api=f"Api.n{i}", args=(str(i),)), None, 0.1),
+                 ("message", "cus", _file_message(f"dump{i}.bin"), f"data{i}".encode(), 0.2)]
+        h = Harness(tmp_path, steps, cfg={"keep_sessions": 2})
+        h.vt.clock.advance(i * 600)
+        await h.start(1.0)
+        await h.vt.advance(2.0)
+        await h.carried()
+        sids.append(h.svc.session_id)
+        events, files = h.svc.events(["cus"]), h.svc.snapshot(["cus"]).files
+        await h.stop()
+        return _session_names(tmp_path), events, files
+
+    async def main() -> None:
+        counts = []
+        for i in range(9):
+            names, events, files = await one(i)
+            counts.append(len(names))
+        # 최신 2개 + 그중 오래된 세션의 직전 복원 원본 1개 + 이번 세션
+        assert counts == [1, 2, 3, 4, 4, 4, 4, 4, 4] and names == set(sids[-4:])
+        assert [e.api for e in events if e.kind == "evidence"] == [f"Api.n{i}" for i in range(9)]
+        dumps = [e for e in events if e.kind == "file"]
+        assert [e.name for e in dumps] == [f"dump{i}.bin" for i in range(9)]
+        assert all(e.path == f"hooks/{sids[-1]}/cus/{e.seq:06d}_{e.name}" for e in dumps) and len({e.path for e in dumps}) == 9
+        assert [(tmp_path / "evidence" / e.path).read_bytes() for e in dumps] == [f"data{i}".encode() for i in range(9)]
+        assert set(files) == {f"hooks/{sids[-1]}/cus.jsonl"} | {e.path for e in dumps}
+        info = json.loads((tmp_path / "evidence" / "hooks" / sids[-1] / "session.json").read_text(encoding="utf-8"))
+        assert info["merged_sessions"] == sorted(sids[:-1])                       # 중복 병합 거부(409)의 근거인 이력은 줄이지 않는다
+    run(main())
+
+
+def test_origin_of_file_evidence_not_yet_carried_survives_pruning(tmp_path):
+    """이월 전 버전이 만든 세션의 file 이벤트는 원본 세션 디렉터리를 가리킨다 → 그 이벤트가 남아 있는 동안 원본을 보존하고, 새 세션이 파일을
+    이월한 뒤 이전 세션이 정리 대상이 되면 원본도 정리한다."""
+    origin, unrelated, newest = "hk-20231114-100000-1", "hk-20231114-110000-2", "hk-20231114-200000-3"
+    dirs = {sid: _write_old_session(tmp_path, sid, hours_ago=hours) for sid, hours in ((origin, 12), (unrelated, 11), (newest, 2))}
+    for i in range(3):                                                            # 복원 후보 3개 밖으로 밀어내는 세션
+        _write_old_session(tmp_path, f"hk-20231114-15000{i}-9", hours_ago=7 - i)
+    path = _add_file_event(dirs[origin])
+    _add_file_event(dirs[newest], path)
+    _add_file_event(dirs[unrelated], name="other.bin")
+    info = json.loads((dirs[newest] / "session.json").read_text(encoding="utf-8"))
+    (dirs[newest] / "session.json").write_text(json.dumps({**info, "merged_sessions": [origin, unrelated]}), encoding="utf-8")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [], cfg={"keep_sessions": 1}).start(1.0)
+        await h.carried()
+        assert h.svc.restored_from == newest
+        assert origin in _session_names(tmp_path) and unrelated not in _session_names(tmp_path)
+        ev = next(e for e in h.svc.events(["my_custom"]) if e.kind == "file")
+        assert ev.path == f"hooks/{h.svc.session_id}/my_custom/{ev.seq:06d}_dump.bin"
+        assert (tmp_path / "evidence" / ev.path).read_bytes() == origin.encode() and ev.path in h.svc.snapshot(["my_custom"]).files
+        await h.stop()
+        for i in range(1, 5):
+            g = Harness(tmp_path, [], cfg={"keep_sessions": 1})
+            g.vt.clock.advance(i * 600)
+            await g.start(1.0)
+            await g.carried()
+            ev = next(e for e in g.svc.events(["my_custom"]) if e.kind == "file")
+            assert (tmp_path / "evidence" / ev.path).read_bytes() == origin.encode()
+            await g.stop()
+        assert origin not in _session_names(tmp_path) and newest not in _session_names(tmp_path)
+    run(main())
+
+
+def test_session_linked_from_a_locked_item_result_survives_pruning(tmp_path):
+    """판정을 고정한 항목의 결과(data.files)가 가리키는 세션은 최신 개수 밖이어도 보존된다 (다시 평가되지 않으므로 링크가 바뀌지 않는다)."""
+    from xraygun.models import ItemState
+    sids = [f"hk-20231101-00{i:02d}00-{i}" for i in range(6)]
+    for i, sid in enumerate(sids):
+        _write_old_session(tmp_path, sid, hours_ago=100 + i, events=1)
+    st = ItemState(locked=True)
+    st.results["hook.observe"] = {"status": "fail", "data": {"files": [f"hooks/{sids[5]}/my_custom.jsonl", "flows/flows.jsonl", None, "hooks/x/y"]}}
+    st.results["broken"] = {"data": None}
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [], cfg={"keep_sessions": 2}, states={"CRYPTO-01": st}).start(1.0)
+        assert _session_names(tmp_path) == {sids[0], sids[1], sids[5], h.svc.session_id}
+        await h.stop()
+    run(main())
+
+
+def test_restore_candidates_of_another_target_survive_pruning(tmp_path):
+    """다른 앱을 keep_sessions 보다 많이 점검한 뒤 돌아와도 restore_hours 안의 세션은 남아 복원된다. restore_hours 0 이면 개수만 따른다."""
+    mine = "hk-20231114-100000-1"
+    _write_old_session(tmp_path, mine, hours_ago=10)
+    others = [f"hk-20231114-2{i}0000-2" for i in range(4)]
+    for i, sid in enumerate(others):
+        _write_old_session(tmp_path, sid, package="com.other.app", hours_ago=5 - i)
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [], cfg={"keep_sessions": 2}).start(1.0)
+        assert h.svc.restored_from == mine and h.svc.restored_events == 2
+        assert _session_names(tmp_path) == {mine, h.svc.session_id, *others[1:]}                # 다른 앱의 복원 후보 3개
+        await h.stop()
+        g = Harness(tmp_path, [], cfg={"keep_sessions": 2, "restore_hours": 0})
+        g.vt.clock.advance(600)
+        await g.start(1.0)
+        assert g.svc.restored_from is None and _session_names(tmp_path) == {h.svc.session_id, others[3], g.svc.session_id, mine}
+        assert json.loads((tmp_path / "evidence" / "hooks" / h.svc.session_id / "session.json").read_text(encoding="utf-8"))["restored_from"] == mine
+        await g.stop()
+    run(main())
+
+
+def test_import_carries_file_evidence_into_the_current_session(tmp_path):
+    """hooks import 로 병합한 file 이벤트의 파일도 현재 세션 디렉터리로 이월된다."""
+    old = "hk-20231101-100000-1"
+    path = _add_file_event(_write_old_session(tmp_path, old, hours_ago=200))
+
+    async def main() -> None:
+        h = await Harness(tmp_path, []).start(1.0)
+        await h.command("import", session=old)
+        await h.carried()
+        ev = next(e for e in h.svc.events(["my_custom"]) if e.kind == "file")
+        assert ev.path != path and ev.path.startswith(f"hooks/{h.svc.session_id}/my_custom/")
+        assert (tmp_path / "evidence" / ev.path).read_bytes() == (tmp_path / "evidence" / path).read_bytes() == old.encode()
+        await h.stop()
+        rows = _session_rows(tmp_path, h.svc.session_id)
+        assert [r["kind"] for r in rows] == ["evidence", "evidence", "file", "evidence_path"]
+        assert rows[2]["path"] == path and rows[3] == {"kind": "evidence_path", "ref": ev.seq, "path": ev.path}
+        # 다른 세션에서 참조(<세션>:<seq>)로 조회해도 이월한 경로
+        assert P.iter_jsonl_events(tmp_path / "evidence" / "hooks" / h.svc.session_id / "my_custom.jsonl", ev.seq).path == ev.path
+    run(main())
+
+
+def _hold_file_carry(monkeypatch):
+    """adopt_files 를 붙잡아 둔다 → (진입 이벤트, 해제 이벤트)."""
+    import threading
+    entered, release, original = threading.Event(), threading.Event(), P.SessionWriter.adopt_files
+
+    def adopt(self, events):
+        entered.set()
+        release.wait(5.0)
+        return original(self, events)
+    monkeypatch.setattr(P.SessionWriter, "adopt_files", adopt)
+    return entered, release
+
+
+def _session_rows(root: Path, sid: str, script: str = "my_custom") -> list[dict]:
+    return [json.loads(line) for line in (root / "evidence" / "hooks" / sid / f"{script}.jsonl").read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.mark.parametrize("outcome", ["error", "cancel"])
+def test_interrupted_file_carry_keeps_every_event_line(tmp_path, monkeypatch, outcome):
+    """파일 증적 이월이 실패하거나 도중에 종료되어도 복원한 이벤트 줄은 새 세션에 모두 남고 파일 경로는 원본 세션을 가리킨다."""
+    path = _add_file_event(_write_old_session(tmp_path, "hk-20231114-200000-1", hours_ago=1.0, events=300), seq=301)
+    entered, release = _hold_file_carry(monkeypatch)
+    if outcome == "error":
+        def broken(self, events):
+            entered.set()
+            raise RuntimeError("boom")
+        monkeypatch.setattr(P.SessionWriter, "adopt_files", broken)
+
+    async def main() -> None:
+        h = await Harness(tmp_path, []).start(1.0)
+        assert await h.vt.wait_real(entered.is_set)
+        if outcome == "error":
+            await h.carried()
+            assert "파일 증적 이월 오류: RuntimeError: boom → 원본 세션 경로 유지" in h.logs()
+        await h.stop()
+        release.set()
+        rows = _session_rows(tmp_path, h.svc.session_id)
+        assert len(rows) == 301 and rows[-1]["path"] == path
+    run(main())
+
+
+@pytest.mark.parametrize("mode", ["attach", "spawn"])
+def test_file_carry_does_not_delay_attach_or_resume(tmp_path, monkeypatch, mode):
+    """파일 증적이 많아도 부착과 앱 재개는 이월을 기다리지 않는다. 이벤트 줄은 이월과 무관하게 원래 순서로 기록되고, 이월이 끝나면 버퍼·스냅샷·
+    다음 복원의 경로가 새 세션으로 바뀐다."""
+    old = "hk-20231114-200000-1"
+    path = _add_file_event(_write_old_session(tmp_path, old, hours_ago=1.0, script="cus"), script="cus")
+    write_script(tmp_path, "cus", mode="custom", platforms="android")
+    entered, release = _hold_file_carry(monkeypatch)
+
+    async def main() -> None:
+        steps = [("message", "cus", evidence("cus", api="Live.api"), None, 0.1)]
+        h = await Harness(tmp_path, steps, cfg={"mode": mode}).start(1.0)
+        assert await h.vt.wait_real(entered.is_set)
+        assert await h.vt.wait_real(lambda: h.svc.state == HookState.ATTACHED) and len(h.drv.calls_named("resume")) == (mode == "spawn")
+        await h.vt.advance(1.0)
+        sid = h.svc.session_id
+        h.svc.writer.flush(force=True)
+        assert [r.get("api") or r["path"] for r in _session_rows(tmp_path, sid, "cus")] == ["Old.api", "Old.api", path, "Live.api"]
+        assert path in h.svc.snapshot(["cus"]).files
+        release.set()
+        await h.carried()
+        moved = f"hooks/{sid}/cus/000003_dump.bin"
+        assert (tmp_path / "evidence" / moved).read_bytes() == old.encode()
+        assert moved in h.svc.snapshot(["cus"]).files and path not in h.svc.snapshot(["cus"]).files
+        await h.stop()
+        g = Harness(tmp_path, [])
+        g.vt.clock.advance(600)
+        await g.start(1.0)
+        await g.carried()
+        assert [e.api or e.path for e in g.svc.events(["cus"])] == ["Old.api", "Old.api", f"hooks/{g.svc.session_id}/cus/000003_dump.bin", "Live.api"]
+        await g.stop()
+    run(main())
+
+
+def test_file_events_do_not_displace_newer_observations_on_restore(tmp_path):
+    """이월한 file 이벤트는 원래 자리를 지킨다: 버퍼 상한(max_events)에서 밀려난 file 이벤트가 다음 복원에서 새 관측을 밀어내지 않는다."""
+    old = _write_old_session(tmp_path, "hk-20231114-200000-1", hours_ago=1.0, script="cus", events=0)
+    for i in range(1, 5):
+        _add_file_event(old, script="cus", seq=i, name=f"d{i}.bin")
+    write_script(tmp_path, "cus", mode="custom", platforms="android")
+
+    async def main() -> None:
+        steps = [("message", "cus", evidence("cus", api=f"Live.n{i}"), None, 0.1 * i) for i in range(1, 7)]
+        h = await Harness(tmp_path, steps, cfg={"max_events": 6}).start(2.0)
+        await h.carried()
+        assert [e.api for e in h.svc.events(["cus"])] == [f"Live.n{i}" for i in range(1, 7)]
+        await h.stop()
+        g = Harness(tmp_path, [], cfg={"max_events": 6})
+        g.vt.clock.advance(600)
+        await g.start(1.0)
+        assert [e.api for e in g.svc.events(["cus"])] == [f"Live.n{i}" for i in range(1, 7)]
+        await g.stop()
+    run(main())
+
+
+@pytest.mark.parametrize("action", ["stop", "restart"])
+def test_large_text_file_and_its_event_line_stay_in_the_receiving_session(tmp_path, monkeypatch, action):
+    """큰 텍스트 파일을 마스킹하는 동안 서비스가 종료되거나 hooks restart 로 세션이 바뀌어도 파일과 이벤트 줄은 받은 세션에 함께 남는다."""
+    import threading
+    write_script(tmp_path, "cus", mode="custom", platforms="android")
+    entered, release, original = threading.Event(), threading.Event(), P.SessionWriter.save_file
+
+    def save(self, *a, **kw):
+        entered.set()
+        release.wait(5.0)
+        return original(self, *a, **kw)
+    monkeypatch.setattr(P.SessionWriter, "save_file", save)
+    sessions: list[str] = []
+
+    async def main() -> None:
+        h = await Harness(tmp_path, []).start(1.0)
+        sessions.append(h.svc.session_id)
+        h.drv.fire_message(h.drv.scripts["cus"], {"type": "send", "payload": {**_file_message("dump.txt"), "mime": "text/plain"}},
+                           b"x" * (SVC.FILE_MASK_INLINE_BYTES + 1))
+        assert await h.vt.wait_real(entered.is_set)
+        if action == "restart":
+            await h.command("restart")
+            sessions.append(h.svc.session_id)
+        else:
+            await h.stop()
+        release.set()
+        if action == "restart":
+            rows = tmp_path / "evidence" / "hooks" / sessions[0] / "cus.jsonl"
+            assert await h.vt.wait_real(rows.is_file)
+            await h.stop()
+    run(main())
+    row, = [r for r in _session_rows(tmp_path, sessions[0], "cus") if r["kind"] == "file"]
+    assert row["path"].startswith(f"hooks/{sessions[0]}/cus/") and (tmp_path / "evidence" / row["path"]).is_file()
+    if action == "restart":
+        assert sessions[1] != sessions[0] and not (tmp_path / "evidence" / "hooks" / sessions[1] / "cus.jsonl").exists()
+
+
+@pytest.mark.parametrize("stop_early", [False, True])
+def test_file_carry_works_in_batches(tmp_path, monkeypatch, stop_early):
+    """한 묶음(FILE_CARRY_BATCH)보다 많은 파일도 모두 이월된다. 두 번째 묶음 도중에 종료하면 남은 이벤트는 원본 세션의 경로를 유지한다."""
+    import threading
+    count, original = SVC.FILE_CARRY_BATCH * 2 + 5, P.SessionWriter.adopt_files
+    old = _write_old_session(tmp_path, "hk-20231114-200000-1", hours_ago=1.0)
+    paths = [_add_file_event(old, seq=50 + i, name=f"f{i}.bin") for i in range(count)]
+    calls, second, release = [], threading.Event(), threading.Event()
+
+    def adopt(self, events):
+        calls.append(len(events))
+        if stop_early and len(calls) == 2:
+            second.set()
+            release.wait(5.0)
+        return original(self, events)
+    monkeypatch.setattr(P.SessionWriter, "adopt_files", adopt)
+
+    async def main() -> None:
+        h = await Harness(tmp_path, []).start(1.0)
+        if stop_early:
+            assert await h.vt.wait_real(second.is_set)
+        else:
+            await h.carried()
+        await h.stop()
+        release.set()
+        directory = tmp_path / "evidence" / "hooks" / h.svc.session_id
+        buffers = P.BufferSet(1000)
+        P.replay_session(directory, buffers)
+        restored = [e.path for e in buffers.stored() if e.kind == "file"]
+        carried = SVC.FILE_CARRY_BATCH if stop_early else count
+        assert len(restored) == count and restored[carried:] == paths[carried:]
+        assert all(p.startswith(f"hooks/{h.svc.session_id}/") and (tmp_path / "evidence" / p).is_file() for p in restored[:carried])
+        assert P.file_evidence_sessions(directory) == ({old.name} if stop_early else set())
+    run(main())
+
+
+def test_live_events_during_an_import_are_recorded_once(tmp_path, monkeypatch):
+    """hooks import 의 재생 중 도착한 실시간 이벤트는 이미 기록되어 있으므로 이월 대상이 아니다 (다음 복원에서 건수가 두 배가 되지 않는다)."""
+    old = "hk-20231101-100000-1"
+    _write_old_session(tmp_path, old, hours_ago=200, script="cus")
+    write_script(tmp_path, "cus", mode="custom", platforms="android")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, []).start(1.0)
+        loop, original = asyncio.get_running_loop(), SVC.replay_session
+
+        async def live() -> None:
+            h.drv.fire_message(h.drv.scripts["cus"], {"type": "send", "payload": evidence("cus", api="Live.api")}, None)
+
+        def replay(*a, **kw):
+            asyncio.run_coroutine_threadsafe(live(), loop).result(5)
+            return original(*a, **kw)
+        monkeypatch.setattr(SVC, "replay_session", replay)
+        await h.command("import", session=old)
+        await h.stop()
+        rows = _session_rows(tmp_path, h.svc.session_id, "cus")
+        assert sorted(r["api"] for r in rows) == ["Live.api", "Old.api", "Old.api"] and len({r["seq"] for r in rows}) == 3
+    run(main())
+
+
+def test_live_observations_during_an_import_survive_the_next_restore(tmp_path, monkeypatch):
+    """가져오기 재생 중의 실시간 이벤트는 가져온 이벤트보다 앞줄에 기록되지만 seq 는 더 크다. 다음 복원은 줄 순서가 아니라 seq 순서로 최신
+    이벤트를 고르므로 버퍼 상한에서 실시간 관측이 밀려나지 않고, 마지막 판정도 바뀌지 않는다."""
+    old = "hk-20231101-100000-1"
+    directory = _write_old_session(tmp_path, old, hours_ago=200, script="cus", events=6)
+    verdict = P.HookEvent(seq=7, ts=1.0, script="cus", kind="verdict", item="AUTH-01", status="pass", summary="이전 판정")
+    with open(directory / "cus.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(verdict.to_dict(), ensure_ascii=False) + "\n")
+    write_script(tmp_path, "cus", mode="custom", platforms="android", items="AUTH-01")
+
+    def seen(svc) -> list[str]:
+        return [e.summary or e.args[0] for e in svc.events(["cus"])]
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [], cfg={"max_events": 5}).start(1.0)
+        loop, original = asyncio.get_running_loop(), P.BufferSet.add
+
+        async def live() -> None:
+            for payload in (evidence("cus", api="Live.api", args=("live",)),
+                            {"schema": P.SCHEMA, "kind": "verdict", "script": "cus", "seq": 1, "ts": 1, "tid": 1, "item": "AUTH-01", "status": "fail", "summary": "새 판정"}):
+                h.drv.fire_message(h.drv.scripts["cus"], {"type": "send", "payload": payload}, None)
+
+        def add(self, event, **kw):
+            if event.restored and event.summary == "이전 판정":
+                out = original(self, event, **kw)
+                asyncio.run_coroutine_threadsafe(live(), loop).result(5)
+                return out
+            return original(self, event, **kw)
+        monkeypatch.setattr(P.BufferSet, "add", add)
+        await h.command("import", session=old)
+        monkeypatch.setattr(P.BufferSet, "add", original)
+        before = seen(h.svc)
+        assert before[-2:] == ["live", "새 판정"] and len(before) == 5
+        await h.stop()
+        g = Harness(tmp_path, [], cfg={"max_events": 5})
+        g.vt.clock.advance(600)
+        await g.start(1.0)
+        assert seen(g.svc) == before and g.svc.buffers.verdicts[("cus", "AUTH-01")].status == "fail"
+        await g.stop()
+    run(main())
+
+
+def test_live_duplicate_right_after_an_import_replay_keeps_the_event_line(tmp_path, monkeypatch):
+    """재생된 이벤트에 같은 실시간 관측이 곧바로 병합되어 restored 표시가 지워져도 그 이벤트는 현재 세션에 기록된다."""
+    old = "hk-20231101-100000-1"
+    _write_old_session(tmp_path, old, hours_ago=200, script="cus")
+    write_script(tmp_path, "cus", mode="custom", platforms="android")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, []).start(1.0)
+        loop, original = asyncio.get_running_loop(), SVC.replay_session
+
+        async def live() -> None:
+            h.drv.fire_message(h.drv.scripts["cus"], {"type": "send", "payload": evidence("cus", api="Old.api", args=(f"{old}-v1",))}, None)
+
+        def replay(*a, **kw):
+            result = original(*a, **kw)
+            asyncio.run_coroutine_threadsafe(live(), loop).result(5)
+            return result
+        monkeypatch.setattr(SVC, "replay_session", replay)
+        await h.command("import", session=old)
+        await h.stop()
+        rows = [r for r in _session_rows(tmp_path, h.svc.session_id, "cus") if r["kind"] == "evidence"]
+        assert [(r["args"], r["count"]) for r in rows] == [([f"{old}-v1"], 2), ([f"{old}-v2"], 1)]
+    run(main())
+
+
+def test_import_that_only_merges_records_the_new_count(tmp_path):
+    """이미 있는 관측과 같은 이벤트만 가져오면 새 이벤트 줄 없이 evidence_count 줄 1개로 늘어난 건수를 남긴다."""
+    old = "hk-20231101-100000-1"
+    _write_old_session(tmp_path, old, hours_ago=200, script="cus", events=1)
+    write_script(tmp_path, "cus", mode="custom", platforms="android")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [("message", "cus", evidence("cus", api="Old.api", args=(f"{old}-v1",)), None, 0.1)]).start(1.0)
+        await h.command("import", session=old)
+        await h.stop()
+        rows = _session_rows(tmp_path, h.svc.session_id, "cus")
+        assert [(r["kind"], r["count"]) for r in rows] == [("evidence", 1), ("evidence_count", 2)]
+    run(main())
+
+
+def test_app_starting_during_an_import_does_not_double_the_event_lines(tmp_path, monkeypatch):
+    """앱 대기 중 hooks import 가 재생하는 사이 앱이 시작되어 첫 부착이 이벤트를 기록하면, 가져오기는 같은 이벤트를 다시 기록하지 않는다."""
+    old = "hk-20231101-100000-1"
+    _write_old_session(tmp_path, old, hours_ago=200, script="cus")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [("apps", None)]).start(1.0)
+        assert h.svc.state == HookState.WAITING
+        loop, original = asyncio.get_running_loop(), SVC.replay_session
+
+        async def first_attach() -> None:
+            h.svc._ensure_session_id(4242)
+
+        def replay(*a, **kw):
+            result = original(*a, **kw)
+            asyncio.run_coroutine_threadsafe(first_attach(), loop).result(5)
+            return result
+        monkeypatch.setattr(SVC, "replay_session", replay)
+        await h.command("import", session=old)
+        await h.stop()
+        assert [r["args"] for r in _session_rows(tmp_path, h.svc.session_id, "cus")] == [[f"{old}-v1"], [f"{old}-v2"]]
+    run(main())
+
+
+def test_restore_candidates_are_kept_per_device(tmp_path):
+    """같은 앱을 다른 기기에서 여러 번 점검해도 현재 기기의 복원 후보는 밀려나지 않는다."""
+    mine = "hk-20231114-100000-1"
+    _write_old_session(tmp_path, mine, hours_ago=10)
+    for i in range(4):
+        _write_old_session(tmp_path, f"hk-20231114-2{i}0000-2", device_id="OTHER", hours_ago=5 - i)
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [], cfg={"keep_sessions": 2}).start(1.0)
+        assert h.svc.restored_from == mine and mine in _session_names(tmp_path)
+        await h.stop()
+    run(main())
+
+
+def test_origin_of_file_evidence_in_a_pinned_session_survives_pruning(tmp_path):
+    """지정 증적으로 보존되는 이전 세션의 file 이벤트가 또 다른 세션의 파일을 가리키면 그 원본도 보존한다."""
+    from xraygun.models import ItemState
+    origin, pinned = "hk-20231101-000000-1", "hk-20231101-010000-2"
+    path = _add_file_event(_write_old_session(tmp_path, origin, hours_ago=300))
+    _add_file_event(_write_old_session(tmp_path, pinned, hours_ago=299), path)
+    for i in range(3):
+        _write_old_session(tmp_path, f"hk-20231105-0{i}0000-{i + 3}", hours_ago=200 - i)
+    st = ItemState(pinned=[{"kind": "hook", "ref": f"{pinned}:50"}])
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [], cfg={"keep_sessions": 2}, states={"CRYPTO-01": st}).start(1.0)
+        assert len(_session_names(tmp_path)) == 5 and pinned in _session_names(tmp_path) and (tmp_path / "evidence" / path).is_file()
+        await h.stop()
+    run(main())
+
+
+def test_evidence_pinned_before_the_first_attach_keeps_its_session(tmp_path):
+    """앱이 꺼진 채 복원된 이벤트를 지정하면(대시보드는 ':<seq>' 를 보낸다) 원본 세션의 참조로 바뀌어, 나중 시작에서도 같은 이벤트를 가리키고
+    그 세션은 개수를 넘겨도 정리되지 않는다."""
+    from xraygun.models import ItemState
+    old = "hk-20231114-200000-1"
+    _write_old_session(tmp_path, old, hours_ago=1.0)
+    write_script(tmp_path, "cus", mode="custom", platforms="android")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [("apps", None)]).start(1.0)
+        assert h.svc.state == HookState.WAITING and h.svc.session_id is None
+        ev = h.svc.events()[-1]
+        ref = h.svc.event_ref(f":{ev.seq}")
+        assert ref.startswith(f"{old}:") and h.svc.event(ref).args == ev.args == [f"{old}-v2"]
+        assert h.svc.event_ref(":999") == ":999" and h.svc.event_ref(ref) == ref and h.svc.event_ref("x") == "x"
+        await h.stop()
+        states = {"AUTH-01": ItemState(pinned=[{"kind": "hook", "ref": ref}])}
+        for n in range(1, 5):
+            steps = [("message", "cus", evidence("cus", api=f"Later.n{n}"), None, 0.1)]
+            g = Harness(tmp_path, steps, cfg={"keep_sessions": 1}, states=states)
+            g.vt.clock.advance(n * 40 * 3600)
+            await g.start(1.0)
+            assert g.svc.event(ref).args == [f"{old}-v2"] and g.svc.event_ref("1") == f"{g.svc.session_id}:1"
+            await g.stop()
+        assert old in _session_names(tmp_path) and len(_session_names(tmp_path)) <= 3
+    run(main())
+
+
+@pytest.mark.parametrize("link", ["restored_from", "file"])
+def test_origins_of_a_session_kept_only_as_an_origin_survive_pruning(tmp_path, link):
+    """다른 세션의 원본이라서 남긴 세션의 file 이벤트가 또 다른 세션의 파일을 가리키면 그 세션도 보존한다."""
+    origin, middle, newest = "hk-20231101-000000-1", "hk-20231102-000000-2", "hk-20231105-000000-9"
+    dirs = {sid: _write_old_session(tmp_path, sid, hours_ago=hours) for sid, hours in ((origin, 300), (middle, 280), (newest, 200))}
+    path = _add_file_event(dirs[origin])
+    _add_file_event(dirs[middle], path)
+    if link == "file":
+        _add_file_event(dirs[newest], _add_file_event(dirs[middle], seq=60, name="other.bin"))
+    else:
+        info = json.loads((dirs[newest] / "session.json").read_text(encoding="utf-8"))
+        (dirs[newest] / "session.json").write_text(json.dumps({**info, "restored_from": middle}), encoding="utf-8")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [], cfg={"keep_sessions": 1}).start(1.0)
+        assert _session_names(tmp_path) == {origin, middle, newest, h.svc.session_id} and (tmp_path / "evidence" / path).is_file()
+        await h.stop()
+    run(main())
+
+
+def test_damaged_state_file_protects_the_sessions_of_that_time(tmp_path):
+    """엔진이 해석하지 못한 상태 파일(.bak)이 있으면 무엇이 참조되었는지 알 수 없으므로 그때까지 시작한 세션은 남기고, 그 뒤의 세션만
+    정리한다. .bak 을 지우면 다시 개수대로 정리한다."""
+    import os
+    sids = [f"hk-20231101-00{i:02d}00-{i}" for i in range(6)]
+    for i, sid in enumerate(sids):
+        _write_old_session(tmp_path, sid, hours_ago=100 + i, events=1)
+    backup = tmp_path / "state.json.bak"
+    backup.write_bytes(b"")
+    os.utime(backup, (1_700_000_000 - 103.5 * 3600,) * 2)
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [], cfg={"keep_sessions": 1}, states={}).start(1.0)
+        assert _session_names(tmp_path) == {sids[0], sids[4], sids[5], h.svc.session_id}
+        await h.stop()
+        backup.unlink()
+        g = Harness(tmp_path, [], cfg={"keep_sessions": 1})
+        g.vt.clock.advance(600)
+        await g.start(1.0)
+        assert _session_names(tmp_path) == {h.svc.session_id, g.svc.session_id}
+        await g.stop()
+    run(main())
+
+
+@pytest.mark.parametrize("damage", ["directory", "empty", "truncated", "no-items", "jsonl"])
+def test_pruning_is_skipped_when_references_cannot_be_read(tmp_path, monkeypatch, damage):
+    """상태 파일이나 남는 세션의 jsonl 을 읽지 못해 보존할 세션을 정할 수 없으면 아무 세션도 지우지 않고 경고만 남긴다. 서비스는 계속 부착한다."""
+    sids = [f"hk-20231101-00{i:02d}00-{i}" for i in range(6)]
+    dirs = [_write_old_session(tmp_path, sid, hours_ago=100 + i, events=1) for i, sid in enumerate(sids)]
+    state = tmp_path / "state.json"
+    if damage == "directory":
+        state.mkdir()
+    elif damage == "jsonl":
+        _add_file_event(dirs[5])
+        (dirs[0] / "unreadable.jsonl").mkdir()
+    else:
+        state.write_text({"empty": "", "truncated": '{"items": {"CRYPTO-01": {"pin', "no-items": "[]"}[damage], encoding="utf-8")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [], cfg={"keep_sessions": 2}).start(1.0)
+        assert h.svc.state == HookState.ATTACHED and _session_names(tmp_path) == {*sids, h.svc.session_id}
+        assert [m for m in h.logs("warn") if m.startswith("후킹 세션 정리 오류: ") and m.endswith(" → 이번 시작은 정리 생략")]
+        assert_wording(h.logs())
+        await h.stop()
+    run(main())
+
+
+def test_malformed_session_files_do_not_stop_the_service_or_pruning(tmp_path):
+    """시작 시각이 범위를 벗어난 session.json 이나 지나치게 중첩된 jsonl 줄이 있어도 정리와 부착은 계속된다."""
+    sids = [f"hk-20231114-1{i}0000-{i}" for i in range(4)]
+    dirs = [_write_old_session(tmp_path, sid, hours_ago=10 - i) for i, sid in enumerate(sids)]
+    expired = _write_old_session(tmp_path, "hk-20230901-000000-9", hours_ago=900)
+    _add_file_event(expired)
+    info = json.loads((dirs[0] / "session.json").read_text(encoding="utf-8"))
+    (dirs[0] / "session.json").write_text(json.dumps({**info, "started": "0001-01-01T00:00:00"}), encoding="utf-8")
+    with open(dirs[3] / "my_custom.jsonl", "a", encoding="utf-8") as f:
+        f.write('{"kind": "file", "path": ' + "[" * 200_000 + "]" * 200_000 + "}\n")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [], cfg={"keep_sessions": 1}).start(1.0)
+        assert h.svc.state == HookState.ATTACHED and not h.task.done()
+        assert _session_names(tmp_path) == {*sids[1:], h.svc.session_id} and not [m for m in h.logs() if "정리 오류" in m]
+        await h.stop()
     run(main())
 
 

@@ -1226,6 +1226,7 @@ def test_engine_without_services_keeps_previous_shape_and_bridge_defaults():
     bridge = eng._bridge
     assert isinstance(bridge, EngineBridge) and bridge.loop is None and bridge.target is eng.target and bridge.platform == "android"
     assert bridge.evidence_dir == eng.target.evidence_dir and bridge.items is eng.items and bridge.device_connected is True
+    assert bridge.state_path is eng.state_path
     assert isinstance(bridge.states, MappingProxyType) and bridge.states["C-01"] is eng.states["C-01"]
     with pytest.raises(TypeError):
         bridge.states["C-01"] = ItemState()                                   # 읽기 전용 뷰
@@ -1639,7 +1640,7 @@ def test_pin_evidence_add_update_remove_limit_and_persistence(tmp_path):
         first = ([dict(p) for p in st.pinned], dict(st.history[-1]), item_events)
         eng.pin_evidence("H-01", "flow", flow.id, note="갱신 비고")                 # 같은 참조 → 중복 없이 비고 갱신
         eng.pin_evidence("H-01", "hook", f"{hooks.session_id}:{event.seq}")
-        eng.pin_evidence("H-01", "hook", str(event.seq), note="seq 만")
+        eng.pin_evidence("H-01", "hook", str(event.seq), note="seq 만")              # 세션 생략 → 현재 세션의 같은 이벤트
         second = [dict(p) for p in eng.states["H-01"].pinned]
         payload = eng.item_payload("H-01")["state"]["pinned"]
         errors = {}
@@ -1683,7 +1684,7 @@ def test_pin_evidence_add_update_remove_limit_and_persistence(tmp_path):
     assert pins[0]["label"] == "GET https://api.demo.test/v1/profile → 200" and pins[0]["ts"]
     assert history["kind"] == "pin" and history["by"] == "manual" and history["note"] == f"증적 지정: flow {flow.id}"
     assert item_events and item_events[-1]["item"]["state"]["pinned"][0]["ref"] == flow.id        # item 이벤트 발행
-    assert [p["note"] for p in second] == ["갱신 비고", "", "seq 만"] and [p["kind"] for p in second] == ["flow", "hook", "hook"]
+    assert [p["note"] for p in second] == ["갱신 비고", "seq 만"] and [p["kind"] for p in second] == ["flow", "hook"]
     assert second[1]["label"] == "[crypto_params_android] javax.crypto.Cipher.getInstance(AES) → Cipher(AES/ECB/PKCS5Padding)"
     assert second[1]["ref"] == f"{hooks.session_id}:{event.seq}" and payload == second
     assert errors == {
@@ -1700,6 +1701,21 @@ def test_pin_evidence_add_update_remove_limit_and_persistence(tmp_path):
     assert len(saved) == PINNED_LIMIT - 1 and saved == [p for p in restored]              # save_state → load_state 왕복
     assert any(l["msg"].startswith("H-01 후킹 항목: 증적 지정 ") and l["category"] == "flow" and l["item"] == "H-01" for l in logs)
     assert any("증적 해제" in l["msg"] for l in logs) and all("!" not in l["msg"] for l in logs)
+
+
+def test_hook_pins_are_stored_with_their_session():
+    """세션을 생략한 후킹 참조는 세션을 붙여 저장하고, 세션 없이 저장된 이전 지정도 해제할 수 있다."""
+    hooks, traffic = _fakes()
+    eng = Engine(_service_items(), Target(platform="android", device="demo"), hooks=hooks, traffic=traffic, run_on_start=False)
+    seq = hooks.events_list[0].seq
+    full = f"{hooks.session_id}:{seq}"
+    for ref in (f":{seq}", str(seq), full):
+        assert [p["ref"] for p in eng.pin_evidence("H-01", "hook", ref).pinned] == [full]
+    assert eng.pin_evidence("H-01", "hook", f":{seq}", action="unpin").pinned == []
+    eng.states["H-01"].pinned = [{"kind": "hook", "ref": f":{seq}", "label": "x", "note": "", "ts": "t", "by": "manual"}]
+    eng.pin_evidence("H-01", "hook", full)
+    assert [p["ref"] for p in eng.states["H-01"].pinned] == [f":{seq}", full]
+    assert [p["ref"] for p in eng.pin_evidence("H-01", "hook", f":{seq}", action="unpin").pinned] == [full]
 
 
 def test_pin_evidence_without_services_rejects_unverifiable_refs():

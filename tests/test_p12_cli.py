@@ -1293,6 +1293,27 @@ def test_hooks_run_without_attach_prints_the_reason_instead_of_an_empty_table(tm
     assert "오류: " in err and ("부착 실패" in err or "스크립트 적용 미완료" in err) and _clean(out + err)
 
 
+def test_hooks_run_keeps_sessions_the_saved_state_refers_to(tmp_path, capsys):
+    """서버 없이 실행하는 hooks run 도 상태 파일의 지정 증적·고정 판정이 참조하는 세션은 keep_sessions 밖이어도 지우지 않는다."""
+    hooks = tmp_path / "evidence" / "hooks"
+    for i in range(5):
+        (hooks / f"hk-20250101-00000{i}-{i}").mkdir(parents=True)
+        (hooks / f"hk-20250101-00000{i}-{i}" / "session.json").write_text(json.dumps({"package": "com.x", "started": f"2025-01-01T00:00:0{i}+00:00"}), encoding="utf-8")
+    proj = write_project(tmp_path, device="demo", hooks={"enabled": True, "builtin": "none", "keep_sessions": 1})
+    proj.write_text(proj.read_text(encoding="utf-8").replace("state_file: null", "state_file: state.json"), encoding="utf-8")
+    (tmp_path / "state.json").write_text(json.dumps({"items": {"CRYPTO-01": {"pinned": [{"kind": "hook", "ref": "hk-20250101-000001-1:3"}]}}}), encoding="utf-8")
+    main(["hooks", "run", "-p", str(proj), "--duration", "0.1"])
+    out = capsys.readouterr().out
+    assert "오래된 후킹 세션 정리: 3개 (최신 1개 유지, 증적·복원 참조 세션 1개 보존)" in out
+    assert {d.name for d in hooks.iterdir() if d.name.startswith("hk-2025")} == {"hk-20250101-000004-4", "hk-20250101-000001-1"}
+    # 상태 파일이 손상되면 무엇을 참조하는지 알 수 없으므로 지우지 않는다
+    (tmp_path / "state.json").write_text('{"items": {"CRYPTO-01": {"pinned": [', encoding="utf-8")
+    main(["hooks", "run", "-p", str(proj), "--duration", "0.1"])
+    out = capsys.readouterr().out
+    assert "후킹 세션 정리 오류: JSONDecodeError" in out and "이번 시작은 정리 생략" in out
+    assert {d.name for d in hooks.iterdir() if d.name.startswith("hk-2025")} == {"hk-20250101-000004-4", "hk-20250101-000001-1"}
+
+
 def test_frida_probe_error_is_rendered_in_korean():
     """U21: doctor 의 frida-server 행은 frida 예외 원문 대신 service.diagnose 의 한국어 진단을 적는다."""
     assert cli._frida_probe_error_ko("InvalidArgumentError: device not found", "ZZZNOSUCH") == \

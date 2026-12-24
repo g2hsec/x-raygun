@@ -588,7 +588,7 @@ xraygun init -o bank-app.yaml --name "모바일 뱅킹 앱 진단"
 | `hooks.wait_for_app` | `true` | bool | attach 모드에서 앱 미실행 시 `앱 대기` 상태로 3초마다 무제한 재확인. false 면 `attach_timeout` 뒤 백오프 |
 | `hooks.load_budget` | `120` | 30–900 | 초기 순차 스크립트 적용 총 예산(초). 초과분은 `부착됨` 상태에서 백그라운드로 계속 |
 | `hooks.restore_hours` | `24` | 0–720 | 서비스 시작 시 같은 패키지·기기의 최근 세션(`hooks/<세션>/*.jsonl`)을 이 시간 안이면 버퍼에 복원 (0 이면 비활성) |
-| `hooks.keep_sessions` | `20` | 1–1000 | 서비스 시작 시 남길 후킹 세션 디렉터리(`hooks/<세션>/`) 수. 초과분은 오래된 순으로 삭제하되 항목에 지정한 후킹 증적(pinned)이 가리키는 세션과 남는 세션의 복원·병합 사슬(`restored_from`, `merged_sessions`) 세션은 개수와 무관하게 보존 |
+| `hooks.keep_sessions` | `20` | 1–1000 | 서비스 시작 시 남길 후킹 세션 디렉터리(`hooks/<세션>/`) 수. 초과분은 오래된 순으로 삭제. 개수와 무관하게 보존하는 세션: 상태 파일이 참조하는 세션(지정 증적, 현재 점검 결과), 앱·기기별 복원 후보(`hooks.restore_hours` 안의 최신 3개), 최신 세션의 직전 복원 원본, 남는 세션의 파일 증적이 아직 가리키는 원본 세션. 이전 세션의 관측(스크립트별 최신 `hooks.max_events`건)과 그 파일 증적은 복원 때 새 세션으로 이월되어 원본 삭제 뒤에도 유지되고, 그보다 오래된 이벤트는 원본 세션과 함께 삭제. 하드 링크를 지원하지 않는 파일 시스템에서는 파일 증적을 세션당 256 MiB 까지 복사하고, 넘는 파일의 원본 세션은 그 이벤트가 버퍼(`hooks.max_events`)에서 밀려날 때까지 보존. 상태 파일이 손상되어 `.bak` 이 만들어지면 그때까지 시작한 세션은 `.bak` 을 지울 때까지 모두 보존 |
 
 `traffic:` — 프록시 트래픽 수집·분석 (`TrafficConfig`; `traffic.ingest_token` 은 환경 변수 `XRAYGUN_INGEST_TOKEN` 이 우선)
 
@@ -627,8 +627,8 @@ xraygun init -o bank-app.yaml --name "모바일 뱅킹 앱 진단"
 | 경로 | 내용 |
 |---|---|
 | `screenshots/`, `ipa/<이름>/`, `artifact.json` | 스크린샷(`keep` 개 보관), IPA 추출본, `xraygun pull` 의 아티팩트 기록 |
-| `hooks/<세션 id>/session.json` | 후킹 세션 기록(schema `xraygun.hooks/1`: 패키지, 기기, 시작 시각, 부착 시간, 시각 차이, 복원 출처, 재부착 이력, 상태 전이). 세션 id `hk-<YYYYmmdd-HHMMSS>-<pid>`, 최신 `hooks.keep_sessions`개(기본 20) 세션만 보관(지정 증적·복원 사슬 세션은 제외) |
-| `hooks/<세션 id>/<스크립트>.jsonl`, `<스크립트>.log` | 마스킹된 후킹 이벤트(1줄 1건; 중복 병합 건수는 100회 단위마다 즉시, 그 사이 변화는 10초 주기와 세션 종료 시 `evidence_count` 줄로 기록)와 스크립트 로그 |
+| `hooks/<세션 id>/session.json` | 후킹 세션 기록(schema `xraygun.hooks/1`: 패키지, 기기, 시작 시각, 부착 시간, 시각 차이, 복원 출처, 재부착 이력, 상태 전이). 세션 id `hk-<YYYYmmdd-HHMMSS>-<pid>`, 최신 `hooks.keep_sessions`개(기본 20) 세션 보관(예외는 위 표의 `hooks.keep_sessions`) |
+| `hooks/<세션 id>/<스크립트>.jsonl`, `<스크립트>.log` | 마스킹된 후킹 이벤트(1줄 1건; 중복 병합 건수는 100회 단위마다 즉시, 그 사이 변화는 10초 주기와 세션 종료 시 `evidence_count` 줄로 기록; 이전 세션에서 이월한 파일의 새 경로는 `evidence_path` 줄)와 스크립트 로그 |
 | `hooks/<세션 id>/<스크립트>/<seq:06d>_<파일명>`, `crash_<ts>.txt` | 스크립트의 파일 증적(HTML·JS·SVG 류 이름에는 `.txt` 추가), 크래시 보고(1 MiB 이하) |
 | `hooks/lint-cache.json` | 스크립트 sha256 별 검증 결과 캐시 |
 | `flows/flows.jsonl`, `flows.<n>.jsonl` | 마스킹된 플로우(schema `xraygun.flows/1`, 256 MB 회전, 5세대) |
@@ -2387,7 +2387,7 @@ ca_trust=user … / ca_trust=system … → 결론`; Markdown 은 같은 행을 
 
 ```bash
 . .venv/bin/activate
-pytest -q -p no:cacheprovider        # 기기·네트워크 없이 DemoAdb/DemoIos·FakeAdb/StubIos·DemoFrida/FakeFridaDriver·DemoTraffic·가짜 idevice* 스크립트·임시 디렉터리로 실행 (3,392개 테스트, 전체 실행 약 5분)
+pytest -q -p no:cacheprovider        # 기기·네트워크 없이 DemoAdb/DemoIos·FakeAdb/StubIos·DemoFrida/FakeFridaDriver·DemoTraffic·가짜 idevice* 스크립트·임시 디렉터리로 실행 (3,444개 테스트, 전체 실행 약 5분)
 python3.10 -m venv .venv310 && .venv310/bin/pip install -e '.[dev]' && .venv310/bin/python -m pytest -q -p no:cacheprovider   # 지원 하한 버전 회귀 확인 (3.11 도 같은 방식, frida·mitmproxy 가 없는 환경은 해당 시험 skip)
 XRAYGUN_MITM_PYTHON=/path/to/mitm-venv/bin/python pytest -q -p no:cacheprovider tests/test_proxy_addon.py tests/test_flows_parsers.py  # 별도 venv 의 mitmproxy 로 애드온 자체 시험·mitmdump 재생·.mitm 가져오기까지 실행 (변수 없으면 해당 케이스 skip)
 pytest -q -p no:cacheprovider tests/test_contrib_burp.py              # Burp 전송 확장: 수집 계약·애드온 동일성·상수 동기화, gradle·java 가 있으면 빌드·JUnit·실제 수집 서버 전송 (없으면 해당 시험 skip)

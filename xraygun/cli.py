@@ -2386,6 +2386,7 @@ class _CliBridge:
     def __init__(self, cfg: ProjectConfig, checklist: Checklist, io: IO, *, quiet: bool = False) -> None:
         self.target = cfg.target
         self.evidence_dir = _evidence_dir(cfg)
+        self.state_path = cfg.state_path            # 오래된 세션 정리 때 항목이 참조하는 세션을 보존한다
         self.platform = cfg.target.platform
         self.items = checklist.by_id()
         self.device_connected = True

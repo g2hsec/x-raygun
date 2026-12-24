@@ -65,7 +65,7 @@ hooks:
   runtime: default                # GumJS 런타임: default | qjs | v8 (v8 은 기기 frida-server 빌드가 지원할 때만)
   remote:                         # 원격 frida-server 주소 host:port (비우면 target.device 의 USB 기기: adb 서버 또는 usbmuxd 경유)
   version_policy: warn            # 호스트 frida 와 기기 frida-server 버전 비교: strict(불일치 시 오류) | warn(경고) | ignore
-  keep_sessions: 20               # 서비스 시작 시 남길 후킹 세션 디렉터리 수 (1–1000). 초과분은 오래된 순으로 삭제, 항목에 지정한 증적·복원 사슬 세션은 보존
+  keep_sessions: 20               # 서비스 시작 시 남길 후킹 세션 디렉터리 수 (1–1000). 초과분은 오래된 순으로 삭제, 항목이 참조하는 증적·복원에 쓰는 세션은 보존
   params: {{}}                      # 스크립트별 파라미터 덮어쓰기 {{스크립트 이름: {{키: 값}}}}
 
 traffic:
@@ -385,7 +385,7 @@ class HooksConfig:
     wait_for_app: bool = True          # attach 모드: 앱 미실행 시 waiting 상태로 3초 주기 재확인
     load_budget: int = 120             # 초기 순차 로드 총 예산(초) 30 이상 900 이하
     restore_hours: int = 24            # 이전 세션 관측 복원 허용 시간 0 이상 720 이하 (0 이면 비활성)
-    keep_sessions: int = 20            # 서비스 시작 시 남길 후킹 세션 디렉터리 수 1 이상 1000 이하 (지정 증적·복원 사슬 세션은 개수 외 보존)
+    keep_sessions: int = 20            # 서비스 시작 시 남길 후킹 세션 디렉터리 수 1 이상 1000 이하 (항목이 참조하는 증적·복원에 쓰는 세션은 개수 외 보존)
 
     def to_dict(self) -> dict[str, Any]:
         """설정 출력용 사전 (doctor --json). remote_token 은 '설정됨 (N자)', params 의 pii_markers 는 <marker:k> 자리표시자,

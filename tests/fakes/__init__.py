@@ -428,6 +428,11 @@ class FakeHooksService:
                and (kinds is None or e.kind in kinds) and (items is None or any(i in e.items or i == e.item for i in items))]
         return out[:limit]
 
+    def event_ref(self, ref: str) -> str:
+        """세션을 생략한 참조에 현재 세션을 붙인다."""
+        session, _, seq = str(ref).rpartition(":")
+        return f"{self.session_id}:{seq}" if not session and seq.isdigit() and self.session_id else str(ref)
+
     def event(self, ref: str) -> HookEvent | None:
         """'<세션>:<seq>' 또는 '<seq>' 로 이벤트 조회 (버퍼·판정 포함)."""
         text = str(ref)

@@ -417,6 +417,10 @@ class EngineBridge:
         return self._engine.target.evidence_dir
 
     @property
+    def state_path(self) -> Path | None:
+        return self._engine.state_path
+
+    @property
     def platform(self) -> str:
         return self._engine.target.platform
 
@@ -930,6 +934,7 @@ class Engine:
     # ------------------------------------------------------------------ manual evidence pins
     def pin_evidence(self, item_id: str, kind: str, ref: str, note: str | None = None, action: str = "pin") -> ItemState:
         """점검자가 플로우(kind=flow, ref=플로우 id) 또는 후킹 이벤트(kind=hook, ref=<세션>:<seq>)를 항목 증적으로 지정·해제한다.
+        세션을 생략한 후킹 참조는 세션을 붙여 저장한다 (HookService.event_ref).
 
         동기 메서드(루프 스레드): 항목 이벤트 발행은 루프에 예약하고 상태 파일은 즉시 저장한다. 라벨은 지정 시점의 서비스 데이터로
         만든다(이미 마스킹된 값). 오류: 알 수 없는 항목·종류·action 과 상한 초과는 ValueError, 서비스가 모르는 참조와 지정되지 않은
@@ -946,7 +951,12 @@ class Engine:
             raise ValueError("증적 참조 없음 → 플로우 id 또는 후킹 이벤트 참조(<세션>:<seq>) 지정")
         st = self.states[item_id]
         item = self.items[item_id]
-        existing = next((p for p in st.pinned if p.get("kind") == kind and p.get("ref") == ref_text), None)
+        label = self._pin_label(kind, ref_text) if action == "pin" else ""
+        event_ref = getattr(self.hooks, "event_ref", None) if kind == "hook" else None
+        full_ref = event_ref(ref_text) if callable(event_ref) else ref_text
+        refs = (full_ref,) if action == "pin" else (ref_text, full_ref)          # 세션 없이 저장된 이전 지정도 해제 가능
+        existing = next((p for ref in refs for p in st.pinned if p.get("kind") == kind and p.get("ref") == ref), None)
+        ref_text = str(existing["ref"]) if existing is not None else full_ref
         if action == "unpin":
             if existing is None:
                 raise KeyError(f"알 수 없는 증적 참조: {ref_text}")
@@ -954,7 +964,6 @@ class Engine:
             label = str(existing.get("label") or ref_text)
             verb = "증적 해제"
         else:
-            label = self._pin_label(kind, ref_text)
             if existing is not None:
                 existing["label"] = label
                 existing["note"] = str(note or existing.get("note") or "")

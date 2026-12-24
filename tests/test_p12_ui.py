@@ -824,7 +824,7 @@ def test_pinned_open_fetches_the_event_or_explains_its_absence():
     """D13: 수동 지정 증적의 '열기' 는 링에 없는 후킹 이벤트를 서버에서 조회하고, 없으면 사유를 알린다."""
     fetch = fn_body(JS, "fetchHookEvent")
     assert "/api/hooks/events?since=${seq - 1}&limit=1" in fetch and "Number(e.seq) === seq" in fetch
-    assert "session !== state.hooks.session_id) return null" in fetch and "state.hookEvents.splice(at, 0, ev)" in fetch
+    assert "if (session && session !== current) return null;" in fetch and "state.hookEvents.splice(at, 0, ev)" in fetch
     opened = fn_body(JS, "openPinnedTarget")
     assert "if (!ev) ev = await fetchHookEvent(ref);" in opened and "현재 버퍼에 없음 (세션 종료 또는 버퍼 정리)" in opened
     assert "setDetailMsg(msg, 'warn')" in opened and "appendLocalLog(msg, 'warn')" in opened and "state.hookSelected = ref;" in opened
