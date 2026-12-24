@@ -1,0 +1,122 @@
+{
+  "schema": "xraygun.flow/1",
+  "event": "response",
+  "session": "auto",
+  "source": {
+    "tool": "burp",
+    "version": "Burp Suite Professional 2025.12"
+  },
+  "flow_id": "00000000-0000-4000-8000-000000000014",
+  "flow_type": "http",
+  "live": true,
+  "is_replay": null,
+  "marked": "",
+  "comment": "",
+  "metadata": {
+    "burp_message_id": "14",
+    "burp_listener": "127.0.0.1:8080"
+  },
+  "timestamp_created": 1763450014.1,
+  "client": {
+    "id": null,
+    "peername": [
+      "127.0.0.1",
+      null
+    ],
+    "sockname": [
+      "127.0.0.1",
+      8080
+    ],
+    "transport": "tcp",
+    "tls": true,
+    "tls_established": true,
+    "tls_version": null,
+    "cipher": null,
+    "sni": null,
+    "alpn": null,
+    "timestamp_start": null,
+    "timestamp_tls_setup": null,
+    "timestamp_end": null,
+    "error": null,
+    "port": null
+  },
+  "server": {
+    "id": null,
+    "peername": [
+      "203.0.113.10",
+      443
+    ],
+    "sockname": null,
+    "transport": "tcp",
+    "tls": true,
+    "tls_established": true,
+    "tls_version": null,
+    "cipher": null,
+    "sni": null,
+    "alpn": null,
+    "timestamp_start": null,
+    "timestamp_tls_setup": null,
+    "timestamp_end": null,
+    "error": null,
+    "address": [
+      "api.example.test",
+      443
+    ]
+  },
+  "request": {
+    "method": "GET",
+    "scheme": "https",
+    "host": "api.example.test",
+    "pretty_host": "api.example.test",
+    "host_header": "api.example.test",
+    "port": 443,
+    "path": "/v1/dump",
+    "url": "https://api.example.test/v1/dump",
+    "pretty_url": "https://api.example.test/v1/dump",
+    "http_version": "HTTP/1.1",
+    "headers": [
+      [
+        "Host",
+        "api.example.test"
+      ]
+    ],
+    "query": [],
+    "timestamp_start": 1763450014.1,
+    "timestamp_end": 1763450014.15,
+    "body": {
+      "present": false,
+      "streamed": false,
+      "size": 0
+    }
+  },
+  "response": {
+    "status_code": 200,
+    "reason": "OK",
+    "http_version": "HTTP/1.1",
+    "headers": [
+      [
+        "Content-Type",
+        "text/plain"
+      ]
+    ],
+    "timestamp_start": 1763450014.3,
+    "timestamp_end": 1763450014.32,
+    "body": {
+      "present": true,
+      "size": 6000000,
+      "decoded": true,
+      "sha256": "13aea1ab9376fa5ea3ac0d9f3193f2f416e955fb1841a44f59667e7e7222b403",
+      "content_type": "text/plain",
+      "truncated": true,
+      "encoding": "utf-8",
+      "text": "xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-xraygun-"
+    }
+  },
+  "error": null,
+  "websocket": null,
+  "derived": {
+    "mask_mode": "full",
+    "jwt": [],
+    "token_params": []
+  }
+}

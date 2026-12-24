@@ -1,0 +1,12 @@
+{
+  "schema": "xraygun.bridges/1",
+  "source": "frida-tools 14.13.1",
+  "licence": "LGPL-2.0-or-later WITH WxWindows-exception-3.1",
+  "licence_file": "COPYING",
+  "frida": "17.26.2",
+  "files": {
+    "java.js": {"sha256": "b3e38898cfb44f0ceab6d6b6e03ac94620bcff3c7dfef73b0953bbc95ac0e4ee", "package": "frida-java-bridge", "version": "7.0.13", "global": "Java"},
+    "objc.js": {"sha256": "298b2dd83ffe4646d5e23850ad27bfe4461c9d07fd9ac245057cd03ef654c20a", "package": "frida-objc-bridge", "version": "8.0.6", "global": "ObjC"},
+    "swift.js": {"sha256": "61bef509c8cc33b28667c116ac6d9faca7ca1f1e368b42de26e47c20a0377414", "package": "frida-swift-bridge", "version": null, "global": "Swift"}
+  }
+}

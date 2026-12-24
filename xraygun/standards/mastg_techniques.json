@@ -1,0 +1,1016 @@
+[
+ {
+  "id": "MASTG-TECH-0001",
+  "title": "Accessing the Device Shell",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0001.md"
+ },
+ {
+  "id": "MASTG-TECH-0002",
+  "title": "Host-Device Data Transfer",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0002.md"
+ },
+ {
+  "id": "MASTG-TECH-0003",
+  "title": "Obtaining and Extracting Apps",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0003.md"
+ },
+ {
+  "id": "MASTG-TECH-0004",
+  "title": "Repackaging Apps",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0004.md"
+ },
+ {
+  "id": "MASTG-TECH-0005",
+  "title": "Installing Apps",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0005.md"
+ },
+ {
+  "id": "MASTG-TECH-0006",
+  "title": "Listing Installed Apps",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0006.md"
+ },
+ {
+  "id": "MASTG-TECH-0007",
+  "title": "Exploring the App Package",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0007.md"
+ },
+ {
+  "id": "MASTG-TECH-0008",
+  "title": "Accessing App Data Directories",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0008.md"
+ },
+ {
+  "id": "MASTG-TECH-0009",
+  "title": "Monitoring System Logs",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0009.md"
+ },
+ {
+  "id": "MASTG-TECH-0010",
+  "title": "Basic Network Monitoring/Sniffing",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0010.md"
+ },
+ {
+  "id": "MASTG-TECH-0011",
+  "title": "Setting Up an Interception Proxy",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0011.md"
+ },
+ {
+  "id": "MASTG-TECH-0012",
+  "title": "Bypassing Certificate Pinning",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0012.md"
+ },
+ {
+  "id": "MASTG-TECH-0013",
+  "title": "Reverse Engineering Android Apps",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0013.md"
+ },
+ {
+  "id": "MASTG-TECH-0014",
+  "title": "Static Analysis on Android",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0014.md"
+ },
+ {
+  "id": "MASTG-TECH-0015",
+  "title": "Dynamic Analysis on Android",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0015.md"
+ },
+ {
+  "id": "MASTG-TECH-0016",
+  "title": "Disassembling Code to Smali",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0016.md"
+ },
+ {
+  "id": "MASTG-TECH-0017",
+  "title": "Decompiling Java Code",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0017.md"
+ },
+ {
+  "id": "MASTG-TECH-0018",
+  "title": "Disassembling Native Code",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0018.md"
+ },
+ {
+  "id": "MASTG-TECH-0019",
+  "title": "Retrieving Strings",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0019.md"
+ },
+ {
+  "id": "MASTG-TECH-0020",
+  "title": "Retrieving Cross References",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0020.md"
+ },
+ {
+  "id": "MASTG-TECH-0021",
+  "title": "Information Gathering - API Usage",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0021.md"
+ },
+ {
+  "id": "MASTG-TECH-0022",
+  "title": "Information Gathering - Network Communication",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0022.md"
+ },
+ {
+  "id": "MASTG-TECH-0023",
+  "title": "Reviewing Decompiled Java Code",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0023.md"
+ },
+ {
+  "id": "MASTG-TECH-0024",
+  "title": "Reviewing Disassembled Native Code",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0024.md"
+ },
+ {
+  "id": "MASTG-TECH-0025",
+  "title": "Automated Static Analysis",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0025.md"
+ },
+ {
+  "id": "MASTG-TECH-0026",
+  "title": "Dynamic Analysis on Non-Rooted Devices",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0026.md"
+ },
+ {
+  "id": "MASTG-TECH-0027",
+  "title": "Get Open Files",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0027.md"
+ },
+ {
+  "id": "MASTG-TECH-0028",
+  "title": "Get Open Connections",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0028.md"
+ },
+ {
+  "id": "MASTG-TECH-0029",
+  "title": "Listing Loaded Native Libraries",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0029.md"
+ },
+ {
+  "id": "MASTG-TECH-0030",
+  "title": "Sandbox Inspection",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0030.md"
+ },
+ {
+  "id": "MASTG-TECH-0031",
+  "title": "Debugging",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0031.md"
+ },
+ {
+  "id": "MASTG-TECH-0032",
+  "title": "Execution Tracing",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0032.md"
+ },
+ {
+  "id": "MASTG-TECH-0033",
+  "title": "Method Tracing",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0033.md"
+ },
+ {
+  "id": "MASTG-TECH-0034",
+  "title": "Native Code Tracing",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0034.md"
+ },
+ {
+  "id": "MASTG-TECH-0035",
+  "title": "JNI Tracing",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0035.md"
+ },
+ {
+  "id": "MASTG-TECH-0036",
+  "title": "Emulation-based Analysis",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0036.md"
+ },
+ {
+  "id": "MASTG-TECH-0037",
+  "title": "Symbolic Execution",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0037.md"
+ },
+ {
+  "id": "MASTG-TECH-0038",
+  "title": "Patching",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0038.md"
+ },
+ {
+  "id": "MASTG-TECH-0039",
+  "title": "Repackaging & Re-Signing",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0039.md"
+ },
+ {
+  "id": "MASTG-TECH-0040",
+  "title": "Waiting for the Debugger",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0040.md"
+ },
+ {
+  "id": "MASTG-TECH-0041",
+  "title": "Library Injection",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0041.md"
+ },
+ {
+  "id": "MASTG-TECH-0042",
+  "title": "Getting Loaded Classes and Methods Dynamically",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0042.md"
+ },
+ {
+  "id": "MASTG-TECH-0043",
+  "title": "Method Hooking",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0043.md"
+ },
+ {
+  "id": "MASTG-TECH-0044",
+  "title": "Process Exploration",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0044.md"
+ },
+ {
+  "id": "MASTG-TECH-0045",
+  "title": "Runtime Reverse Engineering",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0045.md"
+ },
+ {
+  "id": "MASTG-TECH-0100",
+  "title": "Logging Sensitive Data from Network Traffic",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0100.md"
+ },
+ {
+  "id": "MASTG-TECH-0108",
+  "title": "Taint Analysis",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0108.md"
+ },
+ {
+  "id": "MASTG-TECH-0109",
+  "title": "Intercepting Flutter HTTPS Traffic",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0109.md"
+ },
+ {
+  "id": "MASTG-TECH-0115",
+  "title": "Obtaining Compiler-Provided Security Features",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0115.md"
+ },
+ {
+  "id": "MASTG-TECH-0116",
+  "title": "Obtaining Information about the APK Signature",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0116.md"
+ },
+ {
+  "id": "MASTG-TECH-0117",
+  "title": "Obtaining Information from the AndroidManifest",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0117.md"
+ },
+ {
+  "id": "MASTG-TECH-0126",
+  "title": "Obtaining App Permissions",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0126.md"
+ },
+ {
+  "id": "MASTG-TECH-0127",
+  "title": "Inspecting an App's Backup Data",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0127.md"
+ },
+ {
+  "id": "MASTG-TECH-0128",
+  "title": "Performing a Backup and Restore of App Data",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0128.md"
+ },
+ {
+  "id": "MASTG-TECH-0129",
+  "title": "Verifying Android Dependencies at Runtime",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0129.md"
+ },
+ {
+  "id": "MASTG-TECH-0130",
+  "title": "Software Composition Analysis (SCA) of Android Dependencies by Creating a SBOM",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0130.md"
+ },
+ {
+  "id": "MASTG-TECH-0131",
+  "title": "Software Composition Analysis (SCA) of Android Dependencies at Build Time",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0131.md"
+ },
+ {
+  "id": "MASTG-TECH-0140",
+  "title": "Obtaining Debugging Information and Symbols",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0140.md"
+ },
+ {
+  "id": "MASTG-TECH-0141",
+  "title": "Inspecting the Merged AndroidManifest",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0141.md"
+ },
+ {
+  "id": "MASTG-TECH-0142",
+  "title": "Inspecting WebView Storage",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0142.md"
+ },
+ {
+  "id": "MASTG-TECH-0143",
+  "title": "Monitor File System Operations in WebViews",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0143.md"
+ },
+ {
+  "id": "MASTG-TECH-0144",
+  "title": "Bypassing Root Detection",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0144.md"
+ },
+ {
+  "id": "MASTG-TECH-0145",
+  "title": "Working with XAPK Files",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0145.md"
+ },
+ {
+  "id": "MASTG-TECH-0148",
+  "title": "Interacting with Android ContentProviders",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0148.md"
+ },
+ {
+  "id": "MASTG-TECH-0150",
+  "title": "Analyzing the AndroidManifest",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0150.md"
+ },
+ {
+  "id": "MASTG-TECH-0151",
+  "title": "Analyzing the Network Security Configuration",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0151.md"
+ },
+ {
+  "id": "MASTG-TECH-0156",
+  "title": "Reverse Engineering Flutter Applications",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0156.md"
+ },
+ {
+  "id": "MASTG-TECH-0157",
+  "title": "Extracting Bundled Native Libraries",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0157.md"
+ },
+ {
+  "id": "MASTG-TECH-0159",
+  "title": "Verify Usage of File-Based Content Providers",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0159.md"
+ },
+ {
+  "id": "MASTG-TECH-0160",
+  "title": "Enumerating Activities",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0160.md"
+ },
+ {
+  "id": "MASTG-TECH-0161",
+  "title": "Enumerating Services",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0161.md"
+ },
+ {
+  "id": "MASTG-TECH-0162",
+  "title": "Enumerating Broadcast Receivers",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0162.md"
+ },
+ {
+  "id": "MASTG-TECH-0163",
+  "title": "Enumerating Content Providers",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0163.md"
+ },
+ {
+  "id": "MASTG-TECH-0164",
+  "title": "Sniffing Implicit Intents and Broadcasts",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0164.md"
+ },
+ {
+  "id": "MASTG-TECH-0165",
+  "title": "Identifying Compilers, Obfuscators, and Packers in Android Apps",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0165.md"
+ },
+ {
+  "id": "MASTG-TECH-0172",
+  "title": "Listing Deep Links",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0172.md"
+ },
+ {
+  "id": "MASTG-TECH-0173",
+  "title": "Monitoring Deep Link Handlers at Runtime with Frida",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0173.md"
+ },
+ {
+  "id": "MASTG-TECH-0174",
+  "title": "Verifying App Link Website Association",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0174.md"
+ },
+ {
+  "id": "MASTG-TECH-0177",
+  "title": "Inspecting the UI Hierarchy",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0177.md"
+ },
+ {
+  "id": "MASTG-TECH-0178",
+  "title": "Taking Screenshots",
+  "platform": "android",
+  "path": "techniques/android/MASTG-TECH-0178.md"
+ },
+ {
+  "id": "MASTG-TECH-0047",
+  "title": "Reverse Engineering",
+  "platform": "generic",
+  "path": "techniques/generic/MASTG-TECH-0047.md"
+ },
+ {
+  "id": "MASTG-TECH-0048",
+  "title": "Static Analysis",
+  "platform": "generic",
+  "path": "techniques/generic/MASTG-TECH-0048.md"
+ },
+ {
+  "id": "MASTG-TECH-0049",
+  "title": "Dynamic Analysis",
+  "platform": "generic",
+  "path": "techniques/generic/MASTG-TECH-0049.md"
+ },
+ {
+  "id": "MASTG-TECH-0050",
+  "title": "Binary Analysis",
+  "platform": "generic",
+  "path": "techniques/generic/MASTG-TECH-0050.md"
+ },
+ {
+  "id": "MASTG-TECH-0051",
+  "title": "Tampering and Runtime Instrumentation",
+  "platform": "generic",
+  "path": "techniques/generic/MASTG-TECH-0051.md"
+ },
+ {
+  "id": "MASTG-TECH-0071",
+  "title": "Retrieving Strings",
+  "platform": "generic",
+  "path": "techniques/generic/MASTG-TECH-0071.md"
+ },
+ {
+  "id": "MASTG-TECH-0119",
+  "title": "Intercepting HTTP Traffic by Hooking Network APIs at the Application Layer",
+  "platform": "generic",
+  "path": "techniques/generic/MASTG-TECH-0119.md"
+ },
+ {
+  "id": "MASTG-TECH-0120",
+  "title": "Intercepting HTTP Traffic Using an Interception Proxy",
+  "platform": "generic",
+  "path": "techniques/generic/MASTG-TECH-0120.md"
+ },
+ {
+  "id": "MASTG-TECH-0121",
+  "title": "Intercepting Non-HTTP Traffic Using an Interception Proxy",
+  "platform": "generic",
+  "path": "techniques/generic/MASTG-TECH-0121.md"
+ },
+ {
+  "id": "MASTG-TECH-0122",
+  "title": "Passive Eavesdropping",
+  "platform": "generic",
+  "path": "techniques/generic/MASTG-TECH-0122.md"
+ },
+ {
+  "id": "MASTG-TECH-0123",
+  "title": "Achieving a MITM Position via ARP Spoofing",
+  "platform": "generic",
+  "path": "techniques/generic/MASTG-TECH-0123.md"
+ },
+ {
+  "id": "MASTG-TECH-0124",
+  "title": "Achieving a MITM Position Using a Rogue Access Point",
+  "platform": "generic",
+  "path": "techniques/generic/MASTG-TECH-0124.md"
+ },
+ {
+  "id": "MASTG-TECH-0125",
+  "title": "Intercepting Xamarin Traffic",
+  "platform": "generic",
+  "path": "techniques/generic/MASTG-TECH-0125.md"
+ },
+ {
+  "id": "MASTG-TECH-0052",
+  "title": "Accessing the Device Shell",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0052.md"
+ },
+ {
+  "id": "MASTG-TECH-0053",
+  "title": "Host-Device Data Transfer",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0053.md"
+ },
+ {
+  "id": "MASTG-TECH-0054",
+  "title": "Obtaining and Extracting Apps",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0054.md"
+ },
+ {
+  "id": "MASTG-TECH-0055",
+  "title": "Launching a Repackaged App in Debug Mode",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0055.md"
+ },
+ {
+  "id": "MASTG-TECH-0056",
+  "title": "Installing Apps",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0056.md"
+ },
+ {
+  "id": "MASTG-TECH-0057",
+  "title": "Listing Installed Apps",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0057.md"
+ },
+ {
+  "id": "MASTG-TECH-0058",
+  "title": "Exploring the App Package",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0058.md"
+ },
+ {
+  "id": "MASTG-TECH-0059",
+  "title": "Accessing App Data Directories",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0059.md"
+ },
+ {
+  "id": "MASTG-TECH-0060",
+  "title": "Monitoring System Logs",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0060.md"
+ },
+ {
+  "id": "MASTG-TECH-0061",
+  "title": "Dumping KeyChain Data",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0061.md"
+ },
+ {
+  "id": "MASTG-TECH-0062",
+  "title": "Basic Network Monitoring/Sniffing",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0062.md"
+ },
+ {
+  "id": "MASTG-TECH-0063",
+  "title": "Setting up an Interception Proxy",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0063.md"
+ },
+ {
+  "id": "MASTG-TECH-0064",
+  "title": "Bypassing Certificate Pinning",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0064.md"
+ },
+ {
+  "id": "MASTG-TECH-0065",
+  "title": "Reverse Engineering iOS Apps",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0065.md"
+ },
+ {
+  "id": "MASTG-TECH-0066",
+  "title": "Static Analysis on iOS",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0066.md"
+ },
+ {
+  "id": "MASTG-TECH-0067",
+  "title": "Dynamic Analysis on iOS",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0067.md"
+ },
+ {
+  "id": "MASTG-TECH-0068",
+  "title": "Disassembling Native Code",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0068.md"
+ },
+ {
+  "id": "MASTG-TECH-0069",
+  "title": "Decompiling Native Code",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0069.md"
+ },
+ {
+  "id": "MASTG-TECH-0070",
+  "title": "Extracting Information from the Application Binary",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0070.md"
+ },
+ {
+  "id": "MASTG-TECH-0072",
+  "title": "Retrieving Cross References",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0072.md"
+ },
+ {
+  "id": "MASTG-TECH-0073",
+  "title": "Information Gathering - API Usage",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0073.md"
+ },
+ {
+  "id": "MASTG-TECH-0074",
+  "title": "Information Gathering - Network Communication",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0074.md"
+ },
+ {
+  "id": "MASTG-TECH-0075",
+  "title": "Reviewing Decompiled Objective-C and Swift Code",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0075.md"
+ },
+ {
+  "id": "MASTG-TECH-0076",
+  "title": "Reviewing Disassembled Objective-C and Swift Code",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0076.md"
+ },
+ {
+  "id": "MASTG-TECH-0077",
+  "title": "Reviewing Disassembled Native Code",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0077.md"
+ },
+ {
+  "id": "MASTG-TECH-0078",
+  "title": "Automated Static Analysis",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0078.md"
+ },
+ {
+  "id": "MASTG-TECH-0079",
+  "title": "Obtaining a Developer Provisioning Profile",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0079.md"
+ },
+ {
+  "id": "MASTG-TECH-0080",
+  "title": "Get Open Files",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0080.md"
+ },
+ {
+  "id": "MASTG-TECH-0081",
+  "title": "Get Open Connections",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0081.md"
+ },
+ {
+  "id": "MASTG-TECH-0082",
+  "title": "Extracting Bundled Libraries",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0082.md"
+ },
+ {
+  "id": "MASTG-TECH-0083",
+  "title": "TBD",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0083.md"
+ },
+ {
+  "id": "MASTG-TECH-0084",
+  "title": "Debugging",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0084.md"
+ },
+ {
+  "id": "MASTG-TECH-0085",
+  "title": "Execution Tracing",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0085.md"
+ },
+ {
+  "id": "MASTG-TECH-0086",
+  "title": "Method Tracing",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0086.md"
+ },
+ {
+  "id": "MASTG-TECH-0087",
+  "title": "Native Code Tracing",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0087.md"
+ },
+ {
+  "id": "MASTG-TECH-0088",
+  "title": "Emulation-based Analysis",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0088.md"
+ },
+ {
+  "id": "MASTG-TECH-0089",
+  "title": "Symbolic Execution",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0089.md"
+ },
+ {
+  "id": "MASTG-TECH-0090",
+  "title": "Injecting Frida Gadget into an IPA Automatically",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0090.md"
+ },
+ {
+  "id": "MASTG-TECH-0091",
+  "title": "Injecting Libraries into an IPA Manually",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0091.md"
+ },
+ {
+  "id": "MASTG-TECH-0092",
+  "title": "Signing IPA files",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0092.md"
+ },
+ {
+  "id": "MASTG-TECH-0093",
+  "title": "Waiting for the debugger",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0093.md"
+ },
+ {
+  "id": "MASTG-TECH-0094",
+  "title": "Getting Loaded Classes and Methods dynamically",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0094.md"
+ },
+ {
+  "id": "MASTG-TECH-0095",
+  "title": "Method Hooking",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0095.md"
+ },
+ {
+  "id": "MASTG-TECH-0096",
+  "title": "Process Exploration",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0096.md"
+ },
+ {
+  "id": "MASTG-TECH-0097",
+  "title": "Runtime Reverse Engineering",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0097.md"
+ },
+ {
+  "id": "MASTG-TECH-0098",
+  "title": "Patching React Native Apps",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0098.md"
+ },
+ {
+  "id": "MASTG-TECH-0110",
+  "title": "Intercepting Flutter HTTPS Traffic",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0110.md"
+ },
+ {
+  "id": "MASTG-TECH-0111",
+  "title": "Extracting Entitlements from MachO Binaries",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0111.md"
+ },
+ {
+  "id": "MASTG-TECH-0112",
+  "title": "Obtaining the Code Signature Format Version",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0112.md"
+ },
+ {
+  "id": "MASTG-TECH-0113",
+  "title": "Obtaining Debugging Symbols",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0113.md"
+ },
+ {
+  "id": "MASTG-TECH-0114",
+  "title": "Demangling Symbols",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0114.md"
+ },
+ {
+  "id": "MASTG-TECH-0118",
+  "title": "Obtaining Compiler-Provided Security Features",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0118.md"
+ },
+ {
+  "id": "MASTG-TECH-0132",
+  "title": "Software Composition Analysis (SCA) of iOS Dependencies by Creating a SBOM",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0132.md"
+ },
+ {
+  "id": "MASTG-TECH-0133",
+  "title": "Software Composition Analysis (SCA) of iOS Dependencies by Scanning Package Manager Artifacts",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0133.md"
+ },
+ {
+  "id": "MASTG-TECH-0134",
+  "title": "Monitoring the Pasteboard",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0134.md"
+ },
+ {
+  "id": "MASTG-TECH-0135",
+  "title": "Bypassing Biometric Authentication",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0135.md"
+ },
+ {
+  "id": "MASTG-TECH-0136",
+  "title": "Retrieving PrivacyInfo.xcprivacy Files",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0136.md"
+ },
+ {
+  "id": "MASTG-TECH-0137",
+  "title": "Analyzing PrivacyInfo.xcprivacy Files",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0137.md"
+ },
+ {
+  "id": "MASTG-TECH-0138",
+  "title": "Convert Plist Files to JSON",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0138.md"
+ },
+ {
+  "id": "MASTG-TECH-0139",
+  "title": "Attach to WKWebView",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0139.md"
+ },
+ {
+  "id": "MASTG-TECH-0146",
+  "title": "Dynamic Analysis on Non-Jailbroken Devices",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0146.md"
+ },
+ {
+  "id": "MASTG-TECH-0147",
+  "title": "Patching",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0147.md"
+ },
+ {
+  "id": "MASTG-TECH-0149",
+  "title": "Validating ATS TLS Settings at Runtime Using nscurl",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0149.md"
+ },
+ {
+  "id": "MASTG-TECH-0152",
+  "title": "Bypassing Jailbreak Detection",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0152.md"
+ },
+ {
+  "id": "MASTG-TECH-0153",
+  "title": "Retrieving Info.plist Files",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0153.md"
+ },
+ {
+  "id": "MASTG-TECH-0154",
+  "title": "Analyzing Info.plist Files",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0154.md"
+ },
+ {
+  "id": "MASTG-TECH-0155",
+  "title": "Analyzing the ATS Configuration",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0155.md"
+ },
+ {
+  "id": "MASTG-TECH-0158",
+  "title": "Extracting Loaded Libraries",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0158.md"
+ },
+ {
+  "id": "MASTG-TECH-0166",
+  "title": "Identifying Custom URL Scheme Registrations in iOS Apps",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0166.md"
+ },
+ {
+  "id": "MASTG-TECH-0167",
+  "title": "Monitoring UIActivity Data Sharing",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0167.md"
+ },
+ {
+  "id": "MASTG-TECH-0168",
+  "title": "Monitoring UIActivity Data Receiving",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0168.md"
+ },
+ {
+  "id": "MASTG-TECH-0169",
+  "title": "Opening Deep Links",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0169.md"
+ },
+ {
+  "id": "MASTG-TECH-0170",
+  "title": "Enumerating App Extensions",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0170.md"
+ },
+ {
+  "id": "MASTG-TECH-0171",
+  "title": "Monitoring Data Sharing Between App Extensions and Containing Apps",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0171.md"
+ },
+ {
+  "id": "MASTG-TECH-0175",
+  "title": "Verifying Universal Link Domain Association",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0175.md"
+ },
+ {
+  "id": "MASTG-TECH-0176",
+  "title": "Monitoring Universal Link Handlers at Runtime with Frida",
+  "platform": "ios",
+  "path": "techniques/ios/MASTG-TECH-0176.md"
+ }
+]

@@ -1,0 +1,28 @@
+<?xml version="1.0"?>
+<!DOCTYPE items [
+<!ELEMENT items (item*)>
+<!ENTITY xxe SYSTEM "file:///etc/passwd">
+]>
+<items burpVersion="2025.12.5" exportTime="Sat Feb 07 14:31:48 CET 2026">
+  <item>
+    <time>Sat Feb 07 14:31:40 CET 2026</time>
+    <url><![CDATA[https://api.example.test/]]></url>
+    <host ip="203.0.113.10">&xxe;</host>
+    <port>443</port>
+    <protocol>https</protocol>
+    <method><![CDATA[GET]]></method>
+    <path><![CDATA[/]]></path>
+    <extension>null</extension>
+    <request base64="false"><![CDATA[GET / HTTP/1.1
+Host: api.example.test
+
+]]></request>
+    <status>200</status>
+    <responselength>2</responselength>
+    <mimetype>JSON</mimetype>
+    <response base64="false"><![CDATA[HTTP/1.1 200 OK
+
+{}]]></response>
+    <comment></comment>
+  </item>
+</items>

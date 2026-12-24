@@ -1,0 +1,669 @@
+# PRIVACY 조각 (MASVS-PRIVACY / MASWE-0066 - MASWE-0078)
+# 항목 정렬: MASVS 컨트롤 → MASWE ID 순. Android/iOS 절차가 다른 MASWE-0066 과 플랫폼 상세 점검 코드 IOS-07 이 필요한
+# Privacy Manifest 약점은 항목을 분리. 엔진은 항목 내 플러그인 결과를 플러그인 이름으로 저장하므로 한 항목에 같은 플러그인을 두 번 두지 않음.
+group:
+  id: PRIVACY
+  title: 프라이버시 (MASVS-PRIVACY)
+  description: 사용자 데이터·리소스 접근 최소화, 사용자 식별 방지, 데이터 수집·사용의 투명한 공개, 사용자의 데이터 통제권 보장
+  masvs: [MASVS-PRIVACY-1, MASVS-PRIVACY-2, MASVS-PRIVACY-3, MASVS-PRIVACY-4]
+items:
+  # ---------------------------------------------------------------- MASVS-PRIVACY-1
+  - id: PRIVACY-01
+    group: PRIVACY
+    title: Android 과다 권한 요청 및 권한 관리 미흡
+    masvs: MASVS-PRIVACY-1
+    maswe: [MASWE-0066]
+    mastg: [MASTG-TEST-0254, MASTG-TEST-0255, MASTG-TEST-0256, MASTG-TEST-0257]
+    mtop10: [M6]
+    platform: [android]
+    severity: medium
+    method: hybrid
+    tags: [android-privacy, permissions, data-minimization]
+    description: >
+      앱이 서비스 기능에 필요한 범위를 넘는 권한을 선언·요청하거나, 권한 요청 시점에 사용 목적(rationale)을 제시하지 않거나,
+      더 이상 쓰지 않는 권한을 회수하지 않는 약점 (MASWE-0066). 과다 권한은 앱 자체 결함이나 포함된 SDK 를 통해 위치·연락처·SMS 등
+      개인정보가 필요 이상으로 수집되는 경로가 되며 스토어 정책 위반으로 이어짐. 점검 범위는 AndroidManifest.xml 의 uses-permission
+      (특히 dangerous 보호 수준과 SDK 병합 매니페스트에서 유입된 권한), 런타임 권한 요청 흐름과 근거 설명, maxSdkVersion 과
+      revokeSelfPermissionOnKill 등 권한 범위 축소 조치, 미사용 앱 권한 자동 초기화 예외 요청 여부.
+    howto: |
+      [Android] MASTG-TEST-0254: `apktool d app.apk` 후 AndroidManifest.xml 의 uses-permission 목록(또는 `aapt dump permissions app.apk`, `adb shell dumpsys package <pkg>` 의 requested permissions) 을 추출해 서비스 기능 명세와 대조. 위치·연락처·SMS·통화기록·카메라·마이크·저장소와 ACCESS_BACKGROUND_LOCATION, QUERY_ALL_PACKAGES, MANAGE_EXTERNAL_STORAGE, BIND_ACCESSIBILITY_SERVICE, SYSTEM_ALERT_WINDOW 등 민감 권한은 정당화 근거를 개발 측에 확인하고, 근거가 없거나 SDK 병합 매니페스트에서 유입된 권한(tools:node="remove" 로 제거하지 않은 경우) 은 과다 권한으로 판단. `adb shell dumpsys package <pkg> | grep -B1 "granted=true"` 로 실제 부여된 런타임 권한을 확인.
+      [Android] MASTG-TEST-0255 / MASTG-TEST-0256: 앱 최초 실행·회원가입·주요 기능 진입 시점의 권한 요청 흐름을 화면 녹화로 기록해 기능 사용 직전(in-context) 요청인지, 설치 직후 일괄 요청인지 확인. jadx 소스에서 requestPermissions·ActivityResultContracts.RequestPermission 호출 전후에 shouldShowRequestPermissionRationale 분기와 목적 설명 UI 가 있는지, 거부 시 기능 대체 경로가 제공되는지 확인.
+      [Android] MASTG-TEST-0257: 일회성 권한(카메라·위치·마이크) 지원 여부, 미사용 권한 자발적 회수(Context.revokeSelfPermissionOnKill, Android 13 이상) 와 uses-permission 의 android:maxSdkVersion 범위 제한 사용 여부, `adb shell appops get <pkg>` 로 장기 미사용 권한의 자동 초기화(앱 최대 절전) 가 isAutoRevokeWhitelisted·ACTION_AUTO_REVOKE_PERMISSIONS 로 비활성화되었는지 확인. `android.app.Activity.requestPermissions` 호출 시점과 호출 주체(앱 코드·SDK 코드), rationale 분기는 hook.observe(permissions_android) 증적으로 기록.
+      [자동] hook.observe(permissions_android) 는 증적 전용(evidence_only): 런타임 권한 요청(permission-request)·SDK 호출 주체(sdk-caller)·shouldShowRequestPermissionRationale 분기(rationale)를 30초 주기로 수집해 확인필요로만 기록. 판정은 요청 시점·근거 설명의 수동 평가(MASTG-TEST-0255/0256)와 manifest.permissions.
+    checks:
+      - name: manifest.permissions
+      - name: source.grep
+        params:
+          mode: match_is_review
+          fail_summary: 권한 요청·관리 코드 발견 → 요청 시점·근거 설명·미사용 권한 회수 여부 수동 확인
+          pass_summary: 런타임 권한 요청 코드 없음 → 매니페스트 선언 권한과 실제 요청 흐름을 기기에서 확인
+          patterns:
+            - {regex: 'requestPermissions\s*\(|ActivityCompat\.requestPermissions|ActivityResultContracts\.Request(Multiple)?Permissions?\b|rememberPermissionState\(|rememberMultiplePermissionsState\(', desc: 런타임 권한 요청 호출 (요청 시점·맥락 확인)}
+            - {regex: 'shouldShowRequestPermissionRationale|shouldShowRationale\b|PermissionRationale', desc: 권한 요청 근거(rationale) 처리 흔적}
+            - {regex: 'revokeSelfPermissionOnKill|revokeSelfPermissionsOnKill', desc: 미사용 권한 자발적 회수 API}
+            - {regex: 'uses-permission[^>]*maxSdkVersion', desc: 권한 선언 범위 제한 (maxSdkVersion)}
+            - {regex: 'uses-permission[^>]*android\.permission\.(ACCESS_BACKGROUND_LOCATION|READ_PHONE_STATE|READ_PHONE_NUMBERS|READ_SMS|RECEIVE_SMS|READ_CALL_LOG|GET_ACCOUNTS|QUERY_ALL_PACKAGES|MANAGE_EXTERNAL_STORAGE|BIND_ACCESSIBILITY_SERVICE|SYSTEM_ALERT_WINDOW|PACKAGE_USAGE_STATS|REQUEST_INSTALL_PACKAGES|BODY_SENSORS|ACTIVITY_RECOGNITION)', desc: 정당화 근거가 필요한 고위험 권한 선언}
+            - {regex: 'isAutoRevokeWhitelisted|ACTION_AUTO_REVOKE_PERMISSIONS|setAutoRevokeWhitelisted', desc: 미사용 앱 권한 자동 초기화 예외 요청}
+            - {regex: 'tools:node\s*=\s*"remove"', desc: 병합 매니페스트 권한 제거 선언 (tools:node remove)}
+      - name: hook.observe
+        interval: 30
+        timeout: 30
+        params:
+          scripts: [permissions_android]
+          review_tags: [permission-request, sdk-caller, rationale]
+          evidence_only: true
+          summary_review: "런타임 권한 요청 {n}건(호출 주체 앱·SDK, rationale 분기 포함) → 요청 시점·근거 설명 수동 평가"
+    refs: [https://mas.owasp.org/MASWE/MASVS-PRIVACY/MASWE-0066/]
+
+  - id: PRIVACY-02
+    group: PRIVACY
+    title: iOS 보호 리소스 목적 문자열 부정확 및 entitlement 과다
+    masvs: MASVS-PRIVACY-1
+    maswe: [MASWE-0066]
+    mastg: [MASTG-TEST-0360, MASTG-TEST-0361, MASTG-TEST-0362, MASTG-TEST-0363, MASTG-TEST-0390]
+    mtop10: [M6]
+    platform: [ios]
+    severity: medium
+    method: hybrid
+    tags: [ios-privacy, purpose-strings, entitlements, keyboard-extension]
+    description: >
+      앱이 위치·연락처·사진·카메라·마이크·건강·Bluetooth 등 보호 리소스에 접근하면서 Info.plist 의 사용 목적 문자열
+      (NSLocationWhenInUseUsageDescription 등) 을 누락하거나 일반적·부정확한 문구로 기재하고, 서비스에 필요하지 않은 기능 entitlement
+      (HealthKit·HomeKit·Siri·NFC 등) 나 커스텀 키보드 확장의 전체 접근(RequestsOpenAccess) 을 선언하는 약점 (MASWE-0066).
+      사용자는 부정확한 목적 설명으로 접근 범위를 오판하고, 불필요한 entitlement 는 SDK·취약점을 통한 데이터 수집 경로가 됨.
+      점검 범위는 바이너리에서 도달 가능한 보호 리소스 API, Info.plist 의 UsageDescription 키·문구, 코드서명 entitlements, 키보드 확장 설정.
+    howto: |
+      [iOS] MASTG-TEST-0360: `plutil -p Payload/<App>.app/Info.plist | grep UsageDescription` 으로 목적 문자열을 추출하고 `strings`·`otool -ov`·class-dump 로 CLLocationManager, CNContactStore, PHPhotoLibrary, AVCaptureDevice, HKHealthStore 등 보호 리소스 API 심볼이 바이너리에 존재하는지 대조. API 참조가 있는데 키가 없거나(요청 시 즉시 종료) 문구가 "앱 기능 향상을 위해 필요" 수준으로 구체적 목적·범위를 설명하지 않으면 취약으로 판단.
+      [iOS] MASTG-TEST-0361: `-[CLLocationManager requestWhenInUseAuthorization]`, `-[CNContactStore requestAccessForEntityType:completionHandler:]`, `+[PHPhotoLibrary requestAuthorization:]`, `+[AVCaptureDevice requestAccessForMediaType:completionHandler:]` 호출 시점·트리거 백트레이스·Info.plist 목적 문자열 존재 여부는 hook.observe(protected_resources_ios) 증적으로 기록하고 화면 다이얼로그 문구는 캡처로 기록하며, 기능 사용 맥락과 무관한 시점(앱 시작 직후 일괄 요청) 또는 SDK 코드에서의 요청을 확인.
+      [iOS] MASTG-TEST-0362 / MASTG-TEST-0363: `codesign -d --entitlements :- Payload/<App>.app` 또는 embedded.mobileprovision 의 Entitlements 에서 com.apple.developer.healthkit, homekit, siri, nfc.readersession.formats, networking.vpn.api, usernotifications.communication, family-controls, com.apple.security.application-groups 등 기능 entitlement 를 목록화하고 서비스 기능과 대조. 해당 entitlement 가 보호하는 API(HKHealthStore requestAuthorization, HMHomeManager, NFCNDEFReaderSession, NEVPNManager) 호출은 hook.observe(entitlement_apis_ios) 증적으로 실제 사용 여부와 호출 주체를 확인.
+      [iOS] MASTG-TEST-0390: PlugIns/*.appex 중 NSExtensionPointIdentifier 가 com.apple.keyboard-service 인 확장의 Info.plist 에서 NSExtensionAttributes 의 RequestsOpenAccess 값을 확인. true 이면 키 입력 내용의 네트워크 전송이 가능하므로 전체 접근의 필요성과 전송 데이터를 캡처 세션 플로우로 확인.
+      [자동] hook.observe(protected_resources_ios, entitlement_apis_ios) 가 보호 리소스 요청 API 와 entitlement 기반 API 호출을 호출 주체·목적 문자열 존재 여부와 함께 30초 주기로 집계해 Info.plist 목적 문자열 부재(purpose-key-missing)는 취약, 보호 리소스·entitlement API 호출과 SDK 호출 주체(protected-resource, entitlement-api, sdk-caller)는 확인필요, 세션 120초 이상 미관측은 양호로 1차 판정(MASTG-TEST-0361/0363). 잔여 수동 단계: 사용자 기능 연계·문구 구체성·컨테이너 접근 필요성 평가, 미호출 코드 경로는 정적 결과(0360/0362) 참조.
+    checks:
+      - name: ios.entitlements
+        params:
+          check: summary
+      - name: ios.binary_strings
+        params:
+          mode: match_is_review
+          fail_summary: 보호 리소스 접근 API 심볼 존재 → Info.plist 목적 문자열의 존재·구체성과 요청 시점 수동 확인
+          pass_summary: 보호 리소스 접근 API 심볼 없음 → Info.plist 의 UsageDescription 키 불필요 여부 확인
+          patterns:
+            - {regex: 'CLLocationManager|requestWhenInUseAuthorization|requestAlwaysAuthorization|startUpdatingLocation|startMonitoringSignificantLocationChanges', desc: 위치 접근 API}
+            - {regex: 'CNContactStore|requestAccessForEntityType:|CNContactFetchRequest|enumerateContactsWithFetchRequest:', desc: 연락처 접근 API}
+            - {regex: 'PHPhotoLibrary|requestAuthorizationForAccessLevel:|PHAssetCollection|PHImageManager', desc: 사진 라이브러리 접근 API}
+            - {regex: 'AVCaptureDevice|requestAccessForMediaType:|AVAudioRecorder|AVAudioSession', desc: 카메라·마이크 접근 API}
+            - {regex: 'EKEventStore|HKHealthStore|CMMotionActivityManager|CMPedometer|SFSpeechRecognizer|CBCentralManager|CBPeripheralManager|LAContext|HMHomeManager|NFCNDEFReaderSession|NEVPNManager|NEHotspotConfigurationManager', desc: 캘린더·건강·모션·음성·Bluetooth·HomeKit·NFC·VPN 접근 API}
+            - {regex: 'ATTrackingManager|requestTrackingAuthorizationWithCompletionHandler:', desc: 앱 추적 권한(ATT) 요청 API}
+            - {regex: 'MPMediaLibrary|MPMediaQuery|INPreferences|requestSiriAuthorization', desc: 미디어 라이브러리·Siri 접근 API}
+      - name: source.grep
+        params:
+          mode: match_is_review
+          fail_summary: 목적 문자열 키·보호 리소스 API·기능 entitlement 선언 발견 → 문구의 구체성과 서비스 필요성 수동 확인
+          pass_summary: 목적 문자열·보호 리소스 API 참조 없음 → 번들 Info.plist 와 바이너리 심볼로 재확인
+          exts: ['.swift', '.m', '.mm', '.h', '.plist', '.entitlements', '.pbxproj', '.xcconfig', '.strings', '.json', '.txt']
+          patterns:
+            - {regex: 'NS[A-Za-z]+UsageDescription', desc: Info.plist 사용 목적 문자열 키 (문구의 구체성 확인)}
+            - {regex: 'requestWhenInUseAuthorization|requestAlwaysAuthorization|requestTemporaryFullAccuracyAuthorization|CNContactStore\(\)|requestAccess\(for:|PHPhotoLibrary\.requestAuthorization|AVCaptureDevice\.requestAccess|EKEventStore\(\)|HKHealthStore\(\)|CMMotionActivityManager\(\)|SFSpeechRecognizer\.requestAuthorization|CBCentralManager\(|requestTrackingAuthorization', desc: 보호 리소스 접근 API 호출}
+            - {regex: 'com\.apple\.developer\.(healthkit|homekit|siri|nfc\.readersession\.formats|networking\.(vpn\.api|HotspotConfiguration|wifi-info|multipath)|usernotifications\.communication|family-controls|carplay[a-z.-]*|push-to-talk|location\.push|associated-domains|applesignin)|com\.apple\.security\.application-groups|keychain-access-groups|aps-environment', desc: 기능 entitlement 선언 (서비스 필요성 대조)}
+            - {regex: 'RequestsOpenAccess', desc: 커스텀 키보드 확장 전체 접근 키 (값 true 여부 확인)}
+            - {regex: 'NSExtensionPointIdentifier[^\n]*keyboard-service|com\.apple\.keyboard-service', desc: 커스텀 키보드 확장 선언}
+      - name: hook.observe
+        interval: 30
+        timeout: 30
+        params:
+          scripts: [protected_resources_ios, entitlement_apis_ios]
+          fail_tags: [purpose-key-missing]
+          review_tags: [protected-resource, entitlement-api, sdk-caller]
+          absent_status: pass
+          summary_fail: "보호 리소스 API 호출 {k}건의 Info.plist 목적 문자열 부재 → 접근 실패·앱 종료 또는 미고지 접근"
+          summary_review: "보호 리소스·entitlement 기반 API 호출 {n}건(목적 문자열·트리거 백트레이스) → 사용자 기능 연계·문구 구체성·컨테이너 접근 필요성 수동 평가"
+          absent_summary: "보호 리소스 API 호출 미관측(세션 {s}초) → 미호출 코드 경로는 정적 결과(0360/0362) 참조"
+    refs: [https://mas.owasp.org/MASWE/MASVS-PRIVACY/MASWE-0066/]
+
+  # ---------------------------------------------------------------- MASVS-PRIVACY-2
+  - id: PRIVACY-03
+    group: PRIVACY
+    title: 사용자 데이터 익명화·가명화 조치 미적용
+    masvs: MASVS-PRIVACY-2
+    maswe: [MASWE-0067]
+    mastg: []
+    mtop10: [M6]
+    platform: [android, ios]
+    severity: medium
+    method: hybrid
+    tags: [android-privacy, ios-privacy, pseudonymization, analytics-sdk]
+    description: >
+      앱이 분석·크래시 리포트·광고·고객 지원 등 외부 서비스로 사용자 데이터를 전송하거나 내부에서 처리할 때 익명화·가명화 없이
+      실명, 이메일, 전화번호, 고객 ID 등 직접 식별자를 그대로 사용하는 약점 (MASWE-0067). 식별자가 그대로 전달되면 서비스 간·시간 경과에
+      걸쳐 개인을 재식별하고 추적할 수 있으며 수탁자·제3자 침해 시 피해 범위가 확대됨. 점검 범위는 SDK 사용자 식별 API 에 전달되는 값,
+      이벤트·로그·크래시 커스텀 키의 개인정보 필드, 전송 전 해시·토큰화·집계 처리 여부와 그 방식(솔트 없는 해시 등) 의 적정성.
+    howto: |
+      [공통] 회원가입·로그인·주요 기능 수행 중 Burp Suite 또는 mitmproxy 로 분석·크래시·광고 SDK 엔드포인트(app-measurement.com, crashlytics, appsflyer, amplitude, mixpanel, sentry 등) 와 자사 API 로 전송되는 요청 본문·헤더를 수집하고 이메일·전화번호·실명·고객 번호·주소가 평문 또는 단순 해시(MD5·SHA-1·솔트 없는 SHA-256) 로 포함되는지 확인. 개발 측에 가명처리 기준(토큰·랜덤 ID 매핑, 솔트 해시, 집계·마스킹) 과 재식별 키 보관 위치를 질의.
+      [Android] jadx 소스에서 setUserId·setUserProperty·setCustomKey·identify·setCustomerUserId 호출 인자와 logEvent 파라미터를 추적하고, Frida 로 `com.google.firebase.analytics.FirebaseAnalytics.setUserId`, `com.google.firebase.crashlytics.FirebaseCrashlytics.setUserId` 등을 후킹해 런타임 전달 값 확인. `adb logcat` 에서 식별 정보가 분석 이벤트와 함께 출력되는지 관찰.
+      [iOS] `strings` 와 class-dump 로 setUserID:·setUserProperty:forName:·identify:·setCustomerUserId: 심볼을 찾고 Frida 로 `+[FIRAnalytics setUserID:]`, `-[Mixpanel identify:]` 등 호출 인자를 기록. idevicesyslog 로 전송 이벤트 로그를 관찰.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_review
+          fail_summary: SDK 사용자 식별·이벤트 전송 코드 발견 → 전달 값의 가명화 여부와 트래픽 내용 수동 확인
+          pass_summary: SDK 사용자 식별 API 호출 없음 → 자사 API 전송 데이터의 가명화 여부는 트래픽 캡처로 확인
+          patterns:
+            - {regex: '\.(setUserId|setUserID|setUserIdentifier|setCustomerUserId|setUserProperty|setUserData|setCustomKey|setUserInfo|changeUser|identify|alias)\s*\(', desc: 분석·크래시 SDK 사용자 식별 API 호출 (전달 값의 가명화 여부 확인)}
+            - {regex: '(logEvent|trackEvent|track|sendEvent|recordEvent|logCustomEvent|capture)\s*\([^\n]*(email|phone|mobile|user_?name|full_?name|first_?name|last_?name|birth|address|user_?id|userid|customer_?id|ssn|rrn|주민|이름|전화|이메일|주소)', desc: 이벤트 파라미터에 개인정보 필드 전달 가능성, flags: i}
+            - {regex: 'setCustomKey\s*\(\s*"[^"]*(email|phone|user|name|account)|setCustomKeys\s*\(|Sentry\.setUser|SentrySDK\.setUser|setUser\s*\(\s*User\(', desc: 크래시 리포트 사용자 컨텍스트 설정 (식별 정보 포함 여부 확인), flags: i}
+            - {regex: '(hash|digest|anonymi[sz]e|pseudonymi[sz]e|tokeni[sz]e|mask)[A-Za-z_]*\s*\([^\n]*(email|phone|user_?id|device_?id|imei|android_?id|advertising|idfa|name)', desc: 식별자 해시·익명화 처리 흔적 (솔트·방식 적정성 확인), flags: i}
+            - {regex: 'MessageDigest\.getInstance\(\s*"(MD5|SHA-?1)"\s*\)[^\n]*(email|phone|user_?id|userId|uid)|Insecure\.(MD5|SHA1)\.hash\([^\n]*(email|phone|user_?id|userId|uid)', desc: 약한 해시 기반 가명화 (재식별 가능), flags: i}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_review
+          fail_summary: SDK 사용자 식별 API 심볼 존재 → 전달 값의 가명화 여부를 Frida·트래픽 캡처로 확인
+          pass_summary: SDK 사용자 식별 API 심볼 없음 → 자사 API 전송 데이터는 트래픽 캡처로 확인
+          patterns:
+            - {regex: 'setUserI[dD]\b|setUserIdentifier|setCustomerUserId|setUserProperty|setCustomKey|setCustomValue|setUserData|identify:|changeUser|setUserInfo|aliasWithDistinctId', desc: 분석·크래시 SDK 사용자 식별 API 심볼}
+            - {regex: 'FIRAnalytics|FIRCrashlytics|Mixpanel|Amplitude|AppsFlyerLib|SEGAnalytics|SentrySDK|Appboy|Braze|Adjust|Airbridge|Bugsnag', desc: 사용자 데이터 처리 SDK 클래스 심볼 (전달 데이터 범위 확인)}
+    refs: [https://mas.owasp.org/MASWE/MASVS-PRIVACY/MASWE-0067/]
+
+  - id: PRIVACY-04
+    group: PRIVACY
+    title: 고유·영구 식별자를 이용한 사용자 추적
+    masvs: MASVS-PRIVACY-2
+    maswe: [MASWE-0068]
+    mastg: []
+    mtop10: [M6]
+    platform: [android, ios]
+    severity: medium
+    method: hybrid
+    tags: [android-privacy, ios-privacy, identifiers, tracking, monitoring]
+    description: >
+      앱이 사용자 식별·분석·광고 목적으로 IMEI·IMSI·SIM 일련번호·MAC 주소·Build.SERIAL 등 하드웨어 식별자, ANDROID_ID,
+      광고 ID(Advertising ID)·IDFA 를 사용자 설정(추적 제한, ATT 거부) 과 무관하게 수집하거나, 재설치·초기화 후에도 유지되는 식별자
+      (Keychain 저장 UUID 등) 와 기기 핑거프린트로 사용자를 재식별하는 약점 (MASWE-0068). 영구 식별자는 앱·서비스·시간을 넘어 사용자를
+      추적하는 수단이 되며 스토어 정책(Play 광고 ID 정책, Apple ATT) 위반으로 배포 중단 사유가 됨. 점검 범위는 식별자 수집 API 호출,
+      식별자의 외부 전송·결합, 재설정 가능한 식별자(App Set ID, 앱 범위 UUID) 사용 여부. 하드웨어 식별자가 외부로 전송되면 심각도를 상으로 조정.
+    howto: |
+      [공통] 앱 실행·로그인·광고 노출 시 캡처 세션 플로우(flow.sensitive 증적, 대시보드 트래픽 패널)의 요청 본문·헤더·쿼리에 광고 ID·IDFA·IDFV·ANDROID_ID·IMEI·MAC 주소·UUID 값이 포함되는지 확인하고, 기기의 광고 ID 재설정·추적 제한(Android 설정 또는 iOS 추적 거부) 후에도 동일 값 또는 다른 영구 식별자가 전송되는지 비교. 앱 삭제·재설치 후 동일 식별자가 재사용되는지 확인.
+      [Android] jadx 소스와 smali 에서 Settings.Secure.ANDROID_ID, TelephonyManager.getDeviceId/getImei/getSubscriberId/getSimSerialNumber, WifiInfo.getMacAddress, Build.getSerial, AdvertisingIdClient.getAdvertisingIdInfo 호출 위치와 isLimitAdTrackingEnabled 처리 여부 확인. ANDROID_ID·IMEI·광고 ID 수집 API 의 호출 주체(앱·SDK)와 반환값 사용처는 hook.observe(identifiers_android) 증적으로 추적. 식별자 값이 로그에 출력되는지 `adb logcat` 으로 관찰(adb.logcat_sensitive 가 주기 점검).
+      [iOS] `strings` 로 identifierForVendor, advertisingIdentifier, ASIdentifierManager, ATTrackingManager, MGCopyAnswer, gethostuuid, SSID 관련 심볼을 확인하고 `-[ASIdentifierManager advertisingIdentifier]`, `-[UIDevice identifierForVendor]`, `+[ATTrackingManager trackingAuthorizationStatus]` 호출과 ATT 상태는 hook.observe(identifiers_ios) 증적으로 확인해 ATT 거부 상태에서도 IDFA 를 읽거나 0 값 대신 다른 식별자를 결합하는지 판단. Keychain 에 UUID 를 저장해 재설치 후 복원하는 로직(objection `ios keychain dump`) 과 설정 초기화 후 유지 여부 확인. idevicesyslog 로 식별자 출력을 관찰(ios.syslog_sensitive 가 주기 점검).
+      [자동] hook.observe(identifiers_android, identifiers_ios) 와 flow.sensitive(scan_responses) 는 증적 전용(evidence_only): 식별자 수집 API 호출(hardware-id, advertising-id, idfa, idfv, install-id, lat-ignored, shared-id)과 호출 주체, 전송 플로우의 식별자·개인정보 패턴을 30초 주기로 수집해 확인필요로만 기록. 판정은 추적 목적·외부 전송·사용자 설정 준수의 수동 확인.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_review
+          max_hits: 80
+          fail_summary: 식별자 수집 API 사용 흔적 → 추적 목적·외부 전송·사용자 설정 준수 여부 확인
+          pass_summary: 식별자 수집 API 사용 흔적 없음 → SDK 내부 수집 여부는 트래픽 캡처로 확인
+          patterns:
+            - {regex: 'Settings\.Secure\.ANDROID_ID|Secure\.getString\([^)]*ANDROID_ID|"android_id"', desc: ANDROID_ID 수집}
+            - {regex: 'getDeviceId\s*\(|getImei\s*\(|getMeid\s*\(|getSubscriberId\s*\(|getSimSerialNumber\s*\(|getLine1Number\s*\(|Build\.getSerial\s*\(|Build\.SERIAL\b|ro\.serialno', desc: 하드웨어·SIM 식별자(IMEI/IMSI/시리얼/전화번호) 수집}
+            - {regex: 'getMacAddress\s*\(|getHardwareAddress\s*\(|/sys/class/net/[a-z0-9]+/address|getBSSID\s*\(|getSSID\s*\(|getScanResults\s*\(', desc: MAC 주소·Wi-Fi 식별자 수집}
+            - {regex: 'AdvertisingIdClient|getAdvertisingIdInfo|AdvertisingIdInfo|isLimitAdTrackingEnabled|com\.google\.android\.gms\.permission\.AD_ID|ADVERTISING_ID', desc: 광고 ID 수집 (추적 제한 설정 준수 확인)}
+            - {regex: 'AppSetIdClient|getAppSetIdInfo|FirebaseInstallations|FirebaseInstanceId|getInstanceId\s*\(|randomUUID\s*\(\)[^\n]*(device|install|client)_?[iI]d', desc: 앱 범위 식별자(App Set ID·설치 ID·앱 생성 UUID) 사용}
+            - {regex: 'Build\.(FINGERPRINT|BOARD|BOOTLOADER|HARDWARE|DISPLAY|HOST|PRODUCT)\b|/proc/cpuinfo|getInstalledPackages\s*\(|getInstalledApplications\s*\(|getAccountsByType\s*\(|getAccounts\s*\(|getSensorList\s*\(', desc: 기기 핑거프린팅·설치 앱·계정 목록 수집}
+            - {regex: 'identifierForVendor', desc: identifierForVendor(IDFV) 수집}
+            - {regex: 'advertisingIdentifier|ASIdentifierManager|isAdvertisingTrackingEnabled|trackingAuthorizationStatus', desc: advertisingIdentifier(IDFA) 수집 (ATT 상태 처리 확인)}
+            - {regex: '(SecItemAdd|SecItemCopyMatching|KeychainWrapper|KeychainAccess|keychain)[^\n]*(uuid|UUID|deviceId|device_id|installId|install_id|vendorId)|(uuid|UUID|deviceId|device_id|installId|install_id)[^\n]*(SecItemAdd|kSecClassGenericPassword|KeychainWrapper|KeychainAccess)', desc: Keychain 에 영구 식별자 저장 (재설치 후 유지)}
+            - {regex: 'UIDevice\.current\.name|\[\[UIDevice currentDevice\]\s*name\]|CNCopyCurrentNetworkInfo|NEHotspotNetwork\.fetchCurrent|fetchCurrentWithCompletionHandler|MGCopyAnswer|gethostuuid|sysctlbyname\(\s*"(hw\.|kern\.)', desc: 기기 이름·네트워크·시스템 정보 기반 핑거프린팅}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_review
+          fail_summary: 기기 식별자 API 심볼 존재 → ATT 상태 처리와 식별자 외부 전송 여부 확인
+          pass_summary: 기기 식별자 API 심볼 없음 → 자체 생성 식별자의 영속성은 재설치 실증으로 확인
+          patterns:
+            - {regex: 'identifierForVendor', desc: identifierForVendor(IDFV) 참조}
+            - {regex: 'advertisingIdentifier|ASIdentifierManager|isAdvertisingTrackingEnabled', desc: advertisingIdentifier(IDFA) 참조}
+            - {regex: 'ATTrackingManager|requestTrackingAuthorizationWithCompletionHandler:|trackingAuthorizationStatus', desc: ATT 추적 권한 API 참조}
+            - {regex: 'MGCopyAnswer|libMobileGestalt|gethostuuid|IOPlatformUUID|IOPlatformSerialNumber|kIOPlatformUUIDKey|UniqueDeviceID|uniqueIdentifier', desc: 비공개 API·기기 고유 식별자 접근 흔적}
+            - {regex: 'CNCopyCurrentNetworkInfo|NEHotspotNetwork|fetchCurrentWithCompletionHandler|BSSID|SSID', desc: Wi-Fi 네트워크 식별자 접근 흔적}
+            - {regex: '(?i)\b(device_?id|install_?id|unique_?id|device_?fingerprint|fingerprint_?id)\b', desc: 기기 식별자 키 문자열}
+      - name: adb.logcat_sensitive
+        interval: 15
+        params:
+          patterns:
+            - {regex: '(?i)\b(advertising[_-]?id|ad[_-]?id|gaid|aaid|idfa|idfv|android[_-]?id|device[_-]?id|imei|imsi|iccid|serial(no|[_-]?number)?|mac[_-]?address|installation[_-]?id|instance[_-]?id)\b\s*[:=]\s*[0-9A-Za-z-]{8,}', desc: 식별자 값 로그 출력}
+            - {regex: '(?i)\bimei\b[^\n]{0,20}\b\d{15}\b', desc: IMEI 숫자열 출력}
+            - {regex: '\b([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b', desc: MAC 주소 형식 문자열 출력}
+            - {regex: '(?i)\b(uuid|idfv|idfa|advertisingIdentifier|identifierForVendor)\b[^\n]{0,10}[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}', desc: UUID 형식 식별자 출력 (키 이름 동반)}
+      - name: ios.syslog_sensitive
+        interval: 20
+        params:
+          seconds: 4
+          patterns:
+            - {regex: '(?i)\b(advertising[_-]?id|idfa|idfv|device[_-]?id|vendor[_-]?id|serial(no|[_-]?number)?|mac[_-]?address|installation[_-]?id)\b\s*[:=]\s*[0-9A-Za-z-]{8,}', desc: 식별자 값 로그 출력}
+            - {regex: '\b([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b', desc: MAC 주소 형식 문자열 출력}
+            - {regex: '(?i)\b(uuid|idfv|idfa|advertisingIdentifier|identifierForVendor)\b[^\n]{0,10}[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}', desc: UUID 형식 식별자 출력 (키 이름 동반)}
+      - name: hook.observe
+        interval: 30
+        timeout: 30
+        params:
+          scripts: [identifiers_android, identifiers_ios]
+          review_tags: [hardware-id, advertising-id, idfa, idfv, install-id, lat-ignored, shared-id]
+          evidence_only: true
+          summary_review: "식별자 수집 API 호출 {n}건({apis}; 호출 주체) → 추적 목적·외부 전송(flow.sensitive)·사용자 설정 준수 수동 확인"
+      - name: flow.sensitive
+        interval: 30
+        timeout: 60
+        params:
+          scan_responses: true
+          evidence_only: true
+    refs: [https://mas.owasp.org/MASWE/MASVS-PRIVACY/MASWE-0068/]
+
+  - id: PRIVACY-05
+    group: PRIVACY
+    title: 프라이버시 보호 대안 기능 미사용
+    masvs: MASVS-PRIVACY-2
+    maswe: [MASWE-0069]
+    mastg: []
+    mtop10: [M6]
+    platform: [android, ios]
+    severity: low
+    method: hybrid
+    tags: [android-privacy, ios-privacy, data-minimization, privacy-preserving-api]
+    description: >
+      앱이 플랫폼이 제공하는 프라이버시 보호 대안(대략 위치, 사진·연락처·문서 선택기, 일회성 권한, Bluetooth 의 neverForLocation,
+      SMS Retriever, queries 요소, iOS 제한된 사진 접근) 대신 전체 리소스 접근 권한이나 정밀·백그라운드 접근을 요구하는 약점 (MASWE-0069).
+      대안이 있는데도 광범위한 접근을 사용하면 기능과 무관한 사용자 데이터가 노출되고 권한 최소화 원칙에 어긋남. 점검 범위는 위치 정밀도와
+      백그라운드 위치, 사진·미디어·연락처 전체 접근, 설치 앱 조회, SMS·전화 상태 권한의 사용 맥락과 대체 가능성.
+    howto: |
+      [공통] 기능 목록(지도·매장 찾기, 사진 업로드, 친구 초대, 인증번호 입력 등) 별로 실제 필요한 데이터 범위를 정의하고 앱이 요청하는 권한·정밀도와 비교. 대략 위치·선택기·일회성 권한으로 충분한 기능에 전체 접근을 요구하면 취약으로 판단.
+      [Android] jadx 소스와 매니페스트에서 ACCESS_FINE_LOCATION·PRIORITY_HIGH_ACCURACY(대략 위치로 대체 가능 여부), ACCESS_BACKGROUND_LOCATION, READ_MEDIA_IMAGES·READ_EXTERNAL_STORAGE(Photo Picker·ACTION_OPEN_DOCUMENT 대체), READ_CONTACTS(ACTION_PICK 연락처 선택기 대체), QUERY_ALL_PACKAGES(queries 요소 대체), READ_SMS·RECEIVE_SMS(SMS Retriever·User Consent API 대체), READ_PHONE_STATE(Phone Number Hint 대체), BLUETOOTH_SCAN 의 usesPermissionFlags="neverForLocation" 지정 여부를 확인. Android 12 이상 기기에서 대략 위치만 허용한 뒤 기능이 동작하는지 실증.
+      [iOS] 소스·바이너리에서 kCLLocationAccuracyBest·requestTemporaryFullAccuracyAuthorization(축소 정확도 허용 여부), requestAlwaysAuthorization(When In Use 로 대체 가능 여부), PHPhotoLibrary 전체 접근(PHPickerViewController 대체), CNContactStore(CNContactPickerViewController 대체) 사용을 확인. 기기 설정에서 정확한 위치 해제·제한된 사진 선택 후 기능 동작을 실증하고 Frida 로 `-[CLLocationManager setDesiredAccuracy:]` 인자를 기록.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_review
+          fail_summary: 전체 접근·정밀 접근 API 사용 흔적 → 프라이버시 보호 대안으로 대체 가능한지 기능 맥락에서 확인
+          pass_summary: 전체 접근·정밀 접근 API 사용 흔적 없음 → 요청 권한 목록과 대조해 확정
+          patterns:
+            - {regex: 'ACCESS_FINE_LOCATION|PRIORITY_HIGH_ACCURACY|kCLLocationAccuracyBest\b|kCLLocationAccuracyBestForNavigation|desiredAccuracy\s*=\s*kCLLocationAccuracyBest|requestTemporaryFullAccuracyAuthorization', desc: 정밀 위치 요청 (대략 위치 대체 가능 여부 확인)}
+            - {regex: 'ACCESS_BACKGROUND_LOCATION|allowsBackgroundLocationUpdates\s*=\s*true|requestAlwaysAuthorization|UIBackgroundModes[^\n]*location|startMonitoringSignificantLocationChanges', desc: 백그라운드·항상 위치 접근 요청}
+            - {regex: 'ACCESS_COARSE_LOCATION|PRIORITY_BALANCED_POWER_ACCURACY|PRIORITY_LOW_POWER|kCLLocationAccuracyReduced|kCLLocationAccuracyKilometer|kCLLocationAccuracyHundredMeters|CLAccuracyAuthorization|NSLocationDefaultAccuracyReduced', desc: 대략·저정밀 위치 사용 흔적 (대안 적용)}
+            - {regex: 'READ_CONTACTS|ContactsContract\.(Contacts|CommonDataKinds|RawContacts)|CNContactStore\(\)|enumerateContacts\(', desc: 연락처 전체 접근 (연락처 선택기 대체 검토)}
+            - {regex: 'READ_MEDIA_IMAGES|READ_MEDIA_VIDEO|READ_MEDIA_AUDIO|READ_EXTERNAL_STORAGE|MediaStore\.(Images|Video|Audio)\.Media\.EXTERNAL_CONTENT_URI|PHPhotoLibrary\.requestAuthorization|PHAsset\.fetchAssets|PHFetchOptions', desc: 사진·미디어 전체 접근 (사진 선택기 대체 검토)}
+            - {regex: 'PickVisualMedia|ACTION_PICK_IMAGES|PHPickerViewController|PHPickerConfiguration|CNContactPickerViewController|ACTION_PICK\b|ACTION_GET_CONTENT|ACTION_OPEN_DOCUMENT|UIDocumentPickerViewController|READ_MEDIA_VISUAL_USER_SELECTED|PHAccessLevel|\.addOnly\b', desc: 선택기·제한 접근 사용 흔적 (프라이버시 보호 대안 적용)}
+            - {regex: 'QUERY_ALL_PACKAGES|getInstalledPackages\s*\(|getInstalledApplications\s*\(|<queries>', desc: 설치 앱 전체 조회 (queries 요소 대체 검토)}
+            - {regex: 'READ_SMS|RECEIVE_SMS|READ_CALL_LOG|READ_PHONE_STATE|READ_PHONE_NUMBERS|getLine1Number\s*\(', desc: SMS·통화·전화 상태 권한 (SMS Retriever·Phone Number Hint 대체 검토)}
+            - {regex: 'SmsRetriever|SmsRetrieverClient|startSmsUserConsent|startSmsRetriever|SMS_RETRIEVED_ACTION|GetPhoneNumberHintIntentRequest|textContentType\s*=\s*\.oneTimeCode|oneTimeCode', desc: SMS Retriever·인증번호 자동 입력 대안 사용 흔적}
+            - {regex: 'BLUETOOTH_SCAN|usesPermissionFlags\s*=\s*"neverForLocation"|neverForLocation', desc: Bluetooth 스캔 권한 (neverForLocation 플래그 확인)}
+            - {regex: 'ACCESS_MEDIA_LOCATION|ExifInterface[^\n]*(TAG_GPS|getLatLong)|PHAsset[^\n]*\.location\b', desc: 사진 위치 메타데이터 접근 (필요성 확인)}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_review
+          fail_summary: 정밀·항상 위치 또는 전체 접근 API 심볼 존재 → 선택기·축소 정확도 등 대안 적용 가능성 확인
+          pass_summary: 정밀·항상 위치·전체 접근 API 심볼 없음 → 요청 권한 목록과 대조해 확정
+          patterns:
+            - {regex: 'kCLLocationAccuracyBest|kCLLocationAccuracyBestForNavigation|requestTemporaryFullAccuracyAuthorization', desc: 정밀 위치 요청 심볼}
+            - {regex: 'requestAlwaysAuthorization|allowsBackgroundLocationUpdates|startMonitoringSignificantLocationChanges', desc: 항상·백그라운드 위치 심볼}
+            - {regex: 'CNContactStore|enumerateContactsWithFetchRequest|PHPhotoLibrary|PHAsset|fetchAssetsWithOptions', desc: 연락처·사진 전체 접근 심볼}
+            - {regex: 'PHPickerViewController|CNContactPickerViewController|UIDocumentPickerViewController|kCLLocationAccuracyReduced|PHAccessLevel|CLAccuracyAuthorization|PHPickerConfiguration', desc: 선택기·축소 정확도 등 프라이버시 보호 대안 심볼}
+    refs: [https://mas.owasp.org/MASWE/MASVS-PRIVACY/MASWE-0069/]
+
+  - id: PRIVACY-06
+    group: PRIVACY
+    title: 프라이버시 관련 동작 사전 고지 미흡
+    masvs: MASVS-PRIVACY-2
+    maswe: [MASWE-0070]
+    mastg: []
+    mtop10: [M6]
+    platform: [android, ios]
+    severity: medium
+    method: manual
+    tags: [android-privacy, ios-privacy, transparency, user-awareness]
+    description: >
+      앱이 위치 공유, 연락처 업로드, 게시물 공개, 데이터의 제3자 전송, 백그라운드 수집 시작 등 프라이버시에 영향을 주는 동작을 수행하기 전에
+      그 범위(어떤 데이터가 누구에게 어느 기간 공개·전송되는지) 와 결과를 사용자가 인지할 수 있도록 알리지 않는 약점 (MASWE-0070).
+      사용자는 의도하지 않은 범위로 데이터가 공개·전송되어 통제권을 잃고, 공개 후 철회가 어려운 경우 피해가 지속됨.
+      점검 범위는 주요 프라이버시 관련 동작의 사전 안내 화면·문구, 안내 내용과 실제 전송·공개 범위의 일치 여부, 동작 후 되돌릴 수 있는 수단의 안내.
+    howto: |
+      [공통] 프라이버시 관련 동작 목록(위치·연락처·사진 접근과 업로드, 게시물·프로필 공개 설정 변경, 친구 추천을 위한 연락처 동기화, 데이터 제3자 제공, 백그라운드 위치·활동 추적 시작, 초대 메시지 발송) 을 작성하고 각 동작의 직전 화면을 캡처해 데이터 종류·수신자·공개 범위·기간·철회 방법이 설명되는지 평가. Burp Suite 로 동작 수행 시 전송되는 데이터(연락처 전체 업로드, 정밀 위치, 사진의 EXIF 위치 정보) 를 기록해 안내 문구와 대조하고, 안내가 없거나 안내보다 넓은 범위가 전송되면 취약으로 판단. 작업 중 범위 변경(친구 공개에서 전체 공개로 전환) 시 재안내 여부와 "자세히 보기" 링크의 실제 연결 여부 확인.
+      [Android] jadx 소스에서 연락처·위치·사진 업로드 호출 경로(ContactsContract 조회 후 네트워크 전송, FusedLocationProviderClient 결과 전송) 를 추적해 사용자 확인 다이얼로그를 거치는지 확인. Frida 로 업로드 API 호출 직전의 Activity·Fragment 를 기록.
+      [iOS] 동일한 경로를 Frida 로 추적하고(`-[CNContactStore enumerateContactsWithFetchRequest:error:usingBlock:]`, `-[CLLocationManager startUpdatingLocation]` 호출 후 전송 흐름), 사진 업로드 시 PHAsset 위치 메타데이터 제거 여부 확인. idevicesyslog 로 동작 시점의 로그를 관찰.
+    refs: [https://mas.owasp.org/MASWE/MASVS-PRIVACY/MASWE-0070/]
+
+  - id: PRIVACY-07
+    group: PRIVACY
+    title: 프라이버시 관련 동작 기본값 과다 공개
+    masvs: MASVS-PRIVACY-2
+    maswe: [MASWE-0071]
+    mastg: []
+    mtop10: [M6]
+    platform: [android, ios]
+    severity: medium
+    method: hybrid
+    tags: [android-privacy, ios-privacy, privacy-defaults, sdk-auto-collection]
+    description: >
+      앱이 분석·광고 수집, 위치 공유, 프로필 공개 범위, 마케팅 수신, 개인화 광고 등 프라이버시 관련 설정의 기본값을 사용자 동의 없이
+      가장 넓은 공개·수집 상태(옵트아웃 방식) 로 두거나 SDK 의 자동 수집 기본값을 그대로 사용하는 약점 (MASWE-0071).
+      다수 사용자는 기본값을 변경하지 않으므로 과도한 기본값은 사실상 동의 없는 수집·공개로 이어짐. 점검 범위는 설정 화면의 프라이버시
+      토글 초기값, SDK 자동 수집 설정(Firebase·Facebook·어트리뷰션 SDK), 신규 가입 시 프로필·게시물 공개 범위와 위치 정보의 기본 상태.
+    howto: |
+      [공통] 신규 계정으로 가입 직후 설정 화면의 프라이버시 관련 항목(맞춤 광고, 사용 통계 전송, 위치 기록, 프로필 공개 범위, 친구 찾기 허용, 마케팅 수신) 의 초기값을 캡처해 기록하고, 최소 공개·최소 수집이 기본인지 평가. 설정을 변경하기 전 캡처 세션에서 분석·광고 SDK 호스트 트래픽이 이미 발생하는지(flow.hosts 증적, `xraygun flows hosts`) 확인해 기본값과 실제 동작의 일치 여부 확인.
+      [Android] AndroidManifest.xml 의 meta-data(firebase_analytics_collection_enabled, google_analytics_adid_collection_enabled, com.facebook.sdk.AutoLogAppEventsEnabled, AdvertiserIDCollectionEnabled) 와 jadx 소스의 setAnalyticsCollectionEnabled·setCrashlyticsCollectionEnabled·setConsent·옵트아웃 API 호출 시점을 확인. 자동 점검 source.grep 은 자동 수집 비활성(false)·동의 처리 호출만 양호 근거로 수집하며, SDK 사용 앱에서 제어 코드가 없으면 자동 수집 기본값(활성) 이 적용되므로 확인필요로 남김. SharedPreferences·DataStore 의 설정 기본값(res/xml/*.xml 의 android:defaultValue, PreferenceManager.setDefaultValues) 을 `adb shell run-as <pkg> cat shared_prefs/*.xml` 로 가입 직후 값과 대조.
+      [iOS] Info.plist 의 FirebaseAutomaticScreenReportingEnabled·FirebaseCrashlyticsCollectionEnabled·FirebaseDataCollectionDefaultEnabled·FacebookAutoLogAppEventsEnabled·FacebookAdvertiserIDCollectionEnabled 값을 `plutil -p` 로 확인하고 objection `ios nsuserdefaults get` 으로 가입 직후 UserDefaults 의 설정 키 초기값을 확인. `+[FIRAnalytics setAnalyticsCollectionEnabled:]` 호출 여부와 시점은 운영자 작성 hooks/ 스크립트(objc-method 템플릿)로 기록.
+      [자동] flow.hosts 가 캡처 세션의 접속 호스트를 1차·제3자 SDK·미분류·IP 리터럴로 분류하고 동의 마커(`xraygun flows mark consent` 로 동의 화면 표시 시점을 기록) 이전의 분석·광고 호스트 접속을 30초 주기로 집계해 동의 전 접속은 확인필요, 호스트 분류 결과는 확인필요(미분류 호스트 소유 확인)로 1차 판정. 잔여 수동 단계: 설정 초기값 캡처, 기본값과 실제 수집 동작의 대조.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_pass
+          pass_summary: SDK 자동 수집 비활성·동의 처리 호출 확인 (옵트인 방식 구현 흔적)
+          absent_status: review
+          absent_summary: SDK 자동 수집 비활성·동의 처리 코드 없음 → Firebase·Facebook·어트리뷰션 SDK 의 자동 수집 기본값(활성) 이 동의 없이 적용될 가능성, 가입 직후 트래픽과 설정 초기값으로 확인
+          patterns:
+            - {regex: 'firebase_analytics_collection_deactivated|firebase_analytics_collection_enabled[^\n]*"false"|google_analytics_(adid_collection_enabled|ssaid_collection_enabled|automatic_screen_reporting_enabled)[^\n]*"false"|google_analytics_default_allow_(analytics_storage|ad_storage|ad_user_data|ad_personalization_signals)[^\n]*"false"|firebase_crashlytics_collection_enabled[^\n]*"false"|firebase_performance_collection_deactivated|firebase_performance_collection_enabled[^\n]*"false"|firebase_data_collection_default_enabled[^\n]*"false"', desc: Firebase·GA 자동 수집 비활성 meta-data (옵트인 전환)}
+            - {regex: 'setAnalyticsCollectionEnabled\s*\(\s*false|setCrashlyticsCollectionEnabled\s*\(\s*false|setPerformanceCollectionEnabled\s*\(\s*false|setDataCollectionDefaultEnabled\s*\(\s*false|setConsent\s*\(|ConsentStatus\.DENIED|ConsentType\.', desc: Firebase 수집 비활성·동의 모드 호출}
+            - {regex: 'setAutoLogAppEventsEnabled\s*\(\s*false|setAdvertiserIDCollectionEnabled\s*\(\s*false|setAutoInitEnabled\s*\(\s*false|(AutoLogAppEventsEnabled|AdvertiserIDCollectionEnabled|AutoInitEnabled|SKAdNetworkReportEnabled)[^\n]*(false|<false/>)', desc: Facebook SDK 자동 이벤트·광고 ID 수집 비활성 설정}
+            - {regex: 'setDisableAdvertisingIdentifiers\s*\(\s*true|setCollectIMEI\s*\(\s*false|setCollectAndroidID\s*\(\s*false|setCollectOaid\s*\(\s*false|anonymizeUser\s*\(\s*true|setSharingFilterForAllPartners|setSharingFilterForPartners|disableSKAdNetwork|setCoppaCompliantEnabled\s*\(\s*true|setConsentData\s*\(|enableTCFDataCollection|setThirdPartySharing\s*\(|disableThirdPartySharing\s*\(|trackThirdPartySharing|gdprForgetMe|setOptOut\s*\(\s*true|optOutTracking\s*\(|setTrackingEnabled\s*\(\s*false|trackingOptOut|waitForATTUserAuthorization|requestTrackingAuthorization', desc: 어트리뷰션·분석 SDK 수집 범위 축소·옵트아웃·동의 대기 호출}
+            - {regex: 'FirebaseAutomaticScreenReportingEnabled|FirebaseCrashlyticsCollectionEnabled|FirebaseDataCollectionDefaultEnabled|FirebaseAnalyticsCollectionEnabled|FirebaseAnalyticsCollectionDeactivated|FacebookAutoLogAppEventsEnabled|FacebookAdvertiserIDCollectionEnabled|FacebookAutoInitEnabled|GADDelayAppMeasurementInit', desc: iOS Info.plist SDK 수집 기본값 키 선언 (값은 plutil 로 확인)}
+            - {regex: '(analytics|marketing|personali[sz]ation|personali[sz]ed|advertising|tracking|data_?sharing|share_?(data|location|profile)|profile_?public|location_?sharing|recommend)[A-Za-z_]*(Enabled|_enabled|OptIn|_opt_in|Consent|_consent|Allowed|_allowed|Agreed|_agreed)\s*(:\s*Bool(ean)?\s*)?=\s*false|android:defaultValue\s*=\s*"false"[^\n]*(analytic|marketing|personali|advert|tracking|sharing|public|location|recommend)|(analytic|marketing|personali|advert|tracking|sharing|public|location|recommend)[^\n]*android:defaultValue\s*=\s*"false"|putBoolean\s*\(\s*"[^"]*(analytic|marketing|personali|advert|tracking|sharing|public|location|recommend)[^"]*"\s*,\s*false\s*\)', desc: 프라이버시 설정 기본값 false (옵트인 방식), flags: i}
+      - name: flow.hosts
+        interval: 30
+        timeout: 60
+    refs: [https://mas.owasp.org/MASWE/MASVS-PRIVACY/MASWE-0071/]
+
+  # ---------------------------------------------------------------- MASVS-PRIVACY-3
+  - id: PRIVACY-08
+    group: PRIVACY
+    title: 개인정보 처리방침 부재·불명확·실제 동작 불일치
+    masvs: MASVS-PRIVACY-3
+    maswe: [MASWE-0072]
+    mastg: []
+    mtop10: [M6]
+    covers: [COMMON-10]
+    platform: [android, ios]
+    severity: medium
+    method: hybrid
+    tags: [android-privacy, ios-privacy, privacy-policy, transparency]
+    description: >
+      앱이 수집·이용·제공·보관·파기하는 개인정보와 그 목적, 제3자·수탁자, 보유 기간, 이용자 권리를 설명하는 개인정보 처리방침을 제공하지
+      않거나, 앱과 스토어 등록 페이지에서 접근하기 어렵거나, 내용이 실제 수집·전송 동작과 다른 약점 (MASWE-0072). 처리방침이 부정확하면
+      사용자가 정보에 기반한 결정을 할 수 없고 개인정보 보호법·GDPR 등 법규와 스토어 정책 위반으로 이어짐. 점검 범위는 앱 내 접근 경로와
+      스토어 등록 정보의 정책 URL, 정책에 기재된 수집 항목·제공처와 실제 트래픽·SDK 동작의 일치 여부.
+    howto: |
+      [공통] 스토어 등록 페이지(Google Play 개발자 정보, App Store 앱 정보) 의 개인정보 처리방침 URL 과 앱 내 링크(설정·회원가입·로그인 화면) 를 열어 접근 가능 여부(로그인 전 접근, 가독성, 최신 개정일, 한국어 제공) 를 확인. 정책 본문에서 수집 항목·수집 방법·이용 목적·제3자 제공·처리 위탁·보유 기간·파기 절차·이용자 권리·연락처를 추출해 체크리스트로 정리하고, PRIVACY-09 의 SDK 인벤토리·트래픽 캡처(Burp Suite) 결과와 대조해 정책에 없는 수집 항목(광고 ID, 정밀 위치, 연락처) 이나 제공처(분석·광고 SDK 도메인) 가 있으면 취약으로 판단. 정책 URL 이 HTTP 평문이거나 404·만료 도메인이면 접근 불가로 기록.
+      [Android] jadx 소스와 res/values/strings.xml 에서 처리방침 URL 과 표시 화면(WebView·Custom Tabs) 을 확인하고, 해당 Activity 가 로그인 전에도 도달 가능한지 `adb shell am start` 로 실증.
+      [iOS] Localizable.strings·바이너리 문자열에서 처리방침 URL 을 찾고 SFSafariViewController·WKWebView 로 표시되는 화면에 도달하는 경로를 확인. App Store Connect 의 Privacy Nutrition Labels 와 정책 내용의 일치 여부는 PRIVACY-09 와 연계.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_pass
+          pass_summary: 개인정보 처리방침 링크·화면 참조 발견
+          absent_status: review
+          absent_summary: 개인정보 처리방침 링크·화면 참조 없음 → 앱 내 접근 경로 부재 가능성, 스토어 등록 정보와 화면에서 확인
+          exts: ['.java', '.kt', '.smali', '.xml', '.js', '.ts', '.tsx', '.swift', '.m', '.h', '.plist', '.json', '.html', '.strings', '.stringsdict', '.txt', '.md', '.properties']
+          patterns:
+            - {regex: 'privacy[-_ ]?policy|privacypolicy|privacy[-_ ]?notice|privacy[-_ ]?statement|개인정보\s*(처리|취급)\s*방침|개인정보\s*보호\s*정책|개인정보처리방침|개인정보취급방침|개인\s*\(?\s*신용\s*\)?\s*정보\s*(처리|취급)\s*방침|개인\s*\(?\s*신용\s*\)?\s*정보\s*보호\s*(정책|방침)', desc: 개인정보 처리방침 링크·화면 참조, flags: i}
+            - {regex: 'https?://[^\s"''<>]*(privacy|개인정보)[^\s"''<>]*', desc: 개인정보 처리방침 URL (이용약관·legal 페이지 URL 은 인정하지 않음, 접근 가능 여부 확인), flags: i}
+    refs: [https://mas.owasp.org/MASWE/MASVS-PRIVACY/MASWE-0072/]
+
+  - id: PRIVACY-09
+    group: PRIVACY
+    title: 스토어 데이터 수집 선언과 실제 수집 동작 불일치
+    masvs: MASVS-PRIVACY-3
+    maswe: [MASWE-0073]
+    mastg: [MASTG-TEST-0206, MASTG-TEST-0318, MASTG-TEST-0319]
+    mtop10: [M6]
+    covers: [COMMON-10]
+    platform: [android, ios]
+    severity: high
+    method: hybrid
+    tags: [android-privacy, ios-privacy, data-safety, nutrition-labels, sdk-inventory]
+    description: >
+      앱이 Google Play Data Safety 섹션·Apple Privacy Nutrition Labels 에 선언한 데이터 수집·공유 항목이 앱과 포함된 SDK 의 실제 동작
+      (위치·연락처·식별자·사용 기록 수집, 제3자 전송) 과 불일치하거나 누락되는 약점 (MASWE-0073). 선언되지 않은 개인정보 수집은 사용자
+      기만에 해당하고 스토어 정책 위반으로 앱 삭제·업데이트 거부 사유가 되며, 선언보다 넓은 수집은 법규 위반으로 이어짐. 점검 범위는
+      민감 데이터를 다루는 플랫폼·SDK API 참조와 런타임 호출, 네트워크 트래픽의 개인정보, 서드파티 SDK 인벤토리와 각 SDK 의 수집 항목, 스토어 선언 내용.
+    howto: |
+      [공통] 스토어 선언(Play Console Data Safety 양식 또는 앱 페이지의 데이터 보안 섹션, App Store 앱 개인정보 보호 섹션) 을 항목별(위치, 연락처, 식별자, 사용 데이터, 진단, 재무 정보 등 수집·공유·추적 여부) 로 표로 정리. 캡처 세션(`xraygun flows session start`)을 시작하고 앱의 모든 주요 기능을 수행해 flow.sensitive 가 요청 본문·헤더·쿼리에서 추출한 개인정보 항목과 입력 마커(traffic.pii_markers 로 지정한 테스트 계정 값)를 수신 호스트의 1차·제3자(SDK) 분류와 함께 선언표와 대조(MASTG-TEST-0206). 선언에 없는 항목·수신자가 있거나 "수집 안 함" 선언과 다르면 취약으로 판단. source.sdk_inventory 로 식별된 SDK 의 공식 데이터 수집 고지(Google Play SDK Index, 각 SDK 의 Data Safety 안내) 를 참조해 선언 누락 여부를 보강.
+      [Android] MASTG-TEST-0318: jadx 소스를 semgrep(MASTG 제공 규칙) 또는 source.grep 결과로 검색해 위치(LocationManager, FusedLocationProviderClient), 연락처(ContactsContract), 캘린더, 통화기록·SMS, 카메라·마이크, 건강·센서, 설치 앱 목록, 클립보드, 식별자 API 참조와 호출 주체(앱 패키지·SDK 패키지) 를 기록. MASTG-TEST-0319: SDK 식별·이벤트 API(FirebaseAnalytics.logEvent/setUserId, AppsFlyer, Adjust 등) 인자와 호출 주체는 hook.observe(sdk_data_android) 증적으로 기록하고 SDK 가 백그라운드에서 호출하는 민감 API 는 hook.observe(identifiers_android, PRIVACY-04) 증적과 교차 식별. `adb shell appops get <pkg>` 와 Android 12 이상 개인정보 보호 대시보드로 실제 접근 이력을 확인.
+      [iOS] `strings`·class-dump 로 CLLocationManager, CNContactStore, EKEventStore, HKHealthStore, AVCaptureDevice, PHPhotoLibrary, UIPasteboard, identifierForVendor, advertisingIdentifier 참조를 확인하고 SDK 식별·이벤트 API 의 호출 주체(앱 모듈·프레임워크)는 hook.observe(sdk_data_ios) 증적으로 기록. 설정의 개인정보 보호 및 보안 메뉴에서 앱 개인정보 보호 리포트(App Privacy Report) 를 활성화해 일정 기간 사용 후 데이터·센서 접근 이력과 접속 도메인을 추출해 Privacy Nutrition Labels 와 대조. SDK 별 Privacy Manifest(Frameworks/*/PrivacyInfo.xcprivacy) 의 NSPrivacyCollectedDataTypes 를 집계해 앱 선언과 비교하고 Privacy Manifest 세부 점검은 PRIVACY-10 과 연계.
+      [자동] hook.observe(sdk_data_android, sdk_data_ios) 가 분석·광고·어트리뷰션 SDK 의 식별·이벤트 API 인자(마스킹)를 30초 주기로 집계해 개인정보 패턴·입력 마커 전달(pii-pattern, marker)은 취약, 그 밖의 SDK 호출(sdk-call)은 확인필요, 미관측은 SDK 미사용 또는 기능 미수행으로 1차 판정. flow.sensitive(scan_responses, fail_on_third_party false) 는 캡처 세션 플로우에서 개인정보 마커의 평문/URL 쿼리 전송은 취약, 개인정보·자격증명 패턴 전송(1차·제3자 구분, 바이너리 추출 포함)은 확인필요, 입력 마커(traffic.pii_markers) 설정 상태의 미검출은 양호, 마커 미설정 상태의 미검출은 확인필요(점검자 입력값의 전송 추적 불가, 마커 설정 후 재평가)로 30초 주기로 판정(MASTG-TEST-0206). 결정적 플로우는 `xraygun flows pin FLOW_ID --item PRIVACY-09` 로 지정. 잔여 수동 단계: 스토어 선언표와 대조, SDK 공식 고지 확인.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_review
+          max_hits: 80
+          fail_summary: 민감 데이터 처리 API 참조 발견 → 스토어 데이터 수집 선언·트래픽 캡처 결과와 대조
+          pass_summary: 민감 데이터 처리 API 참조 없음 → SDK 내부 수집과 트래픽 내용을 동적 점검으로 확인
+          patterns:
+            - {regex: 'LocationManager\b|FusedLocationProviderClient|requestLocationUpdates\s*\(|getLastKnownLocation\s*\(|getLastLocation\s*\(|getCurrentLocation\s*\(|CLLocationManager|startUpdatingLocation|requestLocation\s*\(', desc: 위치 정보 수집 API}
+            - {regex: 'ContactsContract\b|CNContactStore|CNContactFetchRequest|AccountManager\.get\(|getAccountsByType\s*\(|getAccounts\s*\(', desc: 연락처·계정 정보 수집 API}
+            - {regex: 'CalendarContract\b|EKEventStore|CallLog\.Calls|Telephony\.(Sms|Mms|Threads)|SmsManager|content://sms|content://call_log', desc: 캘린더·통화 기록·SMS 접근 API}
+            - {regex: 'MediaRecorder\b|AudioRecord\b|AVAudioRecorder|AVCaptureSession|AVCaptureDevice|CameraX\b|ProcessCameraProvider|camera2\.CameraManager|Camera\.open\s*\(|UIImagePickerController|VideoCapture\b', desc: 카메라·마이크 수집 API}
+            - {regex: 'HealthConnectClient|HealthDataClient|HKHealthStore|HKQuery|SensorManager\b|TYPE_HEART_RATE|TYPE_STEP_COUNTER|CMMotionActivityManager|CMPedometer|ActivityRecognitionClient|BODY_SENSORS|ACTIVITY_RECOGNITION', desc: 건강·센서·활동 인식 데이터 수집 API}
+            - {regex: 'getInstalledPackages\s*\(|getInstalledApplications\s*\(|UsageStatsManager|NotificationListenerService|AccessibilityService\b|PACKAGE_USAGE_STATS|queryIntentActivities\s*\(', desc: 설치 앱·사용 기록·알림·접근성 데이터 수집 API}
+            - {regex: 'getPrimaryClip\s*\(|getPrimaryClipDescription\s*\(|UIPasteboard\.general\.(string|strings|items|url|urls|image|hasStrings)|generalPasteboard\][^\n]*\b(string|items|URL)\]', desc: 클립보드 읽기 API}
+            - {regex: 'BluetoothAdapter\b|BluetoothLeScanner|CBCentralManager|NfcAdapter\b|NFCNDEFReaderSession|NFCTagReaderSession|getScanResults\s*\(|getConnectionInfo\s*\(|WifiManager\b', desc: Bluetooth·NFC·Wi-Fi 주변 정보 수집 API}
+            - {regex: 'SpeechRecognizer\b|SFSpeechRecognizer|RecognizerIntent', desc: 음성 인식 데이터 수집 API}
+            - {regex: 'AdvertisingIdClient|getAdvertisingIdInfo|advertisingIdentifier|identifierForVendor|ANDROID_ID|getImei\s*\(|getDeviceId\s*\(', desc: 기기 식별자 수집 API (식별자 선언 대조)}
+            - {regex: '\.(logEvent|trackEvent|track|sendEvent|recordEvent|logCustomEvent|logPurchase|logRevenue|trackPurchase|logAdRevenue)\s*\(', desc: 분석·수익 이벤트 전송 호출 (사용·진단·재무 데이터 선언 대조)}
+      - name: source.sdk_inventory
+        params:
+          max_items: 80
+      - name: ios.binary_strings
+        params:
+          mode: match_is_review
+          fail_summary: 민감 데이터 처리 API·SDK 심볼 존재 → Privacy Nutrition Labels 선언과 대조
+          pass_summary: 민감 데이터 처리 API·SDK 심볼 없음 → 트래픽 내용을 동적 점검으로 확인
+          patterns:
+            - {regex: 'CLLocationManager|startUpdatingLocation|requestLocation', desc: 위치 정보 수집 API 심볼}
+            - {regex: 'CNContactStore|EKEventStore|HKHealthStore|CMMotionActivityManager|CMPedometer|SFSpeechRecognizer', desc: 연락처·캘린더·건강·모션·음성 데이터 수집 API 심볼}
+            - {regex: 'AVCaptureDevice|AVCaptureSession|AVAudioRecorder|UIImagePickerController|PHPhotoLibrary|PHAsset', desc: 카메라·마이크·사진 수집 API 심볼}
+            - {regex: 'UIPasteboard|generalPasteboard', desc: 클립보드 접근 API 심볼}
+            - {regex: 'CBCentralManager|NFCNDEFReaderSession|NFCTagReaderSession|CNCopyCurrentNetworkInfo|NEHotspotNetwork', desc: Bluetooth·NFC·Wi-Fi 정보 수집 API 심볼}
+            - {regex: 'identifierForVendor|advertisingIdentifier|ASIdentifierManager', desc: 기기 식별자 수집 API 심볼}
+            - {regex: 'FIRAnalytics|AppsFlyerLib|ADJConfig|Mixpanel|Amplitude|SEGAnalytics|Branch|Airbridge|Braze|Appboy|OneSignal|FBSDKAppEvents|GADMobileAds|ALSdk|IronSource|UnityAds|SentrySDK|Bugsnag|NewRelic|Datadog', desc: 분석·광고·어트리뷰션 SDK 심볼 (SDK 수집 항목 선언 대조)}
+      - name: hook.observe
+        interval: 30
+        timeout: 30
+        params:
+          scripts: [sdk_data_android, sdk_data_ios]
+          fail_tags: [pii-pattern, marker]
+          review_tags: [sdk-call]
+          summary_fail: "SDK 식별·이벤트 API 인자에 개인정보 패턴·입력 마커 {k}건({apis}) → 제3자 SDK 로 민감 사용자 데이터 공유"
+          summary_review: "SDK 호출 {n}건(개인정보 패턴 미일치) → 전달 값 수동 확인"
+          absent_summary: "SDK 식별·이벤트 API 호출 미관측(세션 {s}초) → SDK 미사용 또는 기능 미수행"
+      - name: flow.sensitive
+        interval: 30
+        timeout: 60
+        params:
+          fail_on_third_party: false
+          scan_responses: true
+    refs: [https://mas.owasp.org/MASWE/MASVS-PRIVACY/MASWE-0073/]
+
+  - id: PRIVACY-10
+    group: PRIVACY
+    title: iOS Privacy Manifest·Required Reason API·추적 도메인 선언 불일치
+    masvs: MASVS-PRIVACY-3
+    maswe: [MASWE-0073, MASWE-0074]
+    mastg: [MASTG-TEST-0281]
+    mtop10: [M6]
+    covers: [IOS-07]
+    platform: [ios]
+    severity: medium
+    method: hybrid
+    tags: [ios-privacy, privacy-manifest, required-reason-api, tracking-domains]
+    description: >
+      앱 번들과 포함된 서드파티 SDK 의 PrivacyInfo.xcprivacy 가 없거나, NSPrivacyCollectedDataTypes·NSPrivacyTracking·NSPrivacyTrackingDomains
+      선언이 실제 수집·추적 동작과 다르거나, 파일 타임스탬프·시스템 부팅 시간·디스크 공간·활성 키보드·UserDefaults 등 Required Reason API
+      사용에 대해 NSPrivacyAccessedAPITypes 에 승인된 사유 코드를 선언하지 않는 약점 (MASWE-0073, MASWE-0074). 미선언 추적 도메인은
+      ATT 거부 사용자의 추적 차단 대상에서 벗어나고, Required Reason API 미선언은 핑거프린팅 통제를 무력화하며 App Store 심사 거부 사유가 됨.
+      점검 범위는 앱·SDK 의 Privacy Manifest 존재와 키 구성, 바이너리의 Required Reason API 심볼과 추적 도메인 문자열, 런타임 접속 도메인.
+    howto: |
+      [iOS] MASTG-TEST-0281: `find Payload/<App>.app -name PrivacyInfo.xcprivacy` 로 앱·Frameworks·PlugIns 의 Privacy Manifest 를 수집하고 `plutil -p` 로 NSPrivacyTracking, NSPrivacyTrackingDomains, NSPrivacyCollectedDataTypes, NSPrivacyAccessedAPITypes 를 추출. `strings <실행파일> Frameworks/*/<프레임워크 실행파일> | grep -Ei "https?://|\.(com|io|net)"` 으로 도메인 문자열을 추출하고 앱 주요 기능 수행 중 캡처 세션의 접속 도메인(flow.hosts 증적, `xraygun flows hosts`) 또는 App Privacy Report 로 실제 접속 도메인을 수집해 traffic.tracker_list 로 지정한 추적 도메인 목록(DuckDuckGo Tracker Radar TDS, Exodus Privacy JSON, 도메인 목록 파일) 과 대조. 추적 도메인에 접속하면서 NSPrivacyTracking 이 false 이거나 NSPrivacyTrackingDomains 에 누락되면 취약으로 판단. ATT 거부 상태에서 해당 도메인 접속이 차단되는지 실증.
+      [iOS] Required Reason API: `strings`·`nm -u <실행파일>` 로 stat/fstat/lstat/getattrlist/fileModificationDate/creationDate(파일 타임스탬프), systemUptime/mach_absolute_time(부팅 시간), statfs/NSFileSystemFreeSize/volumeAvailableCapacity(디스크 공간), activeInputModes(활성 키보드), NSUserDefaults(UserDefaults) 심볼을 찾고 NSPrivacyAccessedAPITypes 의 카테고리(NSPrivacyAccessedAPICategoryFileTimestamp, SystemBootTime, DiskSpace, ActiveKeyboards, UserDefaults) 와 사유 코드(C617.1, 35F9.1, E174.1, 3EC4.1, CA92.1 등) 가 선언되어 있는지 대조. Xcode 의 Generate Privacy Report 로 생성한 집계 리포트 또는 App Store Connect 의 ITMS-91053 경고 메일 유무를 개발 측에 확인. 앱 Privacy Manifest 의 NSPrivacyCollectedDataTypes 가 PRIVACY-09 의 Nutrition Labels·실제 트래픽과 일치하는지 확인.
+      [자동] flow.hosts 가 캡처 세션의 접속 호스트를 traffic.tracker_list(번들 목록 없음, 운영자 지정) 와 대조하고 ios.privacy_manifest 결과의 NSPrivacyTrackingDomains(또는 declared_domains 파라미터) 선언 여부를 30초 주기로 평가해 추적 도메인 접속 + 미선언은 취약, 목록 미지정 시 호스트 분류만 확인필요, 접속 추적 도메인 전부 선언(또는 접속 없음)이면 양호로 1차 판정(MASTG-TEST-0281). 잔여 수동 단계: 추적 목록 출처 선택, ATT 거부 상태의 차단 실증, Required Reason API 사유 코드 대조.
+    checks:
+      - name: ios.privacy_manifest
+      - name: ios.binary_strings
+        params:
+          mode: match_is_review
+          max_hits: 80
+          fail_summary: Required Reason API 심볼 또는 추적·분석 도메인 문자열 존재 → PrivacyInfo.xcprivacy 의 NSPrivacyAccessedAPITypes·NSPrivacyTrackingDomains 선언과 대조
+          pass_summary: Required Reason API 심볼·추적 도메인 문자열 없음 → 런타임 접속 도메인을 트래픽 캡처로 확인
+          patterns:
+            - {regex: 'NSFileSystemFreeSize|NSFileSystemSize|statfs|statvfs|fstatfs|fstatvfs|getattrlist|fgetattrlist|getattrlistbulk|volumeAvailableCapacity|volumeTotalCapacity|systemFreeSize|systemSize', desc: 디스크 공간 API (DiskSpace 카테고리 선언 대조)}
+            - {regex: 'systemUptime|mach_absolute_time|mach_continuous_time|clock_gettime_nsec_np|kern\.boottime|KERN_BOOTTIME', desc: 시스템 부팅 시간 API (SystemBootTime 카테고리 선언 대조)}
+            - {regex: 'NSFileCreationDate|NSFileModificationDate|NSURLContentModificationDateKey|NSURLCreationDateKey|fileModificationDate|creationDate|contentModificationDate|\b_?(f|l)?stat(at)?(\$INODE64)?\b|st_mtime|st_birthtime', desc: 파일 타임스탬프 API (FileTimestamp 카테고리 선언 대조)}
+            - {regex: 'NSUserDefaults|standardUserDefaults|UserDefaults', desc: UserDefaults API (UserDefaults 카테고리 선언 대조)}
+            - {regex: 'activeInputModes|UITextInputMode', desc: 활성 키보드 API (ActiveKeyboards 카테고리 선언 대조)}
+            - {regex: '(?i)(app-measurement\.com|firebaseinstallations\.googleapis\.com|crashlytics\.com|crashlyticsreports|appsflyer\.com|appsflyersdk\.com|adjust\.com|adjust\.io|branch\.io|amplitude\.com|mixpanel\.com|segment\.io|segment\.com|graph\.facebook\.com|facebook\.com/tr|doubleclick\.net|googleadservices\.com|googlesyndication\.com|admob\.com|unityads\.unity3d\.com|applovin\.com|ironsrc\.com|vungle\.com|chartboost\.com|inmobi\.com|tapjoy\.com|airbridge\.io|braze\.com|appboy\.com|onesignal\.com|sentry\.io|bugsnag\.com|datadoghq\.com|newrelic\.com|dynatrace\.com|kochava\.com|singular\.net|tenjin\.io|flurry\.com|localytics\.com|criteo\.com|moloco\.com|pangle\.io|tiktok\.com|snapchat\.com|hotjar\.com|smartlook\.com|uxcam\.com|contentsquare\.com|clarity\.ms|bat\.bing\.com|analytics\.google\.com|googletagmanager\.com|google-analytics\.com)', desc: 알려진 추적·분석 도메인 문자열 (NSPrivacyTrackingDomains 선언 대조)}
+            - {regex: 'NSPrivacyTracking|NSPrivacyAccessedAPITypes|NSPrivacyCollectedDataTypes|PrivacyInfo\.xcprivacy', desc: Privacy Manifest 키 문자열 (번들 내 선언 파일 존재 대조)}
+      - name: source.grep
+        params:
+          mode: match_is_review
+          fail_summary: Privacy Manifest 선언·Required Reason API 호출·추적 SDK 의존성 발견 → 선언 내용과 실제 사용의 일치 여부 수동 확인
+          pass_summary: Privacy Manifest 선언·Required Reason API 호출 흔적 없음 → 번들 PrivacyInfo.xcprivacy 와 바이너리 심볼로 재확인
+          exts: ['.xcprivacy', '.plist', '.swift', '.m', '.mm', '.h', '.c', '.cpp', '.pbxproj', '.json', '.txt', '.lock', '.resolved', 'Podfile', '.podspec']
+          patterns:
+            - {regex: 'NSPrivacyTracking\b|NSPrivacyTrackingDomains|NSPrivacyAccessedAPITypes|NSPrivacyAccessedAPIType\b|NSPrivacyAccessedAPITypeReasons|NSPrivacyCollectedDataTypes|NSPrivacyCollectedDataType\b|NSPrivacyCollectedDataTypeLinked|NSPrivacyCollectedDataTypeTracking|NSPrivacyCollectedDataTypePurposes', desc: PrivacyInfo.xcprivacy 선언 키}
+            - {regex: 'NSPrivacyAccessedAPICategory(FileTimestamp|SystemBootTime|DiskSpace|ActiveKeyboards|UserDefaults)', desc: Required Reason API 카테고리 선언}
+            - {regex: 'UserDefaults\.standard|UserDefaults\(suiteName:|NSUserDefaults|standardUserDefaults|systemUptime|mach_absolute_time|mach_continuous_time|activeInputModes|volumeAvailableCapacity|NSFileSystemFreeSize|\.creationDate\b|\.modificationDate\b|contentModificationDateKey|creationDateKey|fileModificationDate|NSFileModificationDate|NSFileCreationDate|\b(stat|fstat|lstat|fstatat|statfs|statvfs|fstatfs|getattrlist|fgetattrlist|getattrlistbulk)\s*\(', desc: Required Reason API 호출 (NSPrivacyAccessedAPITypes 선언 필요)}
+            - {regex: 'NSUserTrackingUsageDescription|ATTrackingManager|requestTrackingAuthorization|advertisingIdentifier', desc: 추적 권한·광고 식별자 사용 (NSPrivacyTracking 선언 대조)}
+            - {regex: 'pod\s+[''"](Firebase/Analytics|FirebaseAnalytics|FirebaseCrashlytics|AppsFlyerFramework|Adjust|BranchSDK|Branch|Amplitude|Mixpanel|Analytics|Segment|FBSDKCoreKit|FacebookCore|Google-Mobile-Ads-SDK|AppLovinSDK|IronSourceSDK|UnityAds|Airbridge|BrazeKit|Appboy-iOS-SDK|OneSignalXCFramework|OneSignal|Sentry|Bugsnag|KochavaTracker|Singular-SDK|Flurry-iOS-SDK|Tenjin)[''"]?', desc: 추적·분석 SDK 의존성 선언 (SDK Privacy Manifest 포함 여부 확인)}
+            - {regex: '(?i)(app-measurement\.com|firebaseinstallations\.googleapis\.com|crashlytics\.com|appsflyer\.com|appsflyersdk\.com|adjust\.com|adjust\.io|branch\.io|amplitude\.com|mixpanel\.com|segment\.io|segment\.com|graph\.facebook\.com|doubleclick\.net|googleadservices\.com|googlesyndication\.com|admob\.com|unityads\.unity3d\.com|applovin\.com|ironsrc\.com|vungle\.com|chartboost\.com|inmobi\.com|tapjoy\.com|airbridge\.io|braze\.com|appboy\.com|onesignal\.com|sentry\.io|bugsnag\.com|datadoghq\.com|newrelic\.com|kochava\.com|singular\.net|tenjin\.io|flurry\.com|criteo\.com|moloco\.com|tiktok\.com|snapchat\.com|hotjar\.com|smartlook\.com|uxcam\.com|clarity\.ms|googletagmanager\.com|google-analytics\.com)', desc: 알려진 추적·분석 도메인 참조 (NSPrivacyTrackingDomains 선언 대조)}
+      - name: flow.hosts
+        interval: 30
+        timeout: 60
+    refs: [https://mas.owasp.org/MASWE/MASVS-PRIVACY/MASWE-0073/, https://mas.owasp.org/MASWE/MASVS-PRIVACY/MASWE-0074/]
+
+  - id: PRIVACY-11
+    group: PRIVACY
+    title: 재현 가능 빌드 미제공
+    masvs: MASVS-PRIVACY-3
+    maswe: [MASWE-0075]
+    mastg: []
+    mtop10: [M6, M2]
+    platform: [android, ios]
+    severity: low
+    method: hybrid
+    tags: [android-privacy, ios-privacy, reproducible-builds, supply-chain]
+    description: >
+      동일한 소스·의존성·도구 체인으로 다시 빌드했을 때 배포 바이너리와 비트 단위로 동일한 결과가 나오지 않아, 배포된 앱이 공개·심사된
+      소스로부터 변조 없이 빌드되었음을 독립적으로 검증할 수 없는 약점 (MASWE-0075). 재현 불가능한 빌드는 빌드 환경 침해나 악의적 수정
+      (추적 코드·백도어 삽입) 을 탐지하기 어렵게 하며, 공개 소스 기반 앱의 투명성 보장을 무력화함. 점검 범위는 빌드 시각·커밋 해시·환경 변수 등
+      비결정 요소 삽입, 서명·의존성 메타데이터 처리, 개발 측의 재현 빌드 절차와 검증 기록.
+    howto: |
+      [공통] 개발 측에 빌드 도구 체인 버전(JDK·AGP·Gradle·NDK, Xcode·Swift) 과 빌드 절차 문서, 재현 빌드 검증 기록 제출을 요청. 제공된 소스를 동일 환경(컨테이너·고정 버전) 에서 두 번 빌드해 산출물 해시(sha256sum) 를 비교하고, 배포본과도 서명 영역을 제외한 비교를 수행.
+      [Android] `apksigner verify --print-certs app.apk` 로 서명 확인 후 `apktool d` 결과 또는 `diffoscope app-store.apk app-rebuilt.apk` 로 classes.dex·resources.arsc·네이티브 라이브러리·META-INF 차이를 분석. 자동 점검 source.grep 은 재현 빌드 설정 흔적만 양호 근거로 수집하며 흔적이 없으면 확인필요로 남김(비결정 요소 부재만으로 양호로 보지 않음). build.gradle 의 buildConfigField/resValue 에 빌드 시각·커밋 해시·난수 삽입, dependenciesInfo 의 includeInApk/includeInBundle(기본 true 이면 Google 서명 메타데이터가 삽입되어 재현 불가), R8 매핑·minify 설정 고정, 아카이브 작업의 preserveFileTimestamps=false·reproducibleFileOrder=true 설정 여부를 확인. F-Droid 류 재현 빌드 사례(apksigcopier 로 서명 복사 후 비교) 를 참고.
+      [iOS] 동일 Xcode 버전으로 Archive 한 .app 과 배포 IPA 의 Payload/<App>.app 을 `codesign --remove-signature` 후 `diffoscope` 또는 `cmp` 로 비교하고 Mach-O 의 LC_UUID, 빌드 시각(__DATE__/__TIME__), Swift 컴파일러 버전 차이를 `otool -l`, `strings` 로 확인. App Store 재서명·암호화(FairPlay) 로 완전 비교가 불가능하면 TestFlight 또는 Ad-Hoc 배포본으로 비교하고 개발 측 검증 절차를 증적으로 기록.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_pass
+          pass_summary: 재현 가능 빌드 설정 흔적 확인 (결정적 아카이브·의존성 메타데이터 제외·SOURCE_DATE_EPOCH 등)
+          absent_status: review
+          absent_summary: 재현 가능 빌드 설정 흔적 없음 → 재현 빌드 미제공 가능성, 개발 측 빌드 절차·도구 체인 고정 여부와 재빌드 해시 비교로 확정 (빌드 시각·커밋 해시 삽입 여부는 build.gradle 의 buildConfigField·resValue 에서 수동 확인)
+          exts: ['.gradle', '.kts', '.properties', '.toml', '.pbxproj', '.xcconfig', '.sh', '.yml', '.yaml', '.json', '.txt', '.md', '.mk', 'Podfile', '.lock', '.resolved']
+          patterns:
+            - {regex: 'SOURCE_DATE_EPOCH|ZERO_AR_DATE|reproducibleFileOrder\s*=?\s*true|isReproducibleFileOrder\s*=\s*true|preserveFileTimestamps\s*=?\s*false|isPreserveFileTimestamps\s*=\s*false', desc: 결정적 아카이브·타임스탬프 고정 설정}
+            - {regex: 'includeInApk\s*=?\s*false|includeInBundle\s*=?\s*false', desc: Google 의존성 메타데이터 제외 (dependenciesInfo)}
+            - {regex: '(?i)reproducible[-_ ]?builds?|apksigcopier|diffoscope|-Xlinker\s+-no_uuid|-frandom-seed|-fdebug-prefix-map|-ffile-prefix-map|SWIFT_DETERMINISTIC_HASHING', desc: 재현 빌드 절차·컴파일러 결정성 옵션 참조}
+    refs: [https://mas.owasp.org/MASWE/MASVS-PRIVACY/MASWE-0075/]
+
+  # ---------------------------------------------------------------- MASVS-PRIVACY-4
+  - id: PRIVACY-12
+    group: PRIVACY
+    title: 사용자 데이터 관리 기능(삭제·내보내기·정정) 부재
+    masvs: MASVS-PRIVACY-4
+    maswe: [MASWE-0076]
+    mastg: []
+    mtop10: [M6]
+    platform: [android, ios]
+    severity: medium
+    method: hybrid
+    tags: [android-privacy, ios-privacy, data-subject-rights, account-deletion]
+    description: >
+      앱이 사용자가 자신의 개인정보를 열람·정정·삭제·내보내기(이동) 하고 계정을 삭제할 수 있는 수단을 앱 내에서 제공하지 않거나,
+      고객센터 이메일 요청 등 간접 경로에만 의존하거나, 삭제 후에도 서버·백업·제3자에 데이터가 남는 약점 (MASWE-0076).
+      이용자 권리(개인정보 보호법·GDPR 의 열람·정정·삭제·이동권) 와 스토어 정책(Google Play·App Store 의 앱 내 계정 삭제 요건) 위반이며,
+      사용자가 수집을 중단시킬 수 없어 데이터가 무기한 축적됨. 점검 범위는 앱 내 데이터 관리 화면·기능의 존재와 접근성, 삭제·내보내기 요청의
+      실제 처리 결과, 보유 기간·파기 안내.
+    howto: |
+      [공통] 설정·계정 메뉴에서 개인정보 열람·수정, 계정 삭제(탈퇴), 데이터 내보내기, 활동 기록 삭제 기능의 존재와 접근 단계(로그인 후 3단계 이내) 를 확인하고 화면을 캡처. 테스트 계정으로 계정 삭제를 실행한 뒤 동일 자격증명으로 로그인·API 호출(Burp Suite 로 세션 토큰 재사용) 이 거부되는지, 프로필·게시물이 다른 사용자에게 보이지 않는지, 분석·광고 SDK 로 전송되던 사용자 ID 가 중단되는지 확인. 삭제 유예 기간·백업 보관 기간이 안내되는지와 처리방침의 보유 기간 기재가 일치하는지 확인. 내보내기 결과물이 기계 판독 가능 형식(JSON·CSV) 인지와 모든 수집 항목을 포함하는지 확인. 계정 삭제가 웹에서만 가능하면 스토어 정책 요건(앱 내 또는 앱 내 링크 제공) 충족 여부를 기록.
+      [Android] jadx 소스에서 계정 삭제·데이터 내보내기 API 엔드포인트(delete, withdraw, export) 호출과 Play Console 의 계정 삭제 URL 선언 일치 여부 확인. 금융 앱의 /withdraw(출금)·/deactivate(카드 정지) 경로는 계정 탈퇴와 구분해 해석(자동 점검은 account/member/user 문맥이 있는 경로만 탈퇴 기능으로 인정). `adb shell run-as <pkg>` 로 로컬 데이터(shared_prefs, databases) 가 삭제 후 정리되는지 확인.
+      [iOS] 바이너리 문자열·Localizable.strings 에서 계정 삭제 화면 문자열과 엔드포인트를 확인하고 objection `ios nsuserdefaults get`·`ios keychain dump` 로 삭제 후 로컬 데이터·Keychain 항목 잔존 여부 확인.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_pass
+          pass_summary: 계정 삭제·데이터 관리 기능 참조 발견
+          absent_status: review
+          absent_summary: 계정 삭제·내보내기·정정 기능 참조 없음 → 앱 내 데이터 관리 수단 부재 가능성, 화면과 스토어 정책 준수 여부 확인
+          exts: ['.java', '.kt', '.smali', '.xml', '.js', '.ts', '.tsx', '.swift', '.m', '.h', '.plist', '.json', '.html', '.strings', '.stringsdict', '.txt', '.md', '.properties']
+          patterns:
+            - {regex: 'delete[_\s-]?(my[_\s-]?)?account|account[_\s-]?delet|remove[_\s-]?account|close[_\s-]?account|deactivat(e|ion)[_\s-]?(my[_\s-]?)?account|account[_\s-]?deactivat|회원\s*탈퇴|계정\s*(삭제|탈퇴|해지)|탈퇴하기|탈퇴\s*(신청|요청)|withdraw(al)?[_\s-]?(member|account|user)|(member|account|user)[_\s-]?withdraw(al)?|/(account|member|user)s?/(delete|withdraw|withdrawal|deactivate|unregister|close)\b|/(delete|withdraw|unregister|deactivate)[_-]?(account|member|user)\b', desc: 계정 삭제·탈퇴 기능 참조 (계정 문맥 없는 /withdraw 출금·/deactivate 카드 정지 경로 제외), flags: i}
+            - {regex: 'export[_\s-]?(my[_\s-]?)?data|download[_\s-]?(my[_\s-]?)?(data|information)|data[_\s-]?(export|download|portability|takeout)|내\s*(정보|데이터)\s*(다운로드|내보내기)|개인정보\s*(다운로드|내보내기|이동|전송\s*요구)', desc: 데이터 내보내기(이동권) 기능 참조, flags: i}
+            - {regex: 'edit[_\s-]?profile|update[_\s-]?profile|profile[_\s-]?(edit|update)|개인정보\s*(수정|변경|열람|조회)|회원\s*정보\s*(수정|변경)|내\s*정보\s*(관리|수정|변경)', desc: 개인정보 열람·정정 기능 참조 (단순 프로필 설정 화면 문자열 제외), flags: i}
+            - {regex: '(clear|delete|erase|remove)[_\s-]?(my[_\s-]?|all[_\s-]?)?(history|search[_\s-]?history|activity|activities|watch[_\s-]?history|location[_\s-]?history)|기록\s*삭제|히스토리\s*삭제|활동\s*기록\s*삭제|위치\s*기록\s*삭제|retention[_\s-]?(period|policy|days)|보유\s*기간|보관\s*기간', desc: 활동 기록 삭제·보유 기간 참조, flags: i}
+    refs: [https://mas.owasp.org/MASWE/MASVS-PRIVACY/MASWE-0076/]
+
+  - id: PRIVACY-13
+    group: PRIVACY
+    title: 사용자 데이터 공개 범위 통제 미흡
+    masvs: MASVS-PRIVACY-4
+    maswe: [MASWE-0077]
+    mastg: []
+    mtop10: [M6]
+    platform: [android, ios]
+    severity: medium
+    method: manual
+    tags: [android-privacy, ios-privacy, data-visibility, user-control]
+    description: >
+      앱이 프로필·게시물·위치·활동 상태·연락처 기반 친구 추천 등 사용자 데이터가 다른 사용자, 검색 엔진, 제3자 앱, 주변 기기에 공개되는
+      범위를 사용자가 설정하고 변경할 수 있는 통제 수단을 제공하지 않거나, 통제 수단이 있어도 실제 공개 범위에 적용되지 않는 약점 (MASWE-0077).
+      공개 범위를 통제할 수 없으면 스토킹·프로파일링·신상 노출 등 사용자에 대한 직접적 위해로 이어짐. 점검 범위는 공개 범위 설정 항목의
+      존재와 세분화, 설정 변경이 API 응답·검색·타 사용자 화면에 반영되는지, 비공개 데이터가 API 응답에 포함되는지.
+    howto: |
+      [공통] 두 개의 테스트 계정(A: 데이터 소유자, B: 다른 사용자·비로그인) 을 준비해 A 의 프로필 항목(이름, 사진, 전화번호, 이메일, 위치, 생년월일, 활동 상태, 게시물, 팔로워 목록) 별로 공개 범위 설정(전체 공개·친구·비공개) 이 제공되는지 확인. A 가 각 항목을 비공개로 설정한 뒤 B 의 화면·검색 결과·외부 공유 링크에서 해당 항목이 보이지 않는지 확인하고, Burp Suite 로 B 세션의 API 응답 본문에 비공개 항목(전화번호, 이메일, 정밀 좌표, 내부 ID) 이 포함되는지 확인(화면에는 숨기고 응답에 포함되면 취약). 연락처 기반 친구 추천·전화번호 검색 노출을 거부할 수 있는지, 위치 공유의 정밀도·기간 통제가 있는지, 게시물의 공개 범위가 사후 변경 가능한지 확인. 검색 엔진 색인·공개 프로필 URL 의 noindex 설정은 보조 증적으로 기록.
+      [Android] jadx 소스에서 공개 범위 설정이 서버 API 파라미터(visibility, privacy, scope) 로 전달되는지와 클라이언트 측 필터링에만 의존하는지 확인.
+      [iOS] 동일 절차를 수행하고 Frida 로 응답 파싱 모델에 비공개 필드가 존재하는지 확인(ObjC.classes 의 모델 프로퍼티 덤프).
+    refs: [https://mas.owasp.org/MASWE/MASVS-PRIVACY/MASWE-0077/]
+
+  - id: PRIVACY-14
+    group: PRIVACY
+    title: 데이터 처리 전 동의 획득 미흡 및 모호한 동의 방식
+    masvs: MASVS-PRIVACY-4
+    maswe: [MASWE-0078]
+    mastg: []
+    mtop10: [M6]
+    platform: [android, ios]
+    severity: high
+    method: hybrid
+    tags: [android-privacy, ios-privacy, consent, att, cmp]
+    description: >
+      앱이 개인정보 수집·분석·광고 식별자 추적·마케팅 활용 등 데이터 처리를 시작하기 전에 명시적·개별적·사전적 동의를 받지 않거나,
+      동의 요청이 모호하거나 여러 목적을 묶어 일괄 처리하거나, 거부 시 서비스 이용을 부당하게 제한하거나, 체크박스를 사전 선택하는 약점
+      (MASWE-0078). 동의 없는 처리는 개인정보 보호법·GDPR·Apple ATT 정책 위반이며, 사용자는 처리 사실을 알지 못한 채 데이터가 제3자에 제공됨.
+      점검 범위는 동의 화면의 구성(목적별 분리, 필수·선택 구분, 기본 미선택, 철회 수단), 동의 이전에 발생하는 SDK 초기화·식별자 수집·네트워크 전송,
+      iOS ATT 요청 시점과 거부 시 처리, 동의 기록의 저장·재동의 처리.
+    howto: |
+      [공통] 앱 삭제 후 재설치해 캡처 세션(`xraygun flows session start`)을 시작한 상태로 최초 실행하고, 동의 화면 표시 시점을 `xraygun flows mark consent` 로 기록한 뒤 동의 화면 표시 전·동의 거부 후에 분석·광고·어트리뷰션 SDK 엔드포인트(app-measurement.com, appsflyer.com, adjust.com, graph.facebook.com, amplitude.com, mixpanel.com 등) 로 식별자·이벤트가 전송되는지 flow.hosts 증적으로 확인. 동의 화면에서 목적별 분리 동의(필수·선택, 마케팅, 제3자 제공, 광고 식별자), 사전 선택 체크박스 부재, 거부 버튼의 동등한 접근성, 동의 내용의 구체성, 철회 경로(설정 메뉴) 를 평가. CMP(UMP, OneTrust, Didomi 등) 사용 시 TCF 문자열(IABTCF_TCString) 저장 값과 SDK 의 동의 신호 반영 여부 확인.
+      [Android] jadx 소스에서 FirebaseApp.initializeApp·AppsFlyerLib.start·Adjust.onCreate·MobileAds.initialize 등 SDK 초기화 위치(Application.onCreate, ContentProvider 자동 초기화) 와 동의 저장 플래그 확인 분기 순서를 추적. Firebase 자동 초기화 억제(firebase_analytics_collection_deactivated, FirebaseInitProvider 제거) 와 setConsent(ConsentType) 호출 여부 확인. `FirebaseAnalytics.logEvent` 호출 시점은 hook.observe(sdk_data_android, PRIVACY-09) 증적으로 기록하고 동의 플래그 값과 대조. `adb shell run-as <pkg> cat shared_prefs/*.xml` 에서 동의 기록 키·시각 저장 여부 확인.
+      [iOS] Info.plist 의 NSUserTrackingUsageDescription 과 `+[ATTrackingManager requestTrackingAuthorizationWithCompletionHandler:]` 호출 시점(첫 화면 즉시 요청·사전 설명 화면 유무) 은 hook.observe(identifiers_ios, PRIVACY-04) 증적(att-status)으로 기록하고, 거부(denied) 상태에서 `-[ASIdentifierManager advertisingIdentifier]` 가 0 값인지와 다른 식별자(IDFV·이메일 해시) 로 추적을 대체하는지 확인. 동의 전 `+[FIRApp configure]`, AppsFlyerLib.shared().start(), Adjust.appDidLaunch 등 초기화와 네트워크 전송 발생 여부를 flow.hosts 의 동의 전 접속 증적으로 확인. objection `ios nsuserdefaults get` 으로 동의 저장 값 확인.
+      [자동] flow.hosts 가 캡처 세션의 접속 호스트를 분류하고 동의 마커(`xraygun flows mark consent`) 이전의 분석·광고 호스트 접속을 30초 주기로 집계해 동의 전 접속은 확인필요(동의 전 수집 여부 확인), 미분류 호스트는 확인필요로 1차 판정. 잔여 수동 단계: 동의 화면 구성 평가(목적별 분리·사전 선택·철회 경로), CMP 동의 신호 반영 확인.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_review
+          fail_summary: 동의 처리·SDK 초기화 코드 발견 → 동의 획득 이전 초기화·전송 여부와 동의 화면 구성 수동 확인
+          pass_summary: 동의 처리·SDK 초기화 코드 없음 → 최초 실행 트래픽 캡처로 동의 전 전송 여부 확인
+          patterns:
+            - {regex: 'UserMessagingPlatform|ConsentInformation|ConsentForm\b|ConsentRequestParameters|UMPConsentInformation|UMPConsentForm|IABTCF_|IABUSPrivacy_String|IABGPP_|OneTrust|OTPublishersHeadlessSDK|Didomi|Usercentrics|Sourcepoint|SPConsentManager|Cookiebot|Axeptio|Klaro|TrustArc|Quantcast|Osano|Iubenda|Termly|CMPManager|ConsentManager', desc: 동의 관리 플랫폼(CMP)·TCF 사용 흔적}
+            - {regex: 'requestTrackingAuthorization|ATTrackingManager|NSUserTrackingUsageDescription|trackingAuthorizationStatus', desc: iOS 앱 추적 투명성(ATT) 요청 처리}
+            - {regex: '\b(set|update|save|store|has|is|get|check|require|show|request)[A-Za-z]*(Consent|Agreement|OptIn|TermsAccept|PrivacyAccept)[A-Za-z]*\s*\(|ConsentStatus|consent_?(given|granted|status|version|date|timestamp)|privacy_?(accepted|agreed|consent)|terms_?(accepted|agreed)|marketing_?(consent|agreed|opt_?in)|(수신\s*동의|마케팅\s*동의|개인정보\s*(수집|이용|제공)\s*동의|제3자\s*제공\s*동의|선택\s*동의|필수\s*동의)', desc: 동의 상태 처리 코드 (저장·확인 시점 확인), flags: i}
+            - {regex: 'FirebaseApp\.(initializeApp|configure)|FirebaseAnalytics\.getInstance|Firebase\.analytics|AppsFlyerLib\.(getInstance|shared)|Adjust\.(onCreate|appDidLaunch|initSdk)|Mixpanel\.(getInstance|initialize|mainInstance)|Amplitude\.(getInstance|instance)|Analytics\.(with|setup|shared)\s*\(|Branch\.(getAutoInstance|getInstance)|Airbridge\.(init|initialize)|Braze\.(configure|getInstance)|Sentry\.init|SentrySDK\.start|FacebookSdk\.sdkInitialize|FacebookSdk\.setAutoInitEnabled|ApplicationDelegate\.shared\.application|FBSDKApplicationDelegate|MobileAds\.initialize|GADMobileAds\.sharedInstance|AppLovinSdk\.getInstance|ALSdk\.shared|IronSource\.init|UnityAds\.initialize|OneSignal\.(initWithContext|initialize|setAppId)|Kochava|Singular\.(init|start)|Tenjin', desc: 분석·광고·어트리뷰션 SDK 초기화 호출 (동의 획득 이전 호출 여부 확인)}
+            - {regex: '(isChecked|checked|isOn|isSelected)\s*=\s*true[^\n]*(consent|agree|동의|marketing|privacy|terms)|(consent|agree|동의|marketing|privacy|terms)[^\n]*(isChecked|checked|isOn|isSelected)\s*=\s*true|android:checked\s*=\s*"true"', desc: 동의 체크박스 사전 선택 가능성, flags: i}
+            - {regex: '(agree|accept|consent|동의)[_\s]*(all|to_?all|everything|전체)|전체\s*동의|모두\s*동의|일괄\s*동의|selectAll[^\n]*(agree|consent)', desc: 일괄 동의(전체 동의) 처리 (목적별 분리 여부 확인), flags: i}
+            - {regex: 'setConsent\s*\(|ConsentType\.(AD_STORAGE|ANALYTICS_STORAGE|AD_USER_DATA|AD_PERSONALIZATION)|ConsentStatus\.(GRANTED|DENIED)|firebase_analytics_collection_deactivated|FirebaseAnalyticsCollectionDeactivated|setTrackingEnabled|setOptOut|optOutTracking|enableTracking', desc: SDK 동의 신호 전달·자동 수집 억제 호출 (동의 전 수집 차단 확인)}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_review
+          fail_summary: ATT·CMP·분석 SDK 심볼 존재 → 동의 요청 시점과 동의 전 SDK 초기화·전송 여부 확인
+          pass_summary: ATT·CMP·분석 SDK 심볼 없음 → 자사 API 의 동의 전 전송 여부를 트래픽 캡처로 확인
+          patterns:
+            - {regex: 'ATTrackingManager|requestTrackingAuthorizationWithCompletionHandler:|trackingAuthorizationStatus|NSUserTrackingUsageDescription', desc: ATT 추적 권한 요청 심볼}
+            - {regex: 'UMPConsentInformation|UMPConsentForm|OneTrust|OTPublishersHeadlessSDK|Didomi|Usercentrics|SPConsentManager|IABTCF_|IABUSPrivacy_String|IABGPP_', desc: 동의 관리 플랫폼(CMP)·TCF 심볼}
+            - {regex: 'FIRApp|FirebaseApp|AppsFlyerLib|ADJConfig|Mixpanel|Amplitude|SEGAnalytics|Branch|Airbridge|Appboy|Braze|SentrySDK|FBSDKApplicationDelegate|FBSDKAppEvents|GADMobileAds|ALSdk|IronSource|UnityAds|OneSignal|KochavaTracker|Singular|TenjinSDK', desc: 분석·광고·어트리뷰션 SDK 심볼 (초기화 시점·동의 연동 확인)}
+      - name: flow.hosts
+        interval: 30
+        timeout: 60
+    refs: [https://mas.owasp.org/MASWE/MASVS-PRIVACY/MASWE-0078/]

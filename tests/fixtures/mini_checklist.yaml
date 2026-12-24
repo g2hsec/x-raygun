@@ -1,0 +1,253 @@
+# TUI/통합 테스트용 소형 체크리스트 (10개 항목, 4개 그룹).
+# 플러그인은 manifest.debuggable, manifest.allow_backup, source.grep, adb.root_detection, adb.logcat_sensitive 만 사용.
+# 정적 분석 입력(manifest, source_dir)이 없는 테스트 대상에서는 해당 점검이 skip 되어 항목이 미점검으로 남는다.
+name: mini_checklist
+version: "test-1"
+groups:
+  - id: STORAGE
+    title: 저장소 (MASVS-STORAGE)
+    description: 단말 내 민감 데이터의 안전한 저장과 유출 방지
+  - id: PLATFORM
+    title: 플랫폼 상호작용 (MASVS-PLATFORM)
+    description: IPC, WebView, 사용자 인터페이스를 통한 민감 데이터 노출 방지
+  - id: RESILIENCE
+    title: 복원력 (MASVS-RESILIENCE)
+    description: 리버스 엔지니어링·변조 환경에 대한 탐지와 방어
+  - id: NETWORK
+    title: 네트워크 (MASVS-NETWORK)
+    description: 전송 구간 암호화와 서버 신뢰 검증
+items:
+  # ---------------------------------------------------------------- STORAGE
+  - id: STORAGE-01
+    group: STORAGE
+    title: 내부 저장소 민감 데이터 비암호화 저장
+    masvs: MASVS-STORAGE-1
+    maswe: [MASWE-0001]
+    mastg: [MASTG-TEST-0207]
+    mtop10: [M9]
+    covers: [COMMON-02]
+    platform: [android, ios]
+    severity: high
+    method: hybrid
+    tags: [android-storage, ios-storage]
+    description: >
+      앱이 인증 토큰, 비밀번호, 개인정보를 앱 샌드박스 내부 저장소에 암호화 없이 저장하는 약점 (MASWE-0001).
+      루팅·탈옥 기기, 백업 추출, 잘못된 파일 권한을 통해 저장 파일에 접근되면 민감 데이터가 직접 노출됨.
+      점검 범위는 SharedPreferences, SQLite, 내부 파일(Android) 과 UserDefaults, plist, CoreData(iOS).
+    howto: |
+      [공통] 로그인·개인정보 조회 후 앱 데이터 디렉터리를 추출해 토큰, 비밀번호, 개인정보의 평문 존재 여부 확인.
+      [Android] MASTG-TEST-0207: adb shell run-as <pkg> 또는 su 로 /data/data/<pkg>/shared_prefs, databases, files 열람 후 adb pull 로 추출.
+      [iOS] 탈옥 기기에서 /var/mobile/Containers/Data/Application/<UUID>/ 의 Documents, Library/Preferences 확인, objection ios plist cat 으로 내용 열람.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_fail
+          fail_summary: 민감 데이터 평문 저장 API 사용 흔적
+          pass_summary: 민감 키 저장 패턴 없음 → 저장 API 사용 범위는 수동 확인
+          patterns:
+            - {regex: 'MODE_WORLD_READABLE|MODE_WORLD_WRITEABLE', desc: world-readable 파일 모드}
+            - {regex: 'putString\(\s*"[^"]*(pass|pwd|pin|token|secret|card)[^"]*"', desc: SharedPreferences 민감 키 저장, flags: i}
+    refs: [https://mas.owasp.org/MASWE/MASVS-STORAGE/MASWE-0001/]
+
+  - id: STORAGE-02
+    group: STORAGE
+    title: 백업 대상에서 민감 데이터 미제외 (allowBackup)
+    masvs: MASVS-STORAGE-2
+    maswe: [MASWE-0006]
+    mastg: [MASTG-TEST-0216, MASTG-TEST-0262]
+    mtop10: [M9]
+    covers: [AND-01]
+    platform: [android]
+    severity: high
+    method: auto
+    tags: [android-manifest, backup]
+    description: >
+      android:allowBackup 이 활성화된 상태에서 dataExtractionRules/fullBackupContent 규칙으로 민감 파일을 제외하지 않는 약점 (MASWE-0006).
+      adb backup 또는 클라우드 백업으로 shared_prefs, databases 가 추출되어 인증 토큰·개인정보가 노출됨.
+    howto: |
+      [Android] MASTG-TEST-0216: AndroidManifest.xml 의 android:allowBackup, android:dataExtractionRules, android:fullBackupContent 값 확인.
+      MASTG-TEST-0262: res/xml 백업 규칙의 exclude 목록이 인증 토큰·개인정보 저장 파일을 포함하는지 확인. adb backup 으로 실제 추출 여부 실증.
+    checks:
+      - name: manifest.allow_backup
+    refs: [https://mas.owasp.org/MASWE/MASVS-STORAGE/MASWE-0006/]
+
+  - id: STORAGE-03
+    group: STORAGE
+    title: 앱 패키지 내 하드코딩 시크릿
+    masvs: MASVS-STORAGE-1
+    maswe: [MASWE-0004]
+    mastg: [MASTG-TEST-0212, MASTG-TEST-0213]
+    mtop10: [M1, M9]
+    covers: [COMMON-01]
+    platform: [android, ios]
+    severity: high
+    method: hybrid
+    tags: [secrets]
+    description: >
+      API 키, 비밀번호, 암호화 키 등 시크릿이 소스 코드·리소스·바이너리 문자열에 하드코딩된 약점 (MASWE-0004).
+      디컴파일 또는 strings 분석만으로 추출되어 백엔드 API 남용, 데이터 복호화로 이어짐.
+    howto: |
+      [공통] jadx/apktool 또는 strings 로 추출한 문자열에서 API 키, 토큰, 비밀번호, Base64 키 패턴 검색. 발견된 값은 실제 사용 여부와 권한 범위 확인.
+      [Android] MASTG-TEST-0212: 소스에서 SecretKeySpec, IvParameterSpec 에 전달되는 상수 확인.
+      [iOS] MASTG-TEST-0213: 바이너리·plist 의 상수 키 참조 확인.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_fail
+          fail_summary: 하드코딩 시크릿 추정 문자열
+          pass_summary: 시크릿 패턴 없음 → 바이너리 문자열은 수동 확인
+          patterns:
+            - {regex: '(api[_-]?key|secret|password)\s*=\s*"[^"]{8,}"', desc: 시크릿 상수 대입, flags: i}
+            - {regex: 'AKIA[0-9A-Z]{16}', desc: AWS Access Key ID}
+    refs: [https://mas.owasp.org/MASWE/MASVS-STORAGE/MASWE-0004/]
+
+  - id: STORAGE-04
+    group: STORAGE
+    title: 로그 민감정보 노출
+    masvs: MASVS-STORAGE-2
+    maswe: [MASWE-0005]
+    mastg: [MASTG-TEST-0203, MASTG-TEST-0231]
+    mtop10: [M9]
+    covers: [COMMON-03]
+    platform: [android]
+    severity: high
+    method: hybrid
+    tags: [android-logging, monitoring]
+    description: >
+      앱이 인증 토큰, 비밀번호, 카드번호, 개인정보를 시스템 로그(logcat)에 기록하는 약점 (MASWE-0005).
+      같은 기기의 다른 앱이나 adb 접근으로 로그가 수집되면 민감 데이터가 노출됨. 점검 범위는 런타임 로그 출력과 로깅 API 호출 코드.
+    howto: |
+      [Android] MASTG-TEST-0203: 앱 사용 중 adb logcat --pid=<pid> 를 수집해 민감 패턴(토큰, 비밀번호, 카드번호, 주민번호) 검색.
+      MASTG-TEST-0231: jadx 소스에서 Log.d/Log.v/System.out 호출 인자에 민감 변수가 포함되는지 확인. 릴리즈 빌드의 로그 제거(ProGuard assumenosideeffects) 적용 여부 확인.
+    checks:
+      - name: adb.logcat_sensitive
+        interval: 5
+        params:
+          initial_lines: 200
+          keep: 20
+    refs: [https://mas.owasp.org/MASWE/MASVS-STORAGE/MASWE-0005/]
+
+  # ---------------------------------------------------------------- PLATFORM
+  - id: PLATFORM-01
+    group: PLATFORM
+    title: WebView 네이티브 브리지 민감 기능 노출
+    masvs: MASVS-PLATFORM-2
+    maswe: [MASWE-0033]
+    mastg: [MASTG-TEST-0334, MASTG-TEST-0376]
+    mtop10: [M4]
+    covers: [AND-06]
+    platform: [android, ios]
+    severity: medium
+    method: manual
+    tags: [webview]
+    description: >
+      WebView 의 JavaScript 브리지(addJavascriptInterface, WKScriptMessageHandler)로 민감한 네이티브 기능을 노출하고
+      로드 URL 을 제한하지 않는 약점 (MASWE-0033). 신뢰할 수 없는 콘텐츠가 로드되면 브리지를 통해 데이터 유출·기능 남용이 가능함.
+    howto: |
+      [Android] MASTG-TEST-0334: 소스에서 addJavascriptInterface 와 @JavascriptInterface 메서드 목록, loadUrl 대상 URL 제한(shouldOverrideUrlLoading) 확인.
+      [iOS] MASTG-TEST-0376: WKUserContentController add(_:name:) 핸들러와 처리 로직, 로드 URL 검증 확인.
+    refs: [https://mas.owasp.org/MASWE/MASVS-PLATFORM/MASWE-0033/]
+
+  - id: PLATFORM-02
+    group: PLATFORM
+    title: iOS 백그라운드 스냅샷 민감정보 노출
+    masvs: MASVS-PLATFORM-3
+    maswe: [MASWE-0038]
+    mastg: [MASTG-TEST-0290]
+    mtop10: [M8]
+    covers: [IOS-08]
+    platform: [ios]
+    severity: medium
+    method: manual
+    tags: [ios-ui, screenshot]
+    description: >
+      앱이 백그라운드로 전환될 때 시스템이 저장하는 스냅샷에 민감 화면이 마스킹 없이 남는 약점 (MASWE-0038).
+      탈옥 기기나 백업에서 스냅샷 이미지가 추출되면 잔액, 개인정보 화면이 노출됨.
+    howto: |
+      [iOS] MASTG-TEST-0290: 민감 화면 표시 중 홈 버튼으로 백그라운드 전환 후 Library/SplashBoard/Snapshots 의 이미지 확인.
+      applicationDidEnterBackground 에서 마스킹 뷰 적용 여부와 UIApplicationUserDidTakeScreenshotNotification 처리 확인.
+    refs: [https://mas.owasp.org/MASWE/MASVS-PLATFORM/MASWE-0038/]
+
+  # ---------------------------------------------------------------- RESILIENCE
+  - id: RESILIENCE-01
+    group: RESILIENCE
+    title: 디버그 모드 잔존 (android:debuggable)
+    masvs: MASVS-RESILIENCE-4
+    maswe: [MASWE-0063]
+    mastg: [MASTG-TEST-0226]
+    mtop10: [M7, M8]
+    covers: [AND-01, COMMON-09]
+    platform: [android]
+    severity: high
+    method: auto
+    tags: [android-manifest, debug]
+    description: >
+      릴리즈 빌드에 android:debuggable="true" 가 남아 디버거 연결과 run-as 를 통한 내부 데이터 접근이 가능한 약점 (MASWE-0063).
+    howto: |
+      [Android] MASTG-TEST-0226: AndroidManifest.xml 의 <application android:debuggable> 값 확인. adb shell dumpsys package <pkg> 의 DEBUGGABLE 플래그와 adb jdwp 의 앱 pid 노출 여부 확인.
+    checks:
+      - name: manifest.debuggable
+    refs: [https://mas.owasp.org/MASWE/MASVS-RESILIENCE/MASWE-0063/]
+
+  - id: RESILIENCE-02
+    group: RESILIENCE
+    title: 루팅 탐지 미구현
+    masvs: MASVS-RESILIENCE-1
+    maswe: [MASWE-0051]
+    mastg: [MASTG-TEST-0324, MASTG-TEST-0325]
+    mtop10: [M7]
+    covers: [AND-08]
+    platform: [android]
+    severity: medium
+    method: hybrid
+    tags: [android-root, monitoring]
+    description: >
+      루팅된 기기에서 앱이 경고·종료 없이 동작하는 약점 (MASWE-0051). 루팅 환경에서는 샌드박스 보호가 무력화되어
+      저장 데이터와 메모리가 노출되고 동적 계측이 용이함.
+    howto: |
+      [Android] MASTG-TEST-0324: 소스에서 su 바이너리·Magisk 패키지·test-keys 확인 코드와 RootBeer 등 라이브러리 참조 확인.
+      MASTG-TEST-0325: 루팅 기기(또는 Magisk 에뮬레이터)에서 앱 실행 후 탐지 동작(경고·종료) 여부 확인, Frida 로 탐지 함수 우회 가능성 확인.
+    checks:
+      - name: adb.root_detection
+        interval: 30
+    refs: [https://mas.owasp.org/MASWE/MASVS-RESILIENCE/MASWE-0051/]
+
+  - id: RESILIENCE-03
+    group: RESILIENCE
+    title: 탈옥 탐지 미구현
+    masvs: MASVS-RESILIENCE-1
+    maswe: [MASWE-0051]
+    mastg: [MASTG-TEST-0240, MASTG-TEST-0241]
+    mtop10: [M7]
+    covers: [IOS-09]
+    platform: [ios]
+    severity: medium
+    method: manual
+    tags: [ios-jailbreak]
+    description: >
+      탈옥된 기기에서 앱이 경고·종료 없이 동작하는 약점 (MASWE-0051). 탈옥 환경에서는 Keychain, 샌드박스 파일, 런타임이 노출됨.
+    howto: |
+      [iOS] MASTG-TEST-0240: 바이너리 문자열에서 /Applications/Cydia.app, /bin/bash, cydia:// 등 탈옥 지표 참조 확인.
+      MASTG-TEST-0241: 탈옥 기기에서 앱 실행 후 탐지 동작 여부 확인, objection ios jailbreak disable 로 우회 가능성 확인.
+    refs: [https://mas.owasp.org/MASWE/MASVS-RESILIENCE/MASWE-0051/]
+
+  # ---------------------------------------------------------------- NETWORK
+  - id: NETWORK-01
+    group: NETWORK
+    title: ATS 비활성화 (NSAllowsArbitraryLoads)
+    masvs: MASVS-NETWORK-1
+    maswe: [MASWE-0026]
+    mastg: [MASTG-TEST-0322, MASTG-TEST-0342]
+    mtop10: [M5]
+    covers: [IOS-03]
+    platform: [ios]
+    severity: high
+    method: manual
+    tags: [ios-ats]
+    description: >
+      Info.plist 의 NSAppTransportSecurity 에서 NSAllowsArbitraryLoads=true 또는 광범위한 예외 도메인으로 평문 HTTP·약한 TLS 를
+      허용하는 약점 (MASWE-0026). 전송 구간 도청·변조로 인증 정보와 개인정보가 노출됨.
+    howto: |
+      [iOS] MASTG-TEST-0322: Info.plist 의 NSAllowsArbitraryLoads, NSAllowsArbitraryLoadsInWebContent, NSExceptionDomains 값 확인.
+      MASTG-TEST-0342: 예외 도메인별 NSExceptionAllowsInsecureHTTPLoads, NSExceptionMinimumTLSVersion 값 확인. 프록시로 실제 평문 통신 여부 실증.
+    refs: [https://mas.owasp.org/MASWE/MASVS-NETWORK/MASWE-0026/]

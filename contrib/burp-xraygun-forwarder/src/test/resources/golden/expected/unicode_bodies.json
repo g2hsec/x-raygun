@@ -1,0 +1,131 @@
+{
+  "schema": "xraygun.flow/1",
+  "event": "response",
+  "session": "auto",
+  "source": {
+    "tool": "burp",
+    "version": "Burp Suite Professional 2025.12"
+  },
+  "flow_id": "00000000-0000-4000-8000-000000000011",
+  "flow_type": "http",
+  "live": true,
+  "is_replay": null,
+  "marked": "",
+  "comment": "",
+  "metadata": {
+    "burp_message_id": "11",
+    "burp_listener": "127.0.0.1:8080"
+  },
+  "timestamp_created": 1763450011.1,
+  "client": {
+    "id": null,
+    "peername": [
+      "127.0.0.1",
+      null
+    ],
+    "sockname": [
+      "127.0.0.1",
+      8080
+    ],
+    "transport": "tcp",
+    "tls": true,
+    "tls_established": true,
+    "tls_version": null,
+    "cipher": null,
+    "sni": null,
+    "alpn": null,
+    "timestamp_start": null,
+    "timestamp_tls_setup": null,
+    "timestamp_end": null,
+    "error": null,
+    "port": null
+  },
+  "server": {
+    "id": null,
+    "peername": [
+      "203.0.113.10",
+      443
+    ],
+    "sockname": null,
+    "transport": "tcp",
+    "tls": true,
+    "tls_established": true,
+    "tls_version": null,
+    "cipher": null,
+    "sni": null,
+    "alpn": null,
+    "timestamp_start": null,
+    "timestamp_tls_setup": null,
+    "timestamp_end": null,
+    "error": null,
+    "address": [
+      "api.example.test",
+      443
+    ]
+  },
+  "request": {
+    "method": "POST",
+    "scheme": "https",
+    "host": "api.example.test",
+    "pretty_host": "api.example.test",
+    "host_header": "api.example.test",
+    "port": 443,
+    "path": "/v1/kr",
+    "url": "https://api.example.test/v1/kr",
+    "pretty_url": "https://api.example.test/v1/kr",
+    "http_version": "HTTP/1.1",
+    "headers": [
+      [
+        "Host",
+        "api.example.test"
+      ],
+      [
+        "Content-Type",
+        "application/x-www-form-urlencoded; charset=euc-kr"
+      ]
+    ],
+    "query": [],
+    "timestamp_start": 1763450011.1,
+    "timestamp_end": 1763450011.15,
+    "body": {
+      "present": true,
+      "size": 29,
+      "decoded": true,
+      "sha256": "48b5985ea829dc0ae335aacdb13d1acf7e55eae58def75a4fb250994bd7fde91",
+      "content_type": "application/x-www-form-urlencoded; charset=euc-kr",
+      "truncated": false,
+      "encoding": "utf-8",
+      "text": "아이디=홍길동&비밀번호=<masked:3>"
+    }
+  },
+  "response": {
+    "status_code": 200,
+    "reason": "OK",
+    "http_version": "HTTP/1.1",
+    "headers": [
+      [
+        "Content-Type",
+        "application/json; charset=utf-8"
+      ]
+    ],
+    "timestamp_start": 1763450011.3,
+    "timestamp_end": 1763450011.32,
+    "body": {
+      "present": true,
+      "size": 2201,
+      "decoded": true,
+      "sha256": "bc6884d16b670f326ac79fd786d858032c25d0121769fe94c93620936e7ebe48",
+      "content_type": "application/json; charset=utf-8",
+      "truncated": false,
+      "encoding": "utf-8",
+      "text": "{\"password\": \"<masked:4>\", \"pin_code\": \"<masked:6>\", \"memo\": \"\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\", \"card_number\": \"<masked:19>\"}"
+    }
+  },
+  "error": null,
+  "websocket": null,
+  "derived": {
+    "mask_mode": "full",
+    "jwt": [],
+    "token_params": []
+  }
+}

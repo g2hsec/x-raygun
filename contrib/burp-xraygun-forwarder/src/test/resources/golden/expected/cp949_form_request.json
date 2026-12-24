@@ -1,0 +1,139 @@
+{
+  "schema": "xraygun.flow/1",
+  "event": "response",
+  "session": "auto",
+  "source": {
+    "tool": "burp",
+    "version": "Burp Suite Professional 2025.12"
+  },
+  "flow_id": "00000000-0000-4000-8000-000000000019",
+  "flow_type": "http",
+  "live": true,
+  "is_replay": null,
+  "marked": "",
+  "comment": "",
+  "metadata": {
+    "burp_message_id": "19",
+    "burp_listener": "127.0.0.1:8080"
+  },
+  "timestamp_created": 1763450019.1,
+  "client": {
+    "id": null,
+    "peername": [
+      "127.0.0.1",
+      null
+    ],
+    "sockname": [
+      "127.0.0.1",
+      8080
+    ],
+    "transport": "tcp",
+    "tls": true,
+    "tls_established": true,
+    "tls_version": null,
+    "cipher": null,
+    "sni": null,
+    "alpn": null,
+    "timestamp_start": null,
+    "timestamp_tls_setup": null,
+    "timestamp_end": null,
+    "error": null,
+    "port": null
+  },
+  "server": {
+    "id": null,
+    "peername": [
+      "203.0.113.10",
+      443
+    ],
+    "sockname": null,
+    "transport": "tcp",
+    "tls": true,
+    "tls_established": true,
+    "tls_version": null,
+    "cipher": null,
+    "sni": null,
+    "alpn": null,
+    "timestamp_start": null,
+    "timestamp_tls_setup": null,
+    "timestamp_end": null,
+    "error": null,
+    "address": [
+      "legacy.example.test",
+      443
+    ]
+  },
+  "request": {
+    "method": "POST",
+    "scheme": "https",
+    "host": "legacy.example.test",
+    "pretty_host": "legacy.example.test",
+    "host_header": "legacy.example.test",
+    "port": 443,
+    "path": "/legacy/login",
+    "url": "https://legacy.example.test/legacy/login",
+    "pretty_url": "https://legacy.example.test/legacy/login",
+    "http_version": "HTTP/1.1",
+    "headers": [
+      [
+        "Host",
+        "legacy.example.test"
+      ],
+      [
+        "Content-Type",
+        "application/x-www-form-urlencoded; charset=ks_c_5601-1987"
+      ],
+      [
+        "Content-Length",
+        "66"
+      ]
+    ],
+    "query": [],
+    "timestamp_start": 1763450019.1,
+    "timestamp_end": 1763450019.15,
+    "body": {
+      "present": true,
+      "size": 66,
+      "decoded": true,
+      "sha256": "0fdde2718f11573ea1549b75680f26ddc44c67c1e84fb744f98e3547dc2f0d6e",
+      "content_type": "application/x-www-form-urlencoded; charset=ks_c_5601-1987",
+      "truncated": false,
+      "encoding": "utf-8",
+      "text": "성명=홍길동&계좌=<masked:14>&비밀번호=<masked:15>&별명=�c방"
+    }
+  },
+  "response": {
+    "status_code": 200,
+    "reason": "OK",
+    "http_version": "HTTP/1.1",
+    "headers": [
+      [
+        "Content-Type",
+        "text/html; charset=cp949"
+      ],
+      [
+        "Content-Length",
+        "50"
+      ]
+    ],
+    "timestamp_start": 1763450019.3,
+    "timestamp_end": 1763450019.32,
+    "body": {
+      "present": true,
+      "size": 50,
+      "decoded": true,
+      "sha256": "9d3b623823796928a51c4fd5bf6423f272c49e9535931b020fd97ea0e26605f9",
+      "content_type": "text/html; charset=cp949",
+      "truncated": false,
+      "encoding": "utf-8",
+      "text": "<html><body>똠방각하 환영, 계좌 확인</body></html>"
+    }
+  },
+  "error": null,
+  "websocket": null,
+  "derived": {
+    "mask_mode": "full",
+    "jwt": [],
+    "token_params": []
+  }
+}

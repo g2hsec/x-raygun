@@ -1,0 +1,47 @@
+[
+ {
+  "id": "12",
+  "host": "api.example.test",
+  "method": "POST",
+  "path": "/v1/session",
+  "length": 120,
+  "port": 443,
+  "raw": "UE9TVCAvdjEvc2Vzc2lvbj9kZWJ1Zz0xIEhUVFAvMS4xDQpIb3N0OiBhcGkuZXhhbXBsZS50ZXN0DQpDb250ZW50LVR5cGU6IGFwcGxpY2F0aW9uL2pzb24NCkF1dGhvcml6YXRpb246IEJlYXJlciBodW50ZXIyLmh1bnRlcjIuaHVudGVyMg0KDQp7ImxvZ2luIjogImFsaWNlIiwgInBhc3N3b3JkIjogImh1bnRlcjIifQ==",
+  "is_tls": true,
+  "query": "debug=1",
+  "file_extension": null,
+  "source": "intercept",
+  "alteration": "none",
+  "edited": false,
+  "parent_id": null,
+  "created_at": 1794538800123,
+  "response": {
+   "id": "34",
+   "status_code": 200,
+   "raw": "SFRUUC8xLjEgMjAwIE9LDQpDb250ZW50LVR5cGU6IGFwcGxpY2F0aW9uL2pzb24NCkNvbnRlbnQtRW5jb2Rpbmc6IGd6aXANCg0KH4sIAMXv9moC/6tWKkpNK0otzogvyc9OzVOyUlDKKM0rSS0yUtJRUMrPBgqUFJWm1gIAYCG62CgAAAA=",
+   "length": 80,
+   "alteration": "none",
+   "edited": false,
+   "parent_id": null,
+   "created_at": 1794538800456
+  }
+ },
+ {
+  "id": "11",
+  "host": "cdn.example.test",
+  "method": "GET",
+  "path": "/a.js",
+  "length": 60,
+  "port": 80,
+  "raw": "R0VUIC9hLmpzIEhUVFAvMS4xDQpIb3N0OiBjZG4uZXhhbXBsZS50ZXN0DQpBY2NlcHQ6ICovKg0KDQo=",
+  "is_tls": false,
+  "query": "",
+  "file_extension": ".js",
+  "source": "intercept",
+  "alteration": "none",
+  "edited": true,
+  "parent_id": null,
+  "created_at": 1794538799000,
+  "response": null
+ }
+]

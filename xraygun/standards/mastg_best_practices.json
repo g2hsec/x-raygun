@@ -1,0 +1,452 @@
+[
+ {
+  "id": "MASTG-BEST-0001",
+  "title": "Use Secure Random Number Generator APIs",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0001.md"
+ },
+ {
+  "id": "MASTG-BEST-0002",
+  "title": "Remove Logging Code",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0002.md"
+ },
+ {
+  "id": "MASTG-BEST-0003",
+  "title": "Comply with Privacy Regulations and Best Practices",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0003.md"
+ },
+ {
+  "id": "MASTG-BEST-0004",
+  "title": "Exclude Sensitive Data from Backups",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0004.md"
+ },
+ {
+  "id": "MASTG-BEST-0005",
+  "title": "Use Secure Encryption Modes",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0005.md"
+ },
+ {
+  "id": "MASTG-BEST-0006",
+  "title": "Use Up-to-Date APK Signing Schemes",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0006.md"
+ },
+ {
+  "id": "MASTG-BEST-0007",
+  "title": "Debuggable Flag Disabled in the AndroidManifest",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0007.md"
+ },
+ {
+  "id": "MASTG-BEST-0008",
+  "title": "Debugging Disabled for WebViews",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0008.md"
+ },
+ {
+  "id": "MASTG-BEST-0009",
+  "title": "Use Secure Encryption Algorithms",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0009.md"
+ },
+ {
+  "id": "MASTG-BEST-0010",
+  "title": "Use Up-to-Date minSdkVersion",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0010.md"
+ },
+ {
+  "id": "MASTG-BEST-0011",
+  "title": "Securely Load File Content in a WebView",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0011.md"
+ },
+ {
+  "id": "MASTG-BEST-0012",
+  "title": "Disable JavaScript in WebViews",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0012.md"
+ },
+ {
+  "id": "MASTG-BEST-0013",
+  "title": "Disable Content Provider Access in WebViews",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0013.md"
+ },
+ {
+  "id": "MASTG-BEST-0014",
+  "title": "Preventing Screenshots and Screen Recording",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0014.md"
+ },
+ {
+  "id": "MASTG-BEST-0015",
+  "title": "Use `setRecentsScreenshotEnabled` to Prevent Screenshots When Backgrounded",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0015.md"
+ },
+ {
+  "id": "MASTG-BEST-0016",
+  "title": "Use `SECURE_FLAG` to Prevent Screenshots and Screen Recording",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0016.md"
+ },
+ {
+  "id": "MASTG-BEST-0017",
+  "title": "Use `setSecure` to Prevent Screenshots in SurfaceViews",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0017.md"
+ },
+ {
+  "id": "MASTG-BEST-0018",
+  "title": "Use `SecureFlagPolicy.SecureOn` to Prevent Screenshots in Compose Components",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0018.md"
+ },
+ {
+  "id": "MASTG-BEST-0019",
+  "title": "Use Non-Caching Input Types for Sensitive Fields",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0019.md"
+ },
+ {
+  "id": "MASTG-BEST-0020",
+  "title": "Update the GMS Security Provider",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0020.md"
+ },
+ {
+  "id": "MASTG-BEST-0021",
+  "title": "Ensure Proper Error and Exception Handling",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0021.md"
+ },
+ {
+  "id": "MASTG-BEST-0022",
+  "title": "Disable Verbose and Debug Logging in Production Builds",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0022.md"
+ },
+ {
+  "id": "MASTG-BEST-0023",
+  "title": "Exclude Sensitive Information from Backups",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0023.md"
+ },
+ {
+  "id": "MASTG-BEST-0024",
+  "title": "Store Data Encrypted in App Sandbox Directory",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0024.md"
+ },
+ {
+  "id": "MASTG-BEST-0025",
+  "title": "Use Secure Random Number Generator APIs",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0025.md"
+ },
+ {
+  "id": "MASTG-BEST-0026",
+  "title": "Preventing Keyboard Caching for Sensitive Text Inputs",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0026.md"
+ },
+ {
+  "id": "MASTG-BEST-0027",
+  "title": "Preventing Sensitive Data Exposure in Notifications",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0027.md"
+ },
+ {
+  "id": "MASTG-BEST-0028",
+  "title": "WebViews Cache Cleanup",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0028.md"
+ },
+ {
+  "id": "MASTG-BEST-0029",
+  "title": "Implementing Resilience and RASP Signals",
+  "platform": "generic",
+  "path": "best-practices/MASTG-BEST-0029.md"
+ },
+ {
+  "id": "MASTG-BEST-0030",
+  "title": "Implementing Root Detection",
+  "platform": "generic",
+  "path": "best-practices/MASTG-BEST-0030.md"
+ },
+ {
+  "id": "MASTG-BEST-0031",
+  "title": "Enforce Strong Biometrics for Sensitive Operations",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0031.md"
+ },
+ {
+  "id": "MASTG-BEST-0032",
+  "title": "Migrate from UIWebView to WKWebView",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0032.md"
+ },
+ {
+  "id": "MASTG-BEST-0033",
+  "title": "Securely Load File Content in a WebView",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0033.md"
+ },
+ {
+  "id": "MASTG-BEST-0034",
+  "title": "Validate WebView Input",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0034.md"
+ },
+ {
+  "id": "MASTG-BEST-0035",
+  "title": "Prefer Origin Scoped Messaging Over Legacy JavaScript Bridges",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0035.md"
+ },
+ {
+  "id": "MASTG-BEST-0036",
+  "title": "Use Cryptographic Binding for Biometric Authentication",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0036.md"
+ },
+ {
+  "id": "MASTG-BEST-0037",
+  "title": "Invalidate Biometric Keys on Enrollment Changes",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0037.md"
+ },
+ {
+  "id": "MASTG-BEST-0038",
+  "title": "Require Explicit User Confirmation for Biometric Authentication",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0038.md"
+ },
+ {
+  "id": "MASTG-BEST-0039",
+  "title": "Prevent SQL Injection in ContentProviders",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0039.md"
+ },
+ {
+  "id": "MASTG-BEST-0040",
+  "title": "Preventing Overlay Attacks",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0040.md"
+ },
+ {
+  "id": "MASTG-BEST-0041",
+  "title": "Hardening Against Runtime Hooking",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0041.md"
+ },
+ {
+  "id": "MASTG-BEST-0042",
+  "title": "Use Strong TLS Settings in ATS Configuration",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0042.md"
+ },
+ {
+  "id": "MASTG-BEST-0043",
+  "title": "Enforce Strong TLS Settings When ATS Doesn't Apply",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0043.md"
+ },
+ {
+  "id": "MASTG-BEST-0044",
+  "title": "Mask Sensitive Data in Text Input Fields",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0044.md"
+ },
+ {
+  "id": "MASTG-BEST-0045",
+  "title": "Limit Sensitive Data Exposure Through iOS IPC Channels",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0045.md"
+ },
+ {
+  "id": "MASTG-BEST-0046",
+  "title": "Hardening Against Emulation",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0046.md"
+ },
+ {
+  "id": "MASTG-BEST-0047",
+  "title": "Continuous Anti-Debugging Checks",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0047.md"
+ },
+ {
+  "id": "MASTG-BEST-0048",
+  "title": "Hardening Against Reverse Engineering Tools",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0048.md"
+ },
+ {
+  "id": "MASTG-BEST-0049",
+  "title": "Restrict and Validate Access to Exported Content Providers",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0049.md"
+ },
+ {
+  "id": "MASTG-BEST-0050",
+  "title": "Store Data Encrypted in App Sandbox Directory",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0050.md"
+ },
+ {
+  "id": "MASTG-BEST-0051",
+  "title": "Minimize iOS Permissions and Entitlements",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0051.md"
+ },
+ {
+  "id": "MASTG-BEST-0052",
+  "title": "Restrict Access to Android App Components",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0052.md"
+ },
+ {
+  "id": "MASTG-BEST-0053",
+  "title": "Hardening Against Virtual Devices",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0053.md"
+ },
+ {
+  "id": "MASTG-BEST-0054",
+  "title": "Validate Input Parameters in Custom URL Scheme Handlers",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0054.md"
+ },
+ {
+  "id": "MASTG-BEST-0055",
+  "title": "Validate Source Application in Custom URL Scheme Handlers",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0055.md"
+ },
+ {
+  "id": "MASTG-BEST-0056",
+  "title": "Use Explicit Intents for Internal IPC",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0056.md"
+ },
+ {
+  "id": "MASTG-BEST-0057",
+  "title": "Sanitize Data Coming from External Components",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0057.md"
+ },
+ {
+  "id": "MASTG-BEST-0058",
+  "title": "Restrict Native Functionality Exposed Through WebView Bridges",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0058.md"
+ },
+ {
+  "id": "MASTG-BEST-0059",
+  "title": "Render Sensitive UI as Native Views Over the WebView",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0059.md"
+ },
+ {
+  "id": "MASTG-BEST-0060",
+  "title": "Use Native Views for Sensitive Text Entry Over a WebView",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0060.md"
+ },
+ {
+  "id": "MASTG-BEST-0061",
+  "title": "Use WKContentWorld Isolation for DOM Inspection Scripts",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0061.md"
+ },
+ {
+  "id": "MASTG-BEST-0062",
+  "title": "Use WKScriptMessageHandlerWithReply to Return Data to JavaScript",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0062.md"
+ },
+ {
+  "id": "MASTG-BEST-0063",
+  "title": "Use Immutable PendingIntents with Explicit Intents",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0063.md"
+ },
+ {
+  "id": "MASTG-BEST-0064",
+  "title": "Use Safe APIs for Object Deserialization",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0064.md"
+ },
+ {
+  "id": "MASTG-BEST-0065",
+  "title": "Implementing Storage Integrity Checks on iOS",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0065.md"
+ },
+ {
+  "id": "MASTG-BEST-0066",
+  "title": "Implementing Storage Integrity Checks on Android",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0066.md"
+ },
+ {
+  "id": "MASTG-BEST-0067",
+  "title": "Implementing Source Code Integrity Checks on iOS",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0067.md"
+ },
+ {
+  "id": "MASTG-BEST-0068",
+  "title": "Secure Data Sharing Between App Extensions and Containing Apps",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0068.md"
+ },
+ {
+  "id": "MASTG-BEST-0069",
+  "title": "Keep Sensitive Input on the System Keyboard",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0069.md"
+ },
+ {
+  "id": "MASTG-BEST-0070",
+  "title": "Verify Android App Links with autoVerify and Digital Asset Links",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0070.md"
+ },
+ {
+  "id": "MASTG-BEST-0071",
+  "title": "Validate Input Parameters in Deep Link and Custom URL Scheme Handlers",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0071.md"
+ },
+ {
+  "id": "MASTG-BEST-0072",
+  "title": "Validate Input Parameters in Universal Link Handlers",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0072.md"
+ },
+ {
+  "id": "MASTG-BEST-0073",
+  "title": "Properly Validate Server Trust in URLSessionDelegate and WKNavigationDelegate",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0073.md"
+ },
+ {
+  "id": "MASTG-BEST-0074",
+  "title": "Implementing Anti-Debugging Checks on iOS",
+  "platform": "ios",
+  "path": "best-practices/MASTG-BEST-0074.md"
+ },
+ {
+  "id": "MASTG-BEST-0075",
+  "title": "Restricting Accessibility Service Access to Sensitive Views",
+  "platform": "android",
+  "path": "best-practices/MASTG-BEST-0075.md"
+ }
+]

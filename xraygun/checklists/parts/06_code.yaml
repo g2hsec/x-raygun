@@ -1,0 +1,578 @@
+# CODE 조각 (MASVS-CODE / MASWE-0041 - MASWE-0050)
+# 항목 정렬: MASVS 컨트롤 → MASWE ID 순. 엔진이 플러그인 결과를 플러그인 이름으로 보관하므로 항목당 source.grep 과
+# ios.binary_strings 는 각 1개만 둔다. 플랫폼별 절차가 다른 약점(MASWE-0042 targetSdkVersion / iOS SDK)과 점검 절차가
+# 뚜렷이 구분되는 약점(MASWE-0050 SQL 인젝션 / 역직렬화·입력 검증)은 항목을 분리하고 MASWE ID 는 중복 기재한다.
+# source.grep 의 exclude_dirs 는 디렉터리 이름 단위로 가지치기되므로 표준 소스 루트와 겹치는 이름(kotlin, java, src 등)은 넣지 않는다
+# (app/src/main/kotlin/ 전체가 제외되는 무탐 방지). jadx 출력의 kotlin 표준 라이브러리는 exclude_prefixes(kotlin, kotlinx, sources/kotlin,
+# sources/kotlinx: 루트 기준 경로 접두사)로 제외해 Gradle 소스 루트를 유지한 채 표준 라이브러리 노이즈만 걷어낸다.
+group:
+  id: CODE
+  title: 코드 품질 (MASVS-CODE)
+  description: 플랫폼 버전·업데이트 강제, 서드파티 컴포넌트와 컴파일러 보호, 신뢰할 수 없는 입력과 동적 코드의 안전한 처리
+  masvs: [MASVS-CODE-1, MASVS-CODE-2, MASVS-CODE-3, MASVS-CODE-4]
+items:
+  # ---------------------------------------------------------------- MASVS-CODE-1
+  - id: CODE-01
+    group: CODE
+    title: 지원 종료 플랫폼 버전 실행 미탐지
+    masvs: MASVS-CODE-1
+    maswe: [MASWE-0041]
+    mastg: [MASTG-TEST-0245]
+    mtop10: [M8]
+    platform: [android, ios]
+    severity: low
+    method: hybrid
+    tags: [android-code, ios-code, platform-version]
+    description: >
+      앱이 보안 업데이트가 중단된 구형 OS 버전에서 실행되는지 탐지하지 않고, minSdkVersion(Android) 또는
+      MinimumOSVersion(iOS) 을 낮게 유지한 채 아무런 경고·제한 없이 동작하는 약점 (MASWE-0041). 구형 OS 에는 패치되지 않은
+      플랫폼 취약점이 남아 있어 앱이 의존하는 샌드박스, Keystore/Keychain, TLS 스택의 보호 수준이 낮아짐.
+      점검 범위는 minSdkVersion·MinimumOSVersion 값, Build.VERSION.SDK_INT 와 ProcessInfo.isOperatingSystemAtLeast 등
+      런타임 버전 검사 구현과 미지원 버전에서의 앱 반응(경고, 기능 제한, 종료).
+    howto: |
+      [공통] 점검일 기준 플랫폼 제조사의 보안 업데이트 지원 범위(Android: 최근 3개 메이저 버전, iOS: 최신 메이저와 직전 메이저) 와 앱의 최소 지원 버전을 비교. 최소 지원 버전이 지원 종료 OS 를 포함하면 런타임 버전 검사와 사용자 안내가 있는지 확인하고, 둘 다 없으면 취약으로 판정. 자동 점검 source.grep 은 최소 지원 OS 검사·안내 구현 흔적만 양호 근거로 수집하며(API 가용성 분기 SDK_INT >= 비교·#available 은 제외), 흔적이 없으면 확인필요로 남겨 minSdkVersion·MinimumOSVersion 값으로 점검자가 확정.
+      [Android] MASTG-TEST-0245: apktool 의 apktool.yml(sdkInfo.minSdkVersion) 또는 AndroidManifest.xml 의 <uses-sdk android:minSdkVersion> 값을 확인. jadx 소스에서 Build.VERSION.SDK_INT 비교문과 그 결과로 수행하는 동작(AlertDialog 안내, finish(), 기능 비활성화)을 추적. 구형 에뮬레이터(지원 종료 API 레벨) 에 설치해 실행하면 경고 없이 동작하는지 실증하고 `adb shell getprop ro.build.version.sdk` 로 기기 버전을 증적으로 기록.
+      [iOS] `plutil -p <App>.app/Info.plist | grep -E "MinimumOSVersion|DTSDKName"` 으로 최소 지원 버전을 확인하고, 소스(.swift/.m) 또는 바이너리 문자열(`strings <실행파일>`)에서 isOperatingSystemAtLeastVersion, ProcessInfo.operatingSystemVersion, UIDevice.systemVersion, #available 분기 유무와 미지원 버전에서의 처리 동작을 확인. 지원 종료 iOS 가 설치된 기기에서 실행해 안내 여부를 실증.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_pass
+          pass_summary: 최소 지원 OS 버전 검사·안내 구현 흔적 확인
+          absent_status: review
+          absent_summary: 최소 지원 OS 버전 검사·안내 구현 흔적 없음 → minSdkVersion(apktool.yml)·MinimumOSVersion(Info.plist) 이 지원 종료 OS 를 포함하면 취약, 수동 확정 (MASTG-TEST-0245)
+          exts: ['.java', '.kt', '.swift', '.m', '.mm']
+          exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, google, apache, squareup, Pods]
+          exclude_prefixes: [kotlin, kotlinx, sources/kotlin, sources/kotlinx]
+          patterns:
+            - {regex: '\b(min(imum)?(Supported|Required)?(Sdk|Os|OS|Api|Android|Ios|IOS)Version|MIN(IMUM)?_(SUPPORTED_|REQUIRED_)?(SDK|OS|API|ANDROID|IOS)(_VERSION)?|min(imum)?Supported(Sdk|Os|OS|Version|Api)|unsupported(Os|OS|Platform|Version|Device|Android|Ios|IOS)|Unsupported(Os|OS|Platform|Version)|outdated(Os|OS|Device|Platform)|Outdated(Os|OS|Platform)|osTooOld|OsTooOld|OSTooOld|legacyOs|LegacyOs|endOfLifeOs|EndOfLifeOs)\b', desc: 최소 지원·미지원 OS 버전 식별자}
+            - {regex: 'Build\.VERSION\.SDK_INT\s*<\s*(Build\.VERSION_CODES\.[A-Z_0-9]+|\d+)[^\n]*(finish\(|System\.exit|AlertDialog|Dialog|Toast|unsupported|Unsupported)', desc: 미지원 Android 버전 분기와 차단·안내 처리}
+            - {regex: 'isOperatingSystemAtLeast(Version)?\s*\(|operatingSystemVersion\.majorVersion\s*<|systemVersion\.compare\(', desc: iOS 최소 OS 버전 비교 구현}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_pass
+          pass_summary: iOS 최소 OS 버전 비교 API(isOperatingSystemAtLeastVersion) 참조 확인
+          absent_status: review
+          absent_summary: 최소 OS 버전 비교 API 참조 없음 → Info.plist 의 MinimumOSVersion 이 지원 종료 iOS 를 포함하면 취약, 수동 확정
+          patterns:
+            - {regex: 'isOperatingSystemAtLeastVersion', desc: OS 최소 버전 비교 API 참조}
+    refs: [https://mas.owasp.org/MASWE/MASVS-CODE/MASWE-0041/]
+
+  - id: CODE-02
+    group: CODE
+    title: Android targetSdkVersion 최신 플랫폼 미대상
+    masvs: MASVS-CODE-1
+    maswe: [MASWE-0042]
+    mastg: []
+    mtop10: [M8]
+    covers: [AND-09]
+    platform: [android]
+    severity: medium
+    method: hybrid
+    tags: [android-code, manifest, target-sdk]
+    description: >
+      앱의 targetSdkVersion 이 최신 Android API 레벨보다 낮아 최신 플랫폼이 강제하는 보안 동작(exported 명시 요구, 평문 통신 기본 차단,
+      범위 지정 저장소, 암시적 PendingIntent 제한, 세분화된 권한 모델 등)이 적용되지 않는 약점 (MASWE-0042 의 Android 부분).
+      낮은 targetSdkVersion 은 호환성 모드로 구형 보안 기본값을 유지하게 하며 Google Play 의 대상 API 레벨 요건에도 미달함.
+      점검 범위는 AndroidManifest.xml·apktool.yml·build.gradle 의 targetSdkVersion(targetSdk) 값과 점검일 기준 최신 API 레벨의 차이.
+    howto: |
+      [Android] apktool 로 디코딩한 apktool.yml 의 sdkInfo.targetSdkVersion 또는 AndroidManifest.xml 의 <uses-sdk android:targetSdkVersion>, 소스가 있으면 build.gradle(.kts) 의 targetSdk 값을 확인. `aapt dump badging <apk> | grep targetSdkVersion` 으로 교차 확인. 점검일 기준 최신 안정 Android API 레벨 및 Google Play 의 대상 API 레벨 요건(매년 8월 말 갱신)과 비교해, 최신 레벨 미만이면 확인필요, 요건 미달이면 취약으로 판정. 자동 점검의 min_target(manifest.target_sdk) 과 source.grep 정규식 상한·요약 문구는 점검 시점의 요건(2026-08-31 이후 API 36)에 맞게 함께 조정.
+    checks:
+      - name: manifest.target_sdk
+        params:
+          # 기준: Google Play 대상 API 레벨 요건 (2026-08-31 이후 API 36). 아래 source.grep 정규식 상한(3[0-5])·요약 문구와 함께 갱신
+          min_target: 36
+      - name: source.grep
+        params:
+          mode: match_is_fail
+          fail_summary: targetSdkVersion 36 미만 선언 → 최신 플랫폼 보안 기본값 미적용 (2026-08 Google Play 요건 API 36 기준)
+          pass_summary: targetSdkVersion 36 미만 선언 없음 (2026-08 Google Play 요건 API 36 기준) → 빌드 산출물(apktool.yml, aapt badging) 값으로 확정
+          exts: ['.xml', '.yml', '.yaml', '.gradle', '.kts', '.properties', '.toml']
+          exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, google, apache, squareup]
+          exclude_prefixes: [kotlin, kotlinx, sources/kotlin, sources/kotlinx]
+          patterns:
+            - {regex: 'targetSdk(Version)?\s*[=:]?\s*[''"]?([1-9]|[12][0-9]|3[0-5])\b', desc: targetSdkVersion 36 미만 (2026-08 Google Play 요건 기준)}
+    refs: [https://mas.owasp.org/MASWE/MASVS-CODE/MASWE-0042/]
+
+  - id: CODE-03
+    group: CODE
+    title: iOS 최신 SDK 빌드 미적용
+    masvs: MASVS-CODE-1
+    maswe: [MASWE-0042]
+    mastg: []
+    mtop10: [M8]
+    platform: [ios]
+    severity: medium
+    method: hybrid
+    tags: [ios-code, sdk-version]
+    description: >
+      앱이 최신 iOS SDK(Xcode) 로 빌드되지 않아 최신 SDK 에서 기본 적용되는 보안 동작(ATS 강화, Privacy Manifest 요구, 보안 기본값이
+      변경된 프레임워크 동작)이 적용되지 않는 약점 (MASWE-0042 의 iOS 부분). 구형 SDK 빌드는 App Store 제출 요건(매년 4월 갱신되는 최소
+      SDK 버전)에도 미달하며 지원 종료 API 의 호환 동작을 유지함. 점검 범위는 Info.plist 의 DTSDKName·DTPlatformVersion·DTXcode 와
+      프로젝트 설정의 SDKROOT·IPHONEOS_DEPLOYMENT_TARGET 값.
+    howto: |
+      [iOS] `plutil -p <App>.app/Info.plist | grep -E "DTSDKName|DTPlatformVersion|DTXcode|MinimumOSVersion"` 으로 빌드 SDK 와 Xcode 버전을 확인하고 점검일 기준 최신 iOS SDK 및 App Store 제출 요건과 비교. 소스가 있으면 project.pbxproj 의 SDKROOT, IPHONEOS_DEPLOYMENT_TARGET 과 Podfile 의 platform :ios 값을 확인. 최신 SDK 미만이면 확인필요, App Store 요건 미달이면 취약으로 판정. 번들 인벤토리(프로비저닝 유형, Frameworks) 는 CODE-05·RESILIENCE 항목과 연계.
+    checks:
+      - name: ios.bundle_inventory
+      - name: source.grep
+        params:
+          mode: match_is_review
+          fail_summary: iOS 빌드 SDK·배포 타깃 선언 발견 → 점검일 기준 최신 SDK 와 비교
+          pass_summary: 빌드 SDK·배포 타깃 선언 없음 → Info.plist 의 DTSDKName 값으로 확정
+          exts: ['.pbxproj', '.xcconfig', '.plist', 'Podfile', '.podspec', '.yml', '.yaml', '.json']
+          exclude_dirs: [Pods, node_modules]
+          patterns:
+            - {regex: 'DTSDKName|DTPlatformVersion|DTXcodeBuild|DTXcode\b', desc: 빌드 SDK·Xcode 버전 키}
+            - {regex: 'SDKROOT\s*=\s*iphoneos([0-9.]*)|IPHONEOS_DEPLOYMENT_TARGET\s*=\s*[0-9.]+|platform\s+:ios\s*,\s*[''"][0-9.]+', desc: 프로젝트 SDK·배포 타깃 설정}
+    refs: [https://mas.owasp.org/MASWE/MASVS-CODE/MASWE-0042/]
+
+  # ---------------------------------------------------------------- MASVS-CODE-2
+  - id: CODE-04
+    group: CODE
+    title: 강제 업데이트 메커니즘 미구현
+    masvs: MASVS-CODE-2
+    maswe: [MASWE-0043]
+    mastg: [MASTG-TEST-0382, MASTG-TEST-0383, MASTG-TEST-0384, MASTG-TEST-0392]
+    mtop10: [M8]
+    platform: [android, ios]
+    severity: medium
+    method: hybrid
+    tags: [android-code, ios-code, enforced-update]
+    description: >
+      앱이 심각한 취약점이 수정된 버전으로의 업데이트를 강제하는 메커니즘(Play In-App Update 즉시 업데이트, 서버 측 최소 버전 응답에 따른
+      차단, App Store 이동 안내 후 기능 제한)을 갖추지 않아 취약한 구버전이 계속 사용되는 약점 (MASWE-0043). 강제 업데이트가 없으면
+      패치가 배포되어도 공격자가 구버전의 취약점을 지속 악용할 수 있음. 점검 범위는 업데이트 확인 API·서버 버전 비교 로직의 존재, 차단 응답에 대한
+      앱의 실제 반응, 우회 가능성(응답 변조).
+    howto: |
+      [공통] 앱 시작 또는 로그인 시 캡처 세션의 플로우(대시보드 트래픽 패널, `xraygun flows list --q version`)에서 버전 확인 요청(min_version, force_update, latest_version 등 응답 필드)을 식별. 응답을 변조해 강제 업데이트 조건을 만든 뒤 앱이 핵심 기능을 차단하고 스토어로 안내하는지, 반대로 응답을 차단·변조하면 우회되는지 확인(mitmproxy 스크립트 또는 Burp Repeater, 수동). 버전 확인 요청 자체가 없고 인앱 업데이트 API 호출도 없으면 미구현으로 판정.
+      [Android] MASTG-TEST-0392: jadx 소스에서 AppUpdateManager.getAppUpdateInfo, startUpdateFlowForResult, AppUpdateType.IMMEDIATE 와 Firebase Remote Config·자체 API 기반 버전 비교(PackageInfo.versionCode 와 서버 값 비교) 를 확인. MASTG-TEST-0382: AppUpdateManager 런타임 호출은 hook.observe(enforced_update_android) 증적으로 관찰하고, 구버전 APK 를 설치한 상태에서 업데이트 강제 동작을 실증.
+      [iOS] MASTG-TEST-0383: 소스·바이너리 문자열에서 itunes.apple.com/lookup 호출, CFBundleShortVersionString 과 서버 값 비교, SKStoreProductViewController 또는 apps.apple.com 링크 열기 구현을 확인(스토어 이동 링크·SKStoreProductViewController 는 평가 유도·교차 홍보에도 쓰이므로 버전 비교 로직과 결합된 경우에만 구현으로 인정). MASTG-TEST-0384: `-[SKStoreProductViewController loadProductWithParameters:completionBlock:]` 와 lookup 요청은 hook.observe(enforced_update_ios) 증적과 flow.update 플로우로 관찰하고, 구버전 IPA 를 설치해 강제 업데이트 동작을 실증.
+      [자동] hook.observe(enforced_update_android, enforced_update_ios) 가 AppUpdateManager.getAppUpdateInfo/startUpdateFlow·AppUpdateInfo 응답 필드, itunes.apple.com/lookup·SKStoreProductViewController 호출, 스토어 이동 Intent·링크를 30초 주기로 집계해 호출 관측(in-app-update, lookup, store-redirect)은 양호(업데이트 확인 구현), 세션 120초 이상 미관측은 확인필요(미구현 추정)로 1차 판정(MASTG-TEST-0382/0384). 앱 자체 버전 조회(PackageManager.getPackageInfo, CFBundleShortVersionString 읽기)는 대부분의 앱이 수행하므로 증적이 아닌 스크립트 로그로만 남긴다. flow.update 는 캡처 세션에서 버전 확인 요청을 30초 주기로 찾아 요청 버전 필드(version/versionCode/build 등) 또는 버전·설정 경로와 함께 업데이트 응답 필드(min_version/force_update/update_required 등)가 있으면 양호(업데이트 확인 통신 존재), 버전·설정 경로에 요청 필드만 있고 응답 필드가 없으면 확인필요(버전 비교 응답 미관측 후보, 일반 자원 경로의 요청 버전 필드는 집계 제외), 세션 120초 이상 미관측은 확인필요(강제 업데이트 미구현 추정 또는 미실행 경로)로 판정. 잔여 수동 단계: 응답 변조로 강제성(차단·재진입 처리) 확정.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_pass
+          pass_summary: 업데이트 강제 관련 API·버전 비교 구현 흔적 발견
+          absent_status: review
+          absent_summary: 업데이트 강제 API·버전 비교 구현 흔적 없음(스토어 이동 링크는 인정하지 않음) → 강제 업데이트 미구현 가능성, 프록시 관찰로 확인
+          exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, google, apache, squareup, Pods, node_modules]
+          exclude_prefixes: [kotlin, kotlinx, sources/kotlin, sources/kotlinx]
+          patterns:
+            - {regex: 'AppUpdateManager|getAppUpdateInfo|startUpdateFlow(ForResult)?|AppUpdateType\.(IMMEDIATE|FLEXIBLE)|UpdateAvailability\.', desc: Play In-App Update API}
+            - {regex: '(?i)(force|forced|mandatory|required|min(imum)?)_?(update|version|app_?version|build)\b', desc: 강제 업데이트·최소 버전 식별자}
+            - {regex: 'itunes\.apple\.com/lookup', desc: App Store 버전 조회(lookup) 구현}
+            - {regex: 'remoteConfig[^;\n]*(version|update)|FirebaseRemoteConfig[^;\n]*(version|update)', desc: Remote Config 기반 버전 제어, flags: i}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_pass
+          pass_summary: App Store 버전 조회(lookup) 또는 최소 버전 식별자 참조 발견
+          absent_status: review
+          absent_summary: 버전 조회·강제 업데이트 관련 참조 없음(App Store 이동 링크는 인정하지 않음) → 강제 업데이트 미구현 가능성, 프록시 관찰로 확인
+          patterns:
+            - {regex: 'itunes\.apple\.com/lookup', desc: App Store 버전 조회(lookup) 구현}
+            - {regex: '(?i)(force|forced|mandatory|required|min(imum)?)_?(update|version|app_?version|build)\b', desc: 강제 업데이트·최소 버전 식별자}
+      - name: hook.observe
+        interval: 30
+        timeout: 30
+        params:
+          scripts: [enforced_update_android, enforced_update_ios]
+          other_status: pass
+          absent_status: review
+          summary_pass: "In-App Update API/버전 확인 호출 {n}건(응답 필드 기록) → 업데이트 확인 구현, 강제성(차단·재진입 처리)은 응답 변조로 확정"
+          absent_summary: "버전 확인 요청·업데이트 API 미관측(세션 {s}초) → 강제 업데이트 미구현 추정"
+      - name: flow.update
+        interval: 30
+        timeout: 60
+        params:
+          absent_status: review
+          min_session_seconds: 120
+    refs: [https://mas.owasp.org/MASWE/MASVS-CODE/MASWE-0043/]
+
+  # ---------------------------------------------------------------- MASVS-CODE-3
+  - id: CODE-05
+    group: CODE
+    title: 알려진 취약점 보유 서드파티 컴포넌트 사용
+    masvs: MASVS-CODE-3
+    maswe: [MASWE-0044]
+    mastg: [MASTG-TEST-0272, MASTG-TEST-0273, MASTG-TEST-0274, MASTG-TEST-0275]
+    mtop10: [M2]
+    covers: [COMMON-08]
+    platform: [android, ios]
+    severity: high
+    method: hybrid
+    tags: [android-code, ios-code, sca, dependencies]
+    description: >
+      앱에 포함된 서드파티 라이브러리, SDK, 프레임워크, 네이티브 라이브러리에 공개된 취약점(CVE/GHSA)이 존재하거나 지원이 종료되어
+      보안 패치를 받지 못하는 약점 (MASWE-0044). 취약한 컴포넌트는 역직렬화·인증서 검증 우회·메모리 손상 등 컴포넌트 고유의 취약점을 앱에
+      그대로 노출시키며 Mobile Top 10 M2(공급망) 의 핵심 원인임. 점검 범위는 의존성 선언·잠금 파일(build.gradle, gradle.lockfile,
+      Podfile.lock, Package.resolved)과 패키지 내 식별 정보(META-INF/*.version, pom.properties, Frameworks/*.framework/Info.plist),
+      SBOM, OSV 데이터베이스 조회 결과. 심각도는 발견된 취약점의 최고 CVSS 에 맞춰 조정.
+    howto: |
+      [공통] 개발 측 SBOM(CycloneDX/SPDX) 제출을 요청해 OSV·NVD 와 대조(MASTG-TEST-0274, MASTG-TEST-0275). SBOM 이 없으면 syft 로 APK/IPA 에서 컴포넌트 목록을 생성하고 `osv-scanner --sbom <file>` 또는 grype 로 조회. 조회 결과의 각 취약점에 대해 앱이 취약 코드 경로를 실제로 사용하는지(도달 가능성) 를 소스에서 확인해 심각도를 조정하고, 지원 종료(EOL) 라이브러리는 패치 부재를 근거로 확인필요 이상으로 기록.
+      [Android] MASTG-TEST-0272: 소스가 있으면 build.gradle(.kts)·gradle.lockfile·libs.versions.toml 에서 의존성과 버전을 추출하고 OWASP dependency-check(`dependency-check --project app --scan .`) 또는 `osv-scanner --lockfile gradle.lockfile` 로 조회. APK 만 있으면 `unzip -l app.apk | grep -E "META-INF/.*\.version|pom\.properties"` 와 jadx 패키지 트리(com/squareup, com/google 등)로 라이브러리와 버전을 식별하고 lib/<abi>/*.so 의 `strings | grep -iE "version|openssl|sqlite"` 로 네이티브 라이브러리 버전을 확인.
+      [iOS] MASTG-TEST-0273: Podfile.lock, Package.resolved, Cartfile.resolved 에서 의존성·버전을 추출해 `osv-scanner --lockfile Podfile.lock` 또는 cocoapods-audit 류 도구로 조회. IPA 만 있으면 Payload/<App>.app/Frameworks/*.framework/Info.plist 의 CFBundleShortVersionString 과 `otool -L <실행파일>`, `strings` 의 버전 문자열로 내장 프레임워크(OpenSSL, SQLCipher, Alamofire, AFNetworking 등) 버전을 식별.
+    checks:
+      - name: sca.osv
+        params:
+          timeout: 20
+      - name: source.sdk_inventory
+        params:
+          max_items: 80
+      - name: source.grep
+        params:
+          mode: match_is_review
+          fail_summary: 알려진 취약점 버전 범위 또는 지원 종료 라이브러리 선언 발견 → OSV 조회 결과와 실제 사용 경로 확인
+          pass_summary: 알려진 취약 버전 범위·지원 종료 라이브러리 선언 없음 → SCA 조회 결과로 확정
+          exts: ['.gradle', '.kts', '.toml', '.lockfile', '.lock', '.resolved', '.properties', '.json', 'Podfile', '.podspec', '.pbxproj', '.txt']
+          exclude_dirs: [node_modules, Pods, build]
+          patterns:
+            - {regex: 'com\.squareup\.okhttp3:okhttp:(?:[0-3]\.|4\.[0-8]\.|4\.9\.[01]\b)', desc: OkHttp 4.9.2 미만 (호스트명 검증 우회 CVE-2021-0341 영향 범위)}
+            - {regex: 'com\.squareup\.okhttp:okhttp:', desc: OkHttp 2.x (지원 종료)}
+            - {regex: 'com\.google\.code\.gson:gson:2\.(?:[0-7]\.|8\.[0-8]\b)', desc: Gson 2.8.9 미만 (역직렬화 DoS CVE-2022-25647 영향 범위)}
+            - {regex: 'com\.fasterxml\.jackson\.core:jackson-databind:2\.(?:[0-8]\.|9\.)', desc: jackson-databind 2.9 이하 (다수 역직렬화 CVE)}
+            - {regex: 'commons-collections:commons-collections:3\.2\.[01]\b|log4j:log4j:1\.', desc: 역직렬화 가젯·지원 종료 Java 라이브러리}
+            - {regex: 'org\.apache\.httpcomponents:httpclient:4\.[0-4]\.|org\.apache\.http\.legacy', desc: 구형 Apache HttpClient (지원 종료·호환 라이브러리)}
+            - {regex: 'com\.android\.support:[a-z0-9-]+:\d', desc: 지원 종료 Android Support Library (AndroidX 미전환)}
+            - {regex: '(?i)(?:AFNetworking|SDWebImage|SSZipArchive|ZipArchive)\s*\(\s*(?:0\.|1\.|2\.[0-5]\.)', desc: 구형 iOS 라이브러리 버전 (알려진 취약점 범위 확인)}
+            - {regex: '(?i)(?:openssl|libssl)[-_ ]?(?:1\.0\.|1\.1\.)\d', desc: 지원 종료 OpenSSL 1.0.x/1.1.x 버전 문자열}
+            - {regex: '(?i)sqlcipher[^\n]*?[:(]\s*(?:[0-2]\.|3\.[0-5]\.)\d', desc: 구형 SQLCipher 버전 (3.x 이하)}
+            - {regex: 'react-native[''"]?\s*[:=]\s*[''"]?\^?0\.(?:[0-5][0-9]|6[0-9])\.', desc: 구형 React Native (0.70 미만)}
+      - name: ios.bundle_inventory
+    refs: [https://mas.owasp.org/MASWE/MASVS-CODE/MASWE-0044/]
+
+  - id: CODE-06
+    group: CODE
+    title: 네이티브 바이너리 컴파일러 보호 기능 미적용
+    masvs: MASVS-CODE-3
+    maswe: [MASWE-0045]
+    mastg: [MASTG-TEST-0222, MASTG-TEST-0223, MASTG-TEST-0228, MASTG-TEST-0229, MASTG-TEST-0230]
+    mtop10: [M8]
+    platform: [android, ios]
+    severity: medium
+    method: hybrid
+    tags: [android-code, ios-code, native, binary-protections]
+    description: >
+      앱 실행파일과 번들된 네이티브 라이브러리가 컴파일러·링커가 제공하는 공격 완화 기능(PIE/PIC, 스택 카나리, ARC, NX, RELRO,
+      FORTIFY_SOURCE) 없이 빌드된 약점 (MASWE-0045). 완화 기능이 없으면 네이티브 코드의 메모리 손상 취약점이 ROP·스택 오버플로를 통해
+      안정적으로 악용될 수 있음. 점검 범위는 iOS 실행파일(fat 포함)과 Frameworks 내 Mach-O, Android lib/<abi>/*.so 의 ELF 헤더·심볼,
+      빌드 설정의 완화 기능 비활성화 플래그.
+    howto: |
+      [Android] MASTG-TEST-0222: `unzip -o app.apk "lib/*" -d out` 후 각 .so 에 대해 `readelf -h <lib>.so | grep Type` 이 DYN(공유 객체) 인지와 `readelf -d <lib>.so | grep -E "FLAGS_1|PIE"` 로 PIE 여부를 확인. MASTG-TEST-0223: `readelf -s <lib>.so | grep __stack_chk_fail` 로 스택 카나리 심볼 존재를 확인(없으면 미적용). radare2 `rabin2 -I <lib>.so` 의 canary/pic/nx/relro 값 또는 `checksec --file=<lib>.so` 로 일괄 확인. 소스가 있으면 build.gradle 의 cppFlags, CMakeLists.txt, Android.mk 에서 -fno-stack-protector, -fno-PIE, -Wl,-z,execstack 등 비활성화 플래그를 확인.
+      [iOS] MASTG-TEST-0228: `otool -hv <App>.app/<실행파일>` 의 flags 에 PIE 가 있는지 확인(fat 바이너리는 아키텍처별로 확인). MASTG-TEST-0229: `otool -Iv <실행파일> | grep stack_chk` 로 ___stack_chk_fail·___stack_chk_guard 심볼을 확인. MASTG-TEST-0230: `otool -Iv <실행파일> | grep -E "objc_release|objc_retain|objc_autorelease"` 로 ARC 심볼을 확인(Swift 전용 바이너리는 swift_retain/swift_release 로 대체 확인). Frameworks/*.framework 내 실행파일도 동일하게 확인하고 `rabin2 -I` 의 pic/canary 값을 증적으로 기록.
+    checks:
+      - name: ios.binary_protections
+      - name: source.grep
+        params:
+          mode: match_is_review
+          fail_summary: 컴파일러 보호 기능 비활성화 플래그 발견 → 빌드 산출물의 PIE·카나리·ARC 적용 여부 확인
+          pass_summary: 보호 기능 비활성화 플래그 없음 → 빌드 산출물(.so, Mach-O) 검사 결과로 확정
+          exts: ['.gradle', '.kts', '.txt', '.mk', '.cmake', '.pbxproj', '.xcconfig', '.yml', '.yaml', '.json', 'Podfile']
+          exclude_dirs: [node_modules, Pods, build]
+          patterns:
+            - {regex: '-fno-stack-protector|-fno-PIE\b|-fno-pie\b|-no-pie\b|-fno-pic\b|-Wl,-z,execstack|-z\s+execstack|-Wl,-z,norelro|_FORTIFY_SOURCE=0|-D_FORTIFY_SOURCE=0', desc: 컴파일러·링커 보호 기능 비활성화 플래그}
+            - {regex: 'CLANG_ENABLE_OBJC_ARC\s*=\s*NO|-fno-objc-arc\b', desc: ARC 비활성화}
+            - {regex: 'LD_NO_PIE\s*=\s*YES|-mno-pie|ENABLE_STRICT_OBJC_MSGSEND\s*=\s*NO', desc: Xcode PIE 비활성화 설정}
+    refs: [https://mas.owasp.org/MASWE/MASVS-CODE/MASWE-0045/]
+
+  - id: CODE-07
+    group: CODE
+    title: 지원 종료(deprecated) API 및 기능 사용
+    masvs: MASVS-CODE-3
+    maswe: [MASWE-0046]
+    mastg: []
+    mtop10: [M8]
+    platform: [android, ios]
+    severity: low
+    method: hybrid
+    tags: [android-code, ios-code, deprecated-api]
+    description: >
+      앱이 플랫폼에서 지원 종료(deprecated) 되었거나 안전한 대체 API 로 대체된 보안 관련 API 와 기능(UIWebView, NSURLConnection,
+      SecTrustEvaluate, kSecAttrAccessibleAlways, FingerprintManager, KeyPairGeneratorSpec, Apache HttpClient, GET_SIGNATURES 등)을 계속
+      사용하는 약점 (MASWE-0046). 지원 종료 API 는 보안 수정이 제공되지 않고 안전하지 않은 기본 동작을 유지하며 향후 OS 에서 제거될 수 있음.
+      점검 범위는 소스·바이너리의 지원 종료 API 참조와 대체 API 로의 전환 여부. 약한 암호 알고리즘 사용은 CRYPTO 항목(COMMON-04)에서 별도 판정.
+    howto: |
+      [공통] 발견된 지원 종료 API 마다 플랫폼 문서의 지원 종료 사유와 대체 API 를 대조하고, 보안 기능(인증서 검증, 키 보관, 생체 인증, 네트워크, 역직렬화)에 관련된 사용이면 심각도를 상향. 빌드 로그 또는 Android Lint(`./gradlew lint` 의 Deprecated 경고)·Xcode 빌드 경고를 개발 측에 요청해 목록을 보완.
+      [Android] jadx 소스에서 android.security.KeyPairGeneratorSpec(→ KeyGenParameterSpec), FingerprintManager(→ BiometricPrompt), org.apache.http.*·DefaultHttpClient·AndroidHttpClient(→ HttpsURLConnection/OkHttp), PackageManager.GET_SIGNATURES(→ GET_SIGNING_CERTIFICATES), Build.SERIAL, MODE_WORLD_READABLE/WRITEABLE, WebSettings.setSavePassword, SecureRandom 의 "Crypto" 프로바이더, AllowAllHostnameVerifier 참조를 확인하고 호출 위치의 보안 영향을 분석.
+      [iOS] 소스와 `strings <실행파일>`·`otool -ov` 에서 UIWebView(→ WKWebView), NSURLConnection(→ URLSession), SecTrustEvaluate(→ SecTrustEvaluateWithError), SecKeyEncrypt/SecKeyDecrypt(→ SecKeyCreateEncryptedData), kSecAttrAccessibleAlways(ThisDeviceOnly), NSKeyedUnarchiver unarchiveObjectWithData:(→ unarchivedObject(ofClass:from:)), SecureTransport(SSLCreateContext/SSLHandshake, → Network.framework), CC_MD5/CC_SHA1, ALAssetsLibrary 참조를 확인하고 Frida 로 런타임 호출 여부를 교차 검증.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_review
+          fail_summary: 지원 종료 보안 관련 API 사용 흔적 → 대체 API 전환 여부와 보안 영향 확인
+          pass_summary: 지원 종료 보안 관련 API 패턴 없음 → 빌드 경고 목록으로 보완 확인
+          exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, google, apache, squareup, Pods, node_modules]
+          exclude_prefixes: [kotlin, kotlinx, sources/kotlin, sources/kotlinx]
+          patterns:
+            - {regex: 'KeyPairGeneratorSpec\b|FingerprintManager(Compat)?\b|PackageManager\.GET_SIGNATURES|Build\.SERIAL\b|MODE_WORLD_(READABLE|WRITEABLE)|setSavePassword\s*\(', desc: Android 지원 종료 보안 API}
+            - {regex: 'org\.apache\.http\.|DefaultHttpClient|AndroidHttpClient|useLibrary\s*[''"(]+org\.apache\.http\.legacy', desc: 구형 Apache HttpClient (API 23 제거, 호환 라이브러리 의존)}
+            - {regex: 'SecureRandom\.getInstance\s*\([^)]*"Crypto"|AllowAllHostnameVerifier|SSLCertificateSocketFactory\.getInsecure|setHostnameVerifier\s*\(\s*(SSLSocketFactory\.)?ALLOW_ALL', desc: 제거·지원 종료 보안 API (난수 프로바이더, 호스트명 검증)}
+            - {regex: '\bUIWebView\b|NSURLConnection\b|\bSecTrustEvaluate\s*\(|SecKeyEncrypt\s*\(|SecKeyDecrypt\s*\(|kSecAttrAccessibleAlways(ThisDeviceOnly)?\b|accessibility\s*[:(]\s*\.always(ThisDeviceOnly)?\b', desc: iOS 지원 종료 보안 API}
+            - {regex: 'unarchiveObject\(with|unarchiveObjectWithData:|unarchiveTopLevelObjectWithData|SSLCreateContext|SSLHandshake\s*\(|SSLSetProtocolVersionMin|CC_MD5\s*\(|CC_SHA1\s*\(|ALAssetsLibrary', desc: iOS 지원 종료 역직렬화·TLS·해시 API}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_review
+          fail_summary: iOS 지원 종료 API 심볼 참조 → 사용 위치와 대체 API 전환 여부 확인
+          pass_summary: iOS 지원 종료 API 심볼 참조 없음 → 소스 기준으로 확정
+          patterns:
+            - {regex: 'UIWebView\b|NSURLConnection\b|SecTrustEvaluate\b|SecKeyEncrypt\b|SecKeyDecrypt\b|kSecAttrAccessibleAlways', desc: 지원 종료 WebView·네트워크·신뢰 평가·Keychain API}
+            - {regex: 'unarchiveObjectWithData|unarchiveTopLevelObjectWithData|SSLCreateContext|SSLHandshake|SSLSetProtocolVersionMin|CC_MD5\b|CC_SHA1\b|ALAssetsLibrary', desc: 지원 종료 역직렬화·SecureTransport·해시 API}
+    refs: [https://mas.owasp.org/MASWE/MASVS-CODE/MASWE-0046/]
+
+  - id: CODE-08
+    group: CODE
+    title: 보안 핵심 기능의 비표준 구현 사용
+    masvs: MASVS-CODE-3
+    maswe: [MASWE-0047]
+    mastg: []
+    mtop10: [M8, M10]
+    platform: [android, ios]
+    severity: medium
+    method: hybrid
+    tags: [android-code, ios-code, custom-crypto, non-standard-api]
+    description: >
+      앱이 암호화, 난수 생성, TLS·DNS 처리, 인증·세션 토큰 생성 같은 보안 핵심 기능을 플랫폼 표준 API(javax.crypto/Android Keystore,
+      CommonCrypto/CryptoKit/Security.framework, URLSession/OkHttp) 나 검증된 라이브러리 대신 자체 구현(XOR·치환 암호, 직접 구현한 해시·블록
+      암호, java.util.Random 기반 토큰, 커스텀 TLS 스택) 으로 처리하는 약점 (MASWE-0047). 검증되지 않은 구현은 설계·구현 오류와 부채널에
+      취약해 표준 API 가 제공하는 보안 보장을 잃음. 점검 범위는 자체 암호·해시 구현 흔적(알고리즘 상수, 키 순환 XOR), 비암호학적 난수의 보안 용도
+      사용, 커스텀 DNS·TLS 처리.
+    howto: |
+      [공통] 소스·디컴파일 결과에서 암호·해시 알고리즘의 매직 상수(MD5/SHA 초기값, AES S-box, TEA delta) 와 키 순환 XOR 루프를 찾아 자체 구현 여부를 확인하고, 해당 구현이 보호하는 데이터(자격증명, 토큰, 저장 데이터)를 식별. 보안 용도(토큰, 키, IV, salt, OTP) 로 java.util.Random, Math.random, rand()/srand() 를 쓰는지 확인하고 SecureRandom·SecRandomCopyBytes 로의 대체를 권고. 커스텀 DNS 해석(OkHttp Dns 구현, 하드코딩 IP 매핑) 과 자체 TLS 스택 사용은 NETWORK 항목과 연계해 검증 수준을 확인.
+      [Android] jadx 소스에서 `javax.crypto` 를 사용하지 않는 Encrypt/Decrypt/Cipher 명명 클래스의 내부 로직을 검토하고, Frida 로 해당 메서드의 입력·출력을 후킹해 가역성·키 재사용을 실증. 표준 API 를 쓰더라도 `Cipher.getInstance` 의 모드·패딩은 CRYPTO 항목에서 판정.
+      [iOS] 소스와 `strings`·`otool -Iv` 로 CommonCrypto/CryptoKit 심볼 없이 암호 기능을 구현한 클래스, rand/srand/random 심볼 참조, 자체 난수 기반 토큰 생성을 확인. Frida 로 의심 메서드의 입출력을 관찰해 동일 입력에 동일 출력이 나오는지(IV·난수 부재) 확인.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_review
+          fail_summary: 자체 암호·해시 구현 또는 비암호학적 난수의 보안 용도 사용 흔적 → 구현 내용과 보호 대상 확인
+          pass_summary: 자체 암호 구현·비암호학적 난수 보안 용도 패턴 없음 → 표준 API 사용으로 추정, 호출 경로는 수동 확인
+          exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, google, apache, squareup, bouncycastle, conscrypt, Pods, node_modules]
+          exclude_prefixes: [kotlin, kotlinx, sources/kotlin, sources/kotlinx]
+          patterns:
+            - {regex: '0x67452301|0xefcdab89|0x98badcfe|0x6a09e667|0xbb67ae85|0x5a827999|0x8f1bbcdc|0x9e3779b9', desc: MD5/SHA/TEA 알고리즘 상수 (자체 해시·암호 구현 추정), flags: i}
+            - {regex: '0x63,\s*0x7c,\s*0x77,\s*0x7b|0x52,\s*0x09,\s*0x6a,\s*0xd5', desc: AES S-box 테이블 (자체 블록 암호 구현 추정), flags: i}
+            - {regex: '\[\s*\w+\s*%\s*\w*(key|secret|pass|salt)\w*\.(length|count|size)\b', desc: 키 순환 인덱싱 (XOR 자체 암호 구현 추정), flags: i}
+            - {regex: '(?i)(class|func|fun|def)\s+\w*(xor|rc4|caesar|rot13|vigenere|simplecipher|customcipher|mycipher|mycrypt|homebrew)\w*', desc: 자체 치환·XOR 암호 구현 명명}
+            - {regex: '(?i)(token|key|iv|salt|otp|nonce|session|password|secret)\w*\s*=[^;\n]*(new\s+(java\.util\.)?Random\s*\(|Math\.random\s*\(|\brand\s*\(\s*\)|\brandom\s*\(\s*\)|drand48|srand\s*\()', desc: 비암호학적 난수의 보안 용도 사용}
+            - {regex: 'implements\s+(okhttp3\.)?Dns\b|:\s*(okhttp3\.)?Dns\s*\{|override\s+fun\s+lookup\s*\(\s*hostname|SSLEngine\s*\(|SSLContext\.getInstance\s*\(\s*"SSL"', desc: 커스텀 DNS·TLS 처리 구현}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_review
+          fail_summary: 자체 암호 구현 명명 또는 비암호학적 난수 심볼 참조 → 보안 용도 사용 여부 확인
+          pass_summary: 자체 암호 구현·비암호학적 난수 심볼 없음 → CommonCrypto/CryptoKit 사용으로 추정
+          patterns:
+            - {regex: '(?i)(xor|rc4|caesar|rot13|vigenere|simplecipher|customcipher|mycipher|mycrypt)\w*(encrypt|decrypt|cipher|crypt)', desc: 자체 치환·XOR 암호 구현 명명}
+            - {regex: '\b_?(srand|srandom|drand48|erand48|rand_r)\b', desc: 비암호학적 난수 심볼 참조}
+    refs: [https://mas.owasp.org/MASWE/MASVS-CODE/MASWE-0047/]
+
+  - id: CODE-09
+    group: CODE
+    title: 앱 패키지 내 악성 코드 및 공급망 변조
+    masvs: MASVS-CODE-3
+    maswe: [MASWE-0048]
+    mastg: []
+    mtop10: [M2]
+    platform: [android, ios]
+    severity: high
+    method: hybrid
+    tags: [android-code, ios-code, supply-chain, malicious-code]
+    description: >
+      앱 패키지에 내부자 또는 손상된 의존성·SDK·빌드 도구·배포 경로를 통해 악성 코드(데이터 탈취, 원격 명령 실행, 광고 사기, 백도어)가
+      포함되는 약점 (MASWE-0048). 악성 코드는 앱의 권한과 사용자 신뢰를 그대로 이용해 자격증명·개인정보를 유출하거나 기기를 제어할 수 있음.
+      점검 범위는 서비스 기능과 무관한 의심 동작(명령 실행, 앱 목록 수집, 접근성·기기 관리자 악용, 오버레이, SMS, 인코딩된 페이로드, IP 리터럴 C2),
+      런타임 조작 API 사용, 의존성 출처(비공식 저장소, 평문 저장소, git 참조, 지원 종료 jcenter) 와 서명·해시의 배포본 일치 여부.
+    howto: |
+      [공통] 서드파티 SDK 목록(source.sdk_inventory)을 서비스 기능과 대조해 용도가 불명확한 SDK 를 식별하고, 각 SDK 의 공식 배포 해시·서명과 패키지 내 산출물을 비교. 빌드 파일에서 비공식 Maven 저장소(http://, mavenLocal, jcenter), Podfile 의 :git/:path 참조, Package.resolved 의 브랜치·커밋 고정을 확인해 의존성 혼동·변조 가능성을 평가. 앱 기능과 무관한 호스트·IP 리터럴로의 통신은 flow.hosts 증적(`xraygun flows hosts`, 대시보드 호스트 목록)으로 관찰하고, 권한 사용(접근성, 오버레이, SMS, 기기 관리자) 이 선언된 기능과 일치하는지 PRIVACY 항목과 연계.
+      [Android] `apksigner verify --print-certs app.apk` 로 서명 인증서가 공식 배포본과 일치하는지 확인하고 APKiD 로 패커·난독화 도구를 식별. jadx 소스에서 Runtime.exec/ProcessBuilder, getInstalledPackages, AccessibilityService, DeviceAdminReceiver, SYSTEM_ALERT_WINDOW 오버레이, SmsManager, 장문 Base64 상수, 복호화 후 Class.forName/DexClassLoader 로 이어지는 경로를 추적. assets/ 와 res/raw/ 의 암호화된 dex/jar/zip 파일을 `file`·`binwalk` 로 식별하고 MobSF 정적 분석·YARA 규칙 결과를 보완 증적으로 기록. 의심 코드의 실행 흐름(복호화 결과, 로드되는 클래스)은 운영자가 hooks/ 디렉터리에 둔 관측 스크립트(`xraygun hooks new --template java-method`)로 관찰.
+      [iOS] `codesign -dvvv <App>.app` 으로 서명 팀 ID 를 확인하고 `otool -L <실행파일>` 의 링크 라이브러리와 Frameworks/ 목록에서 출처 불명 프레임워크를 식별. `strings` 로 IP 리터럴 URL, 장문 Base64, system/popen/posix_spawn, dlopen/dlsym·NSClassFromString·method_exchangeImplementations 기반 런타임 조작 흔적을 확인하고 해당 호출 인자는 운영자 작성 hooks/ 스크립트(native-export 템플릿)로 관찰. CocoaPods/SPM 의존성 출처가 공식 저장소인지 Podfile.lock 의 SPEC REPOS 와 Package.resolved 의 location 으로 확인.
+      [자동] flow.hosts 는 증적 전용(evidence_only): 캡처 세션의 접속 호스트를 1차·제3자 SDK·미분류·IP 리터럴로 분류해 30초 주기로 확인필요로만 기록. MASTG 동적 테스트 없음, 런타임 증적은 참고용 (판정은 정적 점검·수동 확인).
+    checks:
+      - name: source.sdk_inventory
+        params:
+          max_items: 80
+      - name: source.grep
+        params:
+          mode: match_is_review
+          fail_summary: 서비스 기능과 무관할 수 있는 의심 동작 또는 비공식 의존성 출처 발견 → 코드 경로와 출처 검증
+          pass_summary: 의심 동작·비공식 의존성 출처 패턴 없음 → SDK 인벤토리와 서명 검증으로 확정
+          exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, google, apache, squareup, Pods, node_modules, build]
+          exclude_prefixes: [kotlin, kotlinx, sources/kotlin, sources/kotlinx]
+          patterns:
+            - {regex: 'Runtime\.getRuntime\s*\(\s*\)\s*\.exec\s*\(|new\s+ProcessBuilder\s*\(|\bposix_spawn\s*\(|\bpopen\s*\(|\bsystem\s*\(\s*"', desc: 운영체제 명령 실행}
+            - {regex: 'getInstalledPackages\s*\(|getInstalledApplications\s*\(|queryIntentActivities\s*\(|QUERY_ALL_PACKAGES', desc: 설치 앱 목록 수집}
+            - {regex: 'AccessibilityService\b|BIND_ACCESSIBILITY_SERVICE|DeviceAdminReceiver\b|BIND_DEVICE_ADMIN|DevicePolicyManager\b', desc: 접근성·기기 관리자 권한 사용 (악성 앱 상용 수법)}
+            - {regex: 'SYSTEM_ALERT_WINDOW|TYPE_APPLICATION_OVERLAY|TYPE_SYSTEM_ALERT|SmsManager\b|sendTextMessage\s*\(|RECEIVE_SMS|READ_SMS', desc: 오버레이·SMS 접근}
+            - {regex: '["''][A-Za-z0-9+/]{300,}={0,2}["'']', desc: 장문 Base64 상수 (인코딩된 페이로드 가능성)}
+            - {regex: 'https?://(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?', desc: IP 리터럴 URL (명령제어 서버 가능성)}
+            - {regex: 'Class\.forName\s*\(\s*(?!")|getMethod\s*\(\s*(?!")|method_exchangeImplementations|class_addMethod|objc_getClass\s*\(\s*(?!")|NSClassFromString\s*\(\s*(?!@?")', desc: 문자열 계산 기반 런타임 조작 (리플렉션·스위즐링)}
+            - {regex: 'maven\s*\{[^}]*url\s*[=(]?\s*[''"]http://|allowInsecureProtocol\s*=\s*true|mavenLocal\s*\(\s*\)|jcenter\s*\(\s*\)', desc: 비공식·평문·지원 종료 Maven 저장소}
+            - {regex: 'pod\s+[''"][^''"]+[''"]\s*,[^\n]*:(git|path|podspec)\s*=>|source\s+[''"]http://|"location"\s*:\s*"http://', desc: 비공식 출처 CocoaPods/SPM 의존성}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_review
+          fail_summary: 명령 실행·런타임 조작 심볼 또는 IP 리터럴 URL 참조 → 사용 경로와 출처 확인
+          pass_summary: 명령 실행·런타임 조작·IP 리터럴 URL 참조 없음 → 서명·프레임워크 출처 확인으로 확정
+          patterns:
+            - {regex: '^_?(posix_spawn|popen|system)$', desc: 운영체제 명령 실행 심볼}
+            - {regex: 'method_exchangeImplementations|class_addMethod|class_replaceMethod|objc_getClass|dlopen|dlsym', desc: 런타임 조작·동적 로딩 심볼}
+            - {regex: 'https?://(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?', desc: IP 리터럴 URL (명령제어 서버 가능성)}
+            - {regex: '[A-Za-z0-9+/]{300,}={0,2}', desc: 장문 Base64 문자열 (인코딩된 페이로드 가능성)}
+      - name: flow.hosts
+        interval: 30
+        timeout: 60
+        params:
+          evidence_only: true
+    refs: [https://mas.owasp.org/MASWE/MASVS-CODE/MASWE-0048/]
+
+  # ---------------------------------------------------------------- MASVS-CODE-4
+  - id: CODE-10
+    group: CODE
+    title: 검증되지 않은 동적 코드 로딩
+    masvs: MASVS-CODE-4
+    maswe: [MASWE-0049]
+    mastg: []
+    mtop10: [M4, M2]
+    platform: [android, ios]
+    severity: high
+    method: hybrid
+    tags: [android-code, ios-code, dynamic-code-loading]
+    description: >
+      앱이 런타임에 외부(원격 서버, 외부 저장소, 다른 앱) 에서 가져온 DEX/JAR/네이티브 라이브러리/스크립트 번들을 출처와 무결성 검증 없이
+      로드·실행하는 약점 (MASWE-0049). 검증 없는 동적 코드 로딩은 중간자 공격, 저장소 변조, 악성 앱의 파일 교체를 통해 앱 권한으로 임의
+      코드가 실행되게 하며 스토어 정책 위반에 해당함. 점검 범위는 DexClassLoader·InMemoryDexClassLoader·System.load, dlopen·NSBundle load,
+      핫픽스·OTA 업데이트 프레임워크(Tinker, CodePush, expo-updates, JSPatch), 스크립트 엔진 사용과 로드 전 서명·해시 검증 유무, 로드 경로의
+      쓰기 가능 여부.
+    howto: |
+      [공통] 동적 로딩 API 호출 위치마다 로드 대상의 출처(네트워크 URL, 외부 저장소, assets) 와 로드 전 검증(서명 검증, SHA-256 해시 비교, 패키지 서명 확인) 유무를 추적. 검증이 없고 출처가 쓰기 가능 위치 또는 네트워크이면 취약으로 판정. Burp 로 코드 번들 다운로드 요청을 가로채 변조한 뒤 변조된 코드가 실행되는지 실증(평문 전송이면 NETWORK 항목과 연계).
+      [Android] jadx 소스에서 DexClassLoader, PathClassLoader, InMemoryDexClassLoader, DexFile.loadDex, System.load(절대 경로), createPackageContext(CONTEXT_INCLUDE_CODE), Tinker/Sophix/AndFix 등 핫픽스 프레임워크, React Native CodePush·expo-updates 번들 로더를 확인. Frida 또는 objection `android hooking watch class dalvik.system.DexClassLoader --dump-args` 로 런타임 로드 경로를 관찰하고, `adb shell ls -l` 로 해당 경로가 다른 앱·사용자가 쓸 수 있는 위치(외부 저장소, world-writable)인지 확인. 로드된 파일을 교체해 임의 코드 실행을 실증.
+      [iOS] 소스·바이너리에서 dlopen/dlsym, NSBundle load/loadAndReturnError, JavaScriptCore(JSContext evaluateScript)·JSPatch·CodePush·expo-updates 참조를 확인. Frida 로 dlopen 인자와 JSContext 에 전달되는 스크립트 출처를 관찰하고, 번들 외부(Documents, Library/Caches) 에서 로드되는 코드가 있으면 해시·서명 검증 유무와 다운로드 경로의 TLS·피닝 적용 여부를 확인. 서명되지 않은 코드 로드는 앱 샌드박스 정책상 제한되므로 주로 스크립트 기반 로직 교체를 중점 검토.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_review
+          fail_summary: 동적 코드 로딩 API 또는 핫픽스·OTA 프레임워크 사용 흔적 → 로드 대상 출처와 무결성 검증 여부 확인
+          pass_summary: 동적 코드 로딩·핫픽스 프레임워크 패턴 없음 → 런타임 로드 여부는 Frida 관찰로 확인
+          exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, google, apache, squareup, Pods, node_modules, build]
+          exclude_prefixes: [kotlin, kotlinx, sources/kotlin, sources/kotlinx]
+          patterns:
+            - {regex: 'DexClassLoader\s*\(|InMemoryDexClassLoader\s*\(|PathClassLoader\s*\(|BaseDexClassLoader\s*\(|DexFile\.loadDex\s*\(|new\s+DexFile\s*\(', desc: DEX/JAR 동적 로딩}
+            - {regex: 'System\.load\s*\(|Runtime\.getRuntime\s*\(\s*\)\s*\.load\s*\(|loadLibrary\s*\(\s*[A-Za-z_][\w.]*\s*[),]', desc: 경로·변수 기반 네이티브 라이브러리 로딩}
+            - {regex: 'CONTEXT_INCLUDE_CODE|createPackageContext\s*\(', desc: 다른 패키지 코드 로딩 컨텍스트}
+            - {regex: '[''"][^''"\n]*\.(dex|jar|odex|apk|so)[''"]', desc: 코드 파일 경로 문자열 (동적 로딩 대상 추정)}
+            - {regex: 'com\.tencent\.tinker|TinkerInstaller|Sophix|AndFix|RobustCallBack|RePlugin|VirtualApp|DroidPlugin|Qigsaw|SplitInstallManager', desc: 핫픽스·플러그인·동적 기능 프레임워크}
+            - {regex: 'CodePush|codePush|expo-updates|Expo\.Updates|react-native-ota|hot_?update|JSPatch|evaluateScript\s*\(|JSContext\b', desc: 스크립트 번들 OTA 갱신·스크립트 엔진}
+            - {regex: 'dlopen\s*\(|dlsym\s*\(|Bundle\s*\([^)]*\)\.load\s*\(|loadAndReturnError|\[\s*\w+\s+load\s*\]', desc: iOS 동적 라이브러리·번들 로딩}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_review
+          fail_summary: 동적 로딩·스크립트 엔진·OTA 프레임워크 참조 → 로드 대상 출처와 무결성 검증 여부 확인
+          pass_summary: 동적 로딩·스크립트 엔진·OTA 프레임워크 참조 없음 → 번들 내 코드만 실행하는 것으로 추정
+          patterns:
+            - {regex: '^_?(dlopen|dlsym)$|loadAndReturnError|bundleWithPath:', desc: 동적 라이브러리·번들 로딩 심볼}
+            - {regex: 'JSContext|evaluateScript|JSPatch|CodePush|codepush|expo-updates|EXUpdates', desc: 스크립트 엔진·OTA 갱신 프레임워크}
+    refs: [https://mas.owasp.org/MASWE/MASVS-CODE/MASWE-0049/]
+
+  - id: CODE-11
+    group: CODE
+    title: 로컬 데이터베이스 SQL 인젝션
+    masvs: MASVS-CODE-4
+    maswe: [MASWE-0050]
+    mastg: [MASTG-TEST-0339]
+    mtop10: [M4]
+    covers: [COMMON-07]
+    platform: [android, ios]
+    severity: high
+    method: hybrid
+    tags: [android-code, ios-code, sql-injection, input-validation]
+    description: >
+      앱이 사용자 입력, Intent·URL 파라미터, Content Provider 의 selection/sortOrder, 서버 응답 등 신뢰할 수 없는 데이터를 문자열 결합으로
+      SQL 문에 삽입해 로컬 SQLite/Room/FMDB/Core Data 질의를 구성하는 약점 (MASWE-0050 의 로컬 DB 인젝션 부분, CWE-89). 인젝션이 성립하면
+      다른 앱 또는 악의적 입력이 저장된 민감 데이터를 열람·변조·삭제할 수 있으며 exported Content Provider 를 통해 원격 수준으로 악용됨.
+      점검 범위는 rawQuery/execSQL/query 의 문자열 결합, Content Provider query/update/delete 의 인자 전달, FMDB·sqlite3·NSPredicate·Realm
+      필터의 포맷 문자열 사용과 파라미터 바인딩 여부.
+    howto: |
+      [공통] SQL 을 구성하는 모든 호출 위치에서 신뢰할 수 없는 입력이 파라미터 바인딩(?, selectionArgs, @Query 파라미터, FMDB withArgumentsInArray, sqlite3_bind_*) 없이 결합되는지 추적. 입력 필드와 딥링크 파라미터에 `'`, `" OR 1=1 --`, `'; DROP TABLE` 류 페이로드를 넣어 SQLiteException·sqlite3 오류 로그(logcat, idevicesyslog) 또는 결과 변화를 관찰해 실증.
+      [Android] MASTG-TEST-0339: jadx 소스에서 rawQuery/execSQL/compileStatement/SQLiteQueryBuilder.buildQuery 에 "+" 결합·String.format·문자열 템플릿($var)으로 입력이 들어가는지, Room @Query 에 리터럴 결합(@RawQuery 의 SimpleSQLiteQuery 생성) 이 있는지 확인. 자동 점검 source.grep 은 소문자 변수·메서드 호출·템플릿 변수가 결합된 경우만 취약으로 판정하며, 대문자 상수(TABLE_NAME)만 결합한 CREATE/DROP 스키마 문은 제외하므로 상수의 출처가 외부 입력이 아닌지 수동으로 확인. Content Provider 의 query(uri, projection, selection, selectionArgs, sortOrder) 가 selection·sortOrder 를 그대로 전달하면 `adb shell content query --uri content://<authority>/<path> --where "1=1) OR (1=1--"` 로 인젝션을 실증하고, projection 을 통한 다른 테이블 열람(`--projection "* FROM sqlite_master--"`) 도 시도. Drozer `run scanner.provider.injection -a <pkg>` 결과를 보완 증적으로 기록.
+      [iOS] 소스·바이너리에서 FMDatabase executeQuery/executeUpdate 에 stringWithFormat·문자열 보간("\(input)")으로 SQL 을 구성하는지, sqlite3_exec·sqlite3_prepare_v2 에 결합 문자열을 넘기는지, NSPredicate(format:) 에 %@ 대신 문자열 보간으로 조건을 만드는지, Realm filter("... \(input)") 사용을 확인. Frida 로 `sqlite3_prepare_v2` 와 `-[FMDatabase executeQuery:]` 인자를 후킹해 런타임 SQL 문에 입력값이 그대로 들어가는지 관찰.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_fail
+          fail_summary: 입력 변수를 문자열 결합·보간·포맷으로 삽입한 SQL 질의 발견 → 로컬 DB 인젝션으로 저장 데이터 열람·변조 가능
+          pass_summary: 입력 변수 결합·보간 SQL 구성 패턴 없음(대문자 상수·CREATE/DROP 스키마 결합은 제외) → Content Provider 인자 전달 경로와 런타임 SQL 은 동적 점검으로 확인
+          exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, google, apache, squareup, sqlcipher, Pods, node_modules, build]
+          exclude_prefixes: [kotlin, kotlinx, sources/kotlin, sources/kotlinx]
+          patterns:
+            - {regex: '(rawQuery|execSQL|compileStatement|queryNumEntries|buildQuery|buildUnionQuery)\s*\(\s*"(?!\s*(CREATE|DROP|ALTER|PRAGMA)\b)[^"\n]*"[^;\n]*\+\s*[a-z_$][\w.]*\s*(\(|\+|\)|,|;)', desc: SQL 리터럴과 소문자 변수·메서드 결합 (대문자 상수·스키마 문 제외)}
+            - {regex: '(rawQuery|execSQL|compileStatement|queryNumEntries|buildQuery|buildUnionQuery)\s*\(\s*"[^"\n]*\$\{?[a-z_]', desc: SQL 문자열 템플릿에 변수 보간 (Kotlin)}
+            - {regex: '(rawQuery|execSQL|compileStatement)\s*\(\s*String\.format\s*\(|(rawQuery|execSQL|compileStatement)\s*\(\s*[a-z_]\w*\s*\+\s*"', desc: String.format·변수 선행 결합 SQL 구성}
+            - {regex: 'SimpleSQLiteQuery\s*\(\s*"[^"\n]*("\s*\+\s*[a-z_$]|\$\{?[a-z_])|SimpleSQLiteQuery\s*\(\s*String\.format', desc: Room RawQuery 문자열 결합·보간}
+            - {regex: '(execute(Query|Update|Statements)|sqlite3_(exec|prepare(_v2|_v3)?))\s*[:(]\s*[^,)\n]*(stringWithFormat|String\s*\(\s*format|appendFormat|\\\(|\+\s*\w)', desc: FMDB/sqlite3 포맷 문자열 SQL 구성}
+            - {regex: 'NSPredicate\s*\(\s*format\s*:\s*"[^"]*\\\(|predicateWithFormat\s*:\s*\[NSString\s+stringWithFormat|\.filter\s*\(\s*"[^"]*\\\(', desc: NSPredicate/Realm 필터 문자열 보간}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_review
+          fail_summary: 로컬 SQL 실행 API 참조 → 질의 구성 방식(바인딩 여부)을 소스·Frida 로 확인
+          pass_summary: 로컬 SQL 실행 API 참조 없음 → 로컬 DB 미사용 추정
+          patterns:
+            - {regex: 'sqlite3_exec|sqlite3_prepare|executeQuery:|executeUpdate:|FMDatabase', desc: SQLite/FMDB 질의 실행 API}
+            - {regex: 'predicateWithFormat:|NSPredicate|RLMResults|objectsWhere:', desc: NSPredicate/Realm 필터 API}
+    refs: [https://mas.owasp.org/MASWE/MASVS-CODE/MASWE-0050/]
+
+  - id: CODE-12
+    group: CODE
+    title: 신뢰할 수 없는 데이터 역직렬화·파싱 및 입력 검증 부재
+    masvs: MASVS-CODE-4
+    maswe: [MASWE-0050]
+    mastg: [MASTG-TEST-0337, MASTG-TEST-0375, MASTG-TEST-0386]
+    mtop10: [M4]
+    covers: [COMMON-07]
+    platform: [android, ios]
+    severity: high
+    method: hybrid
+    tags: [android-code, ios-code, deserialization, input-validation]
+    description: >
+      앱이 Intent extra, 암시적 Intent 응답, 딥링크 파라미터, 서버 응답, 파일 등 신뢰 경계 밖의 데이터를 검증 없이 객체 역직렬화
+      (ObjectInputStream, Serializable/Parcelable extra, NSKeyedUnarchiver 비보안 코딩, Jackson 기본 타입 활성화), XML 파싱(외부 엔티티 허용),
+      파일 경로·ZIP 엔트리 구성, 포맷 문자열에 사용하는 약점 (MASWE-0050 의 역직렬화·입력 검증 부분, CWE-20/22/502/611). 검증 없는 처리는
+      임의 코드 실행, 경로 조작을 통한 샌드박스 파일 열람·덮어쓰기, 서비스 거부로 이어짐. 점검 범위는 역직렬화 API 와 입력 출처, XML 파서
+      설정, 외부 입력 기반 파일 경로·ZIP 추출, 암시적 Intent 결과(onActivityResult) 검증.
+    howto: |
+      [공통] 신뢰할 수 없는 입력이 도달하는 싱크(역직렬화, 파일 경로, XML 파서, 포맷 문자열, WebView 로드)를 소스에서 역추적해 검증·정제 로직 유무를 확인. 딥링크·Intent 파라미터에 `../../` 경로 조작, XML 외부 엔티티(DOCTYPE 의 ENTITY 선언에 SYSTEM "file:///etc/passwd" 지정), 직렬화 가젯 페이로드(ysoserial 류) 를 넣어 응답·로그·파일 생성을 관찰. WebView 와 URL 스킴 입력 검증은 PLATFORM 항목과 연계.
+      [Android] MASTG-TEST-0337: jadx 소스에서 ObjectInputStream.readObject, getSerializableExtra/getParcelableExtra 로 받은 객체의 사용, Jackson enableDefaultTyping/activateDefaultTyping, XStream·Kryo 사용과 입력 출처를 확인. MASTG-TEST-0375: onActivityResult/registerForActivityResult 로 돌아온 Intent 의 데이터(URI, extra)를 검증 없이 파일 접근·전송에 쓰는지 확인하고, 악성 앱으로 위장 응답을 돌려줘 실증. 반환 URI·DISPLAY_NAME 과 이후 File 생성 경로 사용은 hook.observe(intent_results_android) 증적으로 확인. XML 은 DocumentBuilderFactory/SAXParserFactory/XMLInputFactory 에 disallow-doctype-decl·external-general-entities 비활성화가 없는지 확인. 파일 경로는 new File(getStringExtra/getQueryParameter/getLastPathSegment) 와 ZipEntry.getName 기반 경로(Zip Slip) 에 canonical path 검증이 있는지 확인. `adb shell am start -d "scheme://host/path?file=../../shared_prefs/x.xml"` 로 경로 조작을 실증.
+      [iOS] MASTG-TEST-0386: 소스·바이너리에서 NSKeyedUnarchiver unarchiveObject(with:)/unarchiveTopLevelObjectWithData, requiresSecureCoding=false(setRequiresSecureCoding:NO), NSSecureCoding 미채택 클래스의 디코딩, 외부 입력(URL 스킴, Universal Link, 서버 응답, 공유 확장) 기반 NSCoding 복원을 확인. XMLParser(NSXMLParser) 의 shouldResolveExternalEntities=true, libxml2 XML_PARSE_NOENT 사용 여부를 확인하고, 외부 입력으로 구성한 파일 경로(URL(fileURLWithPath:) 에 쿼리 파라미터 결합) 와 ZIP 해제(SSZipArchive) 경로 검증 유무를 확인. `-[NSKeyedUnarchiver initForReadingWithData:]` 와 `-[NSFileManager fileExistsAtPath:]` 인자 관찰은 운영자 작성 hooks/ 스크립트(`xraygun hooks new --template objc-method`)로 수행해 입력값 유입을 실증.
+      [자동] hook.observe(intent_results_android) 가 암시적 Intent 결과 수신(onActivityResult/ActivityResultCallback)의 반환 URI·DISPLAY_NAME 과 File 생성 경로를 30초 주기로 상관 집계해 응답자 제어 파일명(경로 구분자·.. 포함)의 검증 없는 File 경로 사용(path-traversal-sink)은 취약, 결과 수신·경로 구분자·.. 포함(result-intent, path-separator, dotdot)은 확인필요, 세션 120초 이상 미관측은 파일 선택 기능 수행 후 재점검으로 1차 판정(MASTG-TEST-0375). iOS 는 스크립트 미제공으로 수동 점검. 잔여 수동 단계: 반환 데이터 검증·정규화 코드 확인, 위장 응답 앱으로 실증.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_review
+          fail_summary: 신뢰할 수 없는 데이터의 역직렬화·외부 엔티티 허용·입력 기반 경로 구성 흔적 → 입력 출처와 검증 로직 확인
+          pass_summary: 역직렬화·XXE·입력 기반 경로 구성 패턴 없음 → 암시적 Intent 결과 처리와 런타임 입력 흐름은 동적 점검으로 확인
+          exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, google, apache, squareup, jackson, gson, Pods, node_modules, build]
+          exclude_prefixes: [kotlin, kotlinx, sources/kotlin, sources/kotlinx]
+          patterns:
+            - {regex: 'ObjectInputStream\s*\(|\.readObject\s*\(\s*\)|readUnshared\s*\(|getSerializableExtra\s*\(|getParcelableExtra\s*\(|getParcelableArrayListExtra\s*\(', desc: 객체 역직렬화 (Serializable/Parcelable extra)}
+            - {regex: 'enableDefaultTyping\s*\(|activateDefaultTyping\s*\(|@JsonTypeInfo\s*\([^)]*Id\.CLASS|new\s+XStream\s*\(|Kryo\s*\(|SerializationUtils\.deserialize', desc: 다형 타입 역직렬화 활성화 (Jackson/XStream/Kryo)}
+            - {regex: 'unarchiveObject\(with|unarchiveObjectWithData:|unarchiveTopLevelObjectWithData|requiresSecureCoding\s*=\s*false|setRequiresSecureCoding:\s*NO|decodeObject\(forKey|decodeObjectForKey:', desc: iOS 비보안 역직렬화 (NSKeyedUnarchiver)}
+            - {regex: 'shouldResolveExternalEntities\s*=\s*true|XML_PARSE_NOENT|XML_PARSE_DTDLOAD|setFeature\s*\([^)]*(external-general-entities|external-parameter-entities|load-external-dtd)[^)]*,\s*true|XMLInputFactory\.newInstance|IS_SUPPORTING_EXTERNAL_ENTITIES\s*,\s*true', desc: XML 외부 엔티티 처리 허용 (XXE)}
+            - {regex: 'new\s+File\s*\([^;\n]*(getStringExtra|getQueryParameter|getLastPathSegment|getPathSegments|getData\(\)|\.getPath\(\))|ZipEntry\b[^\n]*getName\s*\(|zipEntry\.name\b|SSZipArchive\s*\.?\s*unzipFile|fileURLWithPath\s*:\s*[^)]*(query|param|input|userInfo)', desc: 외부 입력 기반 파일 경로·ZIP 엔트리 경로 구성}
+            - {regex: 'onActivityResult\s*\(|registerForActivityResult\s*\(|ActivityResultContracts\.', desc: 암시적 Intent 결과 수신 (반환 데이터 검증 확인)}
+            - {regex: 'String\.format\s*\(\s*[a-zA-Z_]\w*\s*[,)]|stringWithFormat\s*:\s*[a-zA-Z_]\w*\s*[\],]|NSLog\s*\(\s*[a-zA-Z_]\w*\s*[),]|Log\.[dviwe]\s*\([^,]*,\s*String\.format\s*\(\s*[a-zA-Z_]', desc: 변수 포맷 문자열 사용 (포맷 스트링 취약점 가능성)}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_review
+          fail_summary: 비보안 역직렬화·XML 파서·ZIP 해제 API 참조 → 입력 출처와 검증 로직 확인
+          pass_summary: 비보안 역직렬화·XML 외부 엔티티 관련 참조 없음 → 입력 흐름은 소스·Frida 로 확인
+          patterns:
+            - {regex: 'unarchiveObjectWithData|unarchiveTopLevelObjectWithData|setRequiresSecureCoding:|decodeObjectForKey:|NSKeyedUnarchiver', desc: NSKeyedUnarchiver 역직렬화 API}
+            - {regex: 'shouldResolveExternalEntities|setShouldResolveExternalEntities:|xmlReadMemory|xmlParseMemory|XML_PARSE_NOENT', desc: XML 파서·외부 엔티티 설정 API}
+            - {regex: 'SSZipArchive|unzipFileAtPath|ZipArchive', desc: ZIP 해제 라이브러리 (경로 조작 검증 확인)}
+      - name: hook.observe
+        interval: 30
+        timeout: 30
+        params:
+          scripts: [intent_results_android]
+          fail_tags: [path-traversal-sink]
+          review_tags: [result-intent, path-separator, dotdot]
+          summary_fail: "응답자 제어 파일명(경로 구분자·.. 포함)이 검증 없이 File 생성 경로로 사용 {k}건 → 경로 조작"
+          summary_review: "암시적 Intent 결과 수신 {n}건 → 반환 URI/DISPLAY_NAME 의 파일 경로 사용 여부·정규화 수동 확인"
+          absent_summary: "암시적 Intent 결과 수신 미관측(세션 {s}초) → 파일 선택 등 기능 수행 후 재점검"
+    refs: [https://mas.owasp.org/MASWE/MASVS-CODE/MASWE-0050/]

@@ -1,0 +1,133 @@
+{
+  "schema": "xraygun.flow/1",
+  "event": "response",
+  "session": "auto",
+  "source": {
+    "tool": "burp",
+    "version": "Burp Suite Professional 2025.12"
+  },
+  "flow_id": "00000000-0000-4000-8000-000000000021",
+  "flow_type": "http",
+  "live": true,
+  "is_replay": null,
+  "marked": "",
+  "comment": "",
+  "metadata": {
+    "burp_message_id": "21",
+    "burp_listener": "127.0.0.1:8080"
+  },
+  "timestamp_created": 1763450021.1,
+  "client": {
+    "id": null,
+    "peername": [
+      "127.0.0.1",
+      null
+    ],
+    "sockname": [
+      "127.0.0.1",
+      8080
+    ],
+    "transport": "tcp",
+    "tls": true,
+    "tls_established": true,
+    "tls_version": null,
+    "cipher": null,
+    "sni": null,
+    "alpn": null,
+    "timestamp_start": null,
+    "timestamp_tls_setup": null,
+    "timestamp_end": null,
+    "error": null,
+    "port": null
+  },
+  "server": {
+    "id": null,
+    "peername": [
+      "203.0.113.10",
+      443
+    ],
+    "sockname": null,
+    "transport": "tcp",
+    "tls": true,
+    "tls_established": true,
+    "tls_version": null,
+    "cipher": null,
+    "sni": null,
+    "alpn": null,
+    "timestamp_start": null,
+    "timestamp_tls_setup": null,
+    "timestamp_end": null,
+    "error": null,
+    "address": [
+      "api.example.test",
+      443
+    ]
+  },
+  "request": {
+    "method": "GET",
+    "scheme": "https",
+    "host": "api.example.test",
+    "pretty_host": "api.example.test",
+    "host_header": "api.example.test",
+    "port": 443,
+    "path": "/v1/s?token=<masked:15>&q=%E2%82",
+    "url": "https://api.example.test/v1/s?token=<masked:15>&q=%E2%82",
+    "pretty_url": "https://api.example.test/v1/s?token=<masked:15>&q=%E2%82",
+    "http_version": "HTTP/1.1",
+    "headers": [
+      [
+        "Host",
+        "api.example.test"
+      ]
+    ],
+    "query": [
+      [
+        "token",
+        "<masked:15>"
+      ],
+      [
+        "q",
+        "�"
+      ]
+    ],
+    "timestamp_start": 1763450021.1,
+    "timestamp_end": 1763450021.15,
+    "body": {
+      "present": false,
+      "streamed": false,
+      "size": 0
+    }
+  },
+  "response": {
+    "status_code": 200,
+    "reason": "OK",
+    "http_version": "HTTP/1.1",
+    "headers": [
+      [
+        "Content-Type",
+        "application/json"
+      ]
+    ],
+    "timestamp_start": 1763450021.3,
+    "timestamp_end": 1763450021.32,
+    "body": {
+      "present": true,
+      "size": 58,
+      "decoded": true,
+      "sha256": "1d033c3bcf3ec8d4007b1eafd02b8e3b81002f2645c5e1a984f16db576e0fbff",
+      "content_type": "application/json",
+      "truncated": false,
+      "encoding": "utf-8",
+      "text": "{\"note\":\"x���y\",\"password\":\"<masked:17>\",\"bad\":\"�\"}"
+    }
+  },
+  "error": null,
+  "websocket": null,
+  "derived": {
+    "mask_mode": "full",
+    "jwt": [],
+    "token_params": [
+      "token"
+    ]
+  }
+}

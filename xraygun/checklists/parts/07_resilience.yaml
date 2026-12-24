@@ -1,0 +1,894 @@
+# RESILIENCE 조각 (MASVS-RESILIENCE / MASWE-0051 - MASWE-0065)
+# 항목 정렬: MASVS 컨트롤 → MASWE ID 순. 플랫폼 상세 점검 코드(AND-07, AND-08, IOS-04, IOS-06, IOS-09)가 필요하거나
+# Android/iOS 절차가 다른 약점(루팅·탈옥 탐지, 앱 증명, 디버그 메커니즘)은 플랫폼별 항목으로 분리하고,
+# 공통 절차는 하나의 항목에 두어 howto 를 플랫폼별로 기술.
+# 엔진은 항목 내 플러그인 결과를 플러그인 이름으로 저장하므로 한 항목에 같은 플러그인(source.grep 등)은 1회만 연결한다.
+# source.grep / ios.binary_strings 의 match_is_pass 는 보호 구현 흔적 수집용이며, 흔적이 있어도 실제 동작은 점검자가 동적 점검으로 확정한다.
+# 엔진은 match_is_pass 의 일치를 양호로 집계하므로 범용 API(해시·sysctl·dyld·Build 필드·접근성 관리자 등) 단독 참조는 양호 근거로 쓰지 않고,
+# 탐지 고유 토큰(에뮬레이터 지문, 주입 프레임워크 이름, ptrace 등) 또는 같은 줄의 검사 문맥(비교·검증 식별자)과 결합된 경우만 인정한다.
+# ios.binary_protections(PIE·스택 카나리·ARC)는 CODE 조각 담당이므로 본 조각에서 연결하지 않는다.
+group:
+  id: RESILIENCE
+  title: 복원력 (MASVS-RESILIENCE)
+  description: 실행 환경 무결성 검증, 변조 방지, 정적·동적 분석 방해를 통한 리버스 엔지니어링 저항성
+  masvs: [MASVS-RESILIENCE-1, MASVS-RESILIENCE-2, MASVS-RESILIENCE-3, MASVS-RESILIENCE-4]
+items:
+  # ---------------------------------------------------------------- MASVS-RESILIENCE-1
+  - id: RESILIENCE-01
+    group: RESILIENCE
+    title: Android 루팅 탐지 미구현
+    masvs: MASVS-RESILIENCE-1
+    maswe: [MASWE-0051]
+    mastg: [MASTG-TEST-0324, MASTG-TEST-0325]
+    mtop10: [M7]
+    covers: [AND-08]
+    platform: [android]
+    severity: medium
+    method: hybrid
+    tags: [android-resilience, root-detection]
+    description: >
+      앱이 루팅된 기기에서 실행되는지 탐지하지 않거나 탐지 후 적절히 대응(경고, 기능 제한, 종료)하지 않는 약점 (MASWE-0051).
+      루팅 환경에서는 샌드박스가 무력화되어 앱 데이터 접근, 메모리 조작, 계측 도구 주입이 가능하므로 다른 보호 메커니즘의 전제가 무너짐.
+      점검 범위는 su 바이너리·Magisk·루팅 관리 앱·빌드 태그 검사 등 탐지 기법의 구현 여부, 탐지 결과에 따른 대응,
+      Frida 로 탐지 함수를 우회할 때의 저항성.
+    howto: |
+      [Android] MASTG-TEST-0324: jadx 로 디컴파일한 소스에서 RootBeer 등 라이브러리, "/system/xbin/su" 등 su 경로 문자열, Build.TAGS 의 test-keys 비교, Runtime.exec("which su"), 루팅 관리 앱 패키지명(com.topjohnwu.magisk 등) 조회 코드를 찾아 탐지 기법과 호출 위치(앱 진입 시점, 민감 기능 수행 시점)를 정리. 탐지 결과가 종료·기능 제한·서버 통보 중 어떤 대응으로 이어지는지 확인.
+      [Android] MASTG-TEST-0325: Magisk 루팅 기기(또는 루팅 에뮬레이터)에서 앱을 실행해 실행 차단·경고 여부를 관찰. 루팅 검사 호출(su 경로 File 검사, Runtime.exec, 루팅 관리 앱 패키지 조회, test-keys 검사)은 hook.observe(root_detection_android) 증적으로 추적하고, 우회 가능 여부와 탐지 로직 분산(네이티브 구현, 서버 측 판정 연계)은 운영자가 hooks/ 에 둔 technique 스크립트(bypass_root_* 등) 또는 objection `android root disable` 로 확인(적용 중 판정 보류). Magisk DenyList·Zygisk 은닉 설정 상태에서도 탐지되는지 비교.
+      [Android] 자동 점검 adb.root_detection 은 루팅 흔적이 있는 기기에서 앱이 종료 없이 실행 중이면 취약으로 1차 판정하며, 비루팅 기기에서는 확인필요로 남으므로 루팅 기기에서 재점검.
+      [자동] hook.observe(root_detection_android) 가 su 경로 File.exists·Runtime.exec·PackageManager 루팅 관리 앱 조회·Build.TAGS 검사 호출을 30초 주기로 집계해 호출 관측은 양호(탐지 로직 존재, 견고성 미평가), 세션 120초 이상 미관측은 확인필요(미구현 추정, 네이티브·난독화 구현 가능성)로 1차 판정(MASTG-TEST-0325). bypass_root_* 이름의 technique 스크립트 적용 중에는 판정 보류. 잔여 수동 단계: 탐지 후 대응(종료·기능 제한·서버 통보) 평가, 루팅 기기에서 앱 실행 지속 여부 확인.
+    checks:
+      - name: adb.root_detection
+        interval: 30
+      - name: source.grep
+        params:
+          mode: match_is_pass
+          pass_summary: 루팅 탐지 구현 흔적 발견
+          absent_status: review
+          absent_summary: 루팅 탐지 구현 흔적 없음 → 루팅 탐지 미구현 가능성, 루팅 기기에서 동적 점검으로 확인
+          patterns:
+            - {regex: 'RootBeer|com\.scottyab\.rootbeer|isRooted\(|isDeviceRooted|checkRoot|RootDetect|RootTools|detectRoot', desc: 루팅 탐지 라이브러리·메서드 참조, flags: i}
+            - {regex: '"/[^"]*/(su|Superuser\.apk|busybox|magisk[^"]*)"', desc: su 바이너리·Superuser·Magisk 경로 문자열}
+            - {regex: 'test-keys|ro\.build\.tags|ro\.debuggable|ro\.secure|Build\.TAGS', desc: 빌드 태그·시스템 속성 검사}
+            - {regex: 'exec\([^;]*"(su|which su|which)\b', desc: su 실행·조회 시도 검사}
+            - {regex: 'eu\.chainfire\.supersu|com\.noshufou\.android\.su|com\.koushikdutta\.superuser|com\.thirdparty\.superuser|com\.topjohnwu\.magisk|com\.kingroot\.kinguser|me\.weishu\.exp|io\.github\.huskydg\.magisk', desc: 루팅 관리 앱 패키지명 검사}
+      - name: hook.observe
+        interval: 30
+        timeout: 30
+        params:
+          scripts: [root_detection_android]
+          other_status: pass
+          absent_status: review
+          min_session_seconds: 120
+          suspend_on: [bypass_root_*]
+          summary_pass: "루팅 탐지 호출 관측(su 경로 File 검사·Runtime.exec·루팅 관리 앱 조회·test-keys 검사 {n}건) → 루팅 탐지 로직 존재(견고성·실효성은 미평가, 루팅 기기에서 앱 실행 지속 여부는 수동 확인)"
+          absent_summary: "루팅 탐지 관련 API 호출 미관측(세션 {s}초) → 탐지 미구현 추정, 네이티브·난독화 구현 가능성 확인(기대 미탐지)"
+    refs: [https://mas.owasp.org/MASWE/MASVS-RESILIENCE/MASWE-0051/]
+
+  - id: RESILIENCE-02
+    group: RESILIENCE
+    title: iOS 탈옥 탐지 미구현
+    masvs: MASVS-RESILIENCE-1
+    maswe: [MASWE-0051]
+    mastg: [MASTG-TEST-0240, MASTG-TEST-0241]
+    mtop10: [M7]
+    covers: [IOS-09]
+    platform: [ios]
+    severity: medium
+    method: hybrid
+    tags: [ios-resilience, jailbreak-detection]
+    description: >
+      앱이 탈옥된 기기에서 실행되는지 탐지하지 않거나 탐지 후 적절히 대응하지 않는 약점 (MASWE-0051).
+      탈옥 환경에서는 샌드박스 우회, Keychain 덤프, 트윅 주입(Substrate·ElleKit), Frida 연결이 가능해 앱 데이터와 실행 흐름이 직접 노출됨.
+      점검 범위는 탈옥 파일·앱 경로 존재 검사, 샌드박스 외부 쓰기 검사, fork 검사, URL 스킴 검사, 주입 라이브러리 검사 등 탐지 기법의
+      구현 여부와 대응, 탈옥 은닉 트윅·Frida 로 우회할 때의 저항성.
+    howto: |
+      [iOS] MASTG-TEST-0240: `strings` 또는 `otool -s __TEXT __cstring` 과 Hopper·Ghidra 로 바이너리에서 /Applications/Cydia.app, /Library/MobileSubstrate, /var/jb, cydia:// 등 탈옥 경로·스킴 문자열과 IOSSecuritySuite 등 라이브러리 심볼을 확인. 소스가 있으면 fileExists(atPath:), canOpenURL, fork(), /private 쓰기 검사의 구현 위치와 호출 시점을 정리하고 탐지 후 대응(종료, 기능 제한, 서버 통보)을 확인.
+      [iOS] MASTG-TEST-0241: 탈옥 기기(palera1n·Dopamine 등)에서 앱을 실행해 차단 여부를 관찰. fileExistsAtPath·canOpenURL·fork·sysctl·dyld 스캔 검사 경로는 hook.observe(jailbreak_detection_ios) 증적으로 수집하고, 우회 가능 여부는 운영자가 hooks/ 에 둔 technique 스크립트(bypass_jailbreak_* 등) 또는 objection `ios jailbreak disable` 로 확인(적용 중 판정 보류). Shadow·A-Bypass 등 탈옥 은닉 트윅 적용 시에도 탐지되는지 비교.
+      [iOS] 자동 점검 ios.jailbreak_detection 은 설치된 탈옥 앱(Cydia·Sileo·Zebra) 번들과 앱 로그 활성 여부로 1차 판정하며 비탈옥 기기에서는 확인필요로 남으므로 탈옥 기기에서 재점검.
+      [자동] hook.observe(jailbreak_detection_ios) 가 탈옥 경로 검사·URL 스킴·fork·샌드박스 쓰기·dyld 스캔·sysctl·심볼릭 링크·Frida 포트 검사 호출을 30초 주기로 집계해 호출 관측은 양호(탐지 로직 존재, 견고성 미평가), 세션 120초 이상 미관측은 확인필요(미구현 추정, 인라인 syscall·Swift 구현 가능성)로 1차 판정(MASTG-TEST-0241). bypass_jailbreak_* 이름의 technique 스크립트 적용 중에는 판정 보류. 잔여 수동 단계: 탐지 후 대응 평가, 탈옥 기기에서 앱 실행 지속 여부 확인.
+    checks:
+      - name: ios.jailbreak_detection
+        interval: 30
+        timeout: 180   # ideviceinstaller 설치 앱 전체 조회(list_all 60초, 실패 시 list_user 60초 재시도) + 로그 표본
+      - name: ios.binary_strings
+        params:
+          mode: match_is_pass
+          pass_summary: 탈옥 탐지 구현 흔적 발견
+          absent_status: review
+          absent_summary: 탈옥 탐지 구현 흔적 없음 → 탈옥 탐지 미구현 가능성, 탈옥 기기에서 동적 점검으로 확인
+          patterns:
+            - {regex: '/Applications/(Cydia|Sileo|Zebra|Installer|blackra1n|FakeCarrier|Icy|IntelliScreen|MxTube|RockApp|SBSettings|WinterBoard|Filza|NewTerm)\.app', desc: 탈옥 앱 번들 경로 문자열}
+            - {regex: '/Library/MobileSubstrate|/usr/lib/libsubstrate|/usr/libexec/cydia|/usr/sbin/sshd|/etc/apt|/private/var/lib/apt|/var/jb|/usr/lib/TweakInject|/usr/bin/ssh|/bin/bash|/private/var/lib/cydia|/var/cache/apt|/usr/lib/libhooker|/var/binpack', desc: 탈옥 흔적 파일·디렉터리 경로 문자열}
+            - {regex: 'cydia://|sileo://|zbra://|filza://|undecimus://|activator://|dopamine://', desc: 탈옥 앱 URL 스킴 검사 문자열}
+            - {regex: 'IOSSecuritySuite|DTTJailbreakDetection|JailbreakDetection|isJailbroken|amIJailbroken|jailbroken|jailbreak', desc: 탈옥 탐지 라이브러리·메서드명, flags: i}
+            - {regex: 'libsubstitute|substitute\.dylib|libhooker|ElleKit|libellekit|SubstrateLoader|MobileSubstrate\.dylib', desc: 트윅 주입 프레임워크 검사 문자열}
+            - {regex: '/private/jailbreak|/private/test\.txt|jailbreak\.txt', desc: 샌드박스 외부 쓰기 검사 경로 문자열}
+      - name: source.grep
+        params:
+          mode: match_is_pass
+          pass_summary: 탈옥 탐지 구현 코드 발견
+          absent_status: review
+          absent_summary: 탈옥 탐지 구현 코드 없음 → 바이너리 문자열 결과와 탈옥 기기 동적 점검으로 확인
+          patterns:
+            - {regex: 'IOSSecuritySuite|amIJailbroken|isJailbroken|DTTJailbreakDetection|JailbreakDetection|jailbroken', desc: 탈옥 탐지 라이브러리·메서드 참조, flags: i}
+            - {regex: '"/Applications/(Cydia|Sileo|Zebra)\.app|"/Library/MobileSubstrate|"/private/var/lib/apt|"/var/jb|"/etc/apt|"/usr/sbin/sshd|"/bin/bash', desc: 탈옥 경로 존재 검사}
+            - {regex: 'canOpenURL\([^)]*(cydia|sileo|zbra|filza)|"(cydia|sileo|zbra|filza)://', desc: 탈옥 앱 URL 스킴 검사, flags: i}
+            - {regex: '\bfork\(\)|getpgrp\(\)|/private/jailbreak|/private/test\.txt', desc: 샌드박스 무결성 검사(fork·쓰기)}
+            - {regex: '_dyld_get_image_name|_dyld_image_count|DYLD_INSERT_LIBRARIES', desc: 주입 라이브러리 검사}
+      - name: hook.observe
+        interval: 30
+        timeout: 30
+        params:
+          scripts: [jailbreak_detection_ios]
+          other_status: pass
+          absent_status: review
+          min_session_seconds: 120
+          suspend_on: [bypass_jailbreak_*]
+          summary_pass: "탈옥 탐지 호출 관측(탈옥 경로 검사·URL 스킴·fork·샌드박스 쓰기·dyld 스캔 {n}건) → 탈옥 탐지 로직 존재(견고성 미평가, 탈옥 기기에서 앱 실행 지속 여부는 수동 확인)"
+          absent_summary: "탈옥 탐지 관련 API 호출 미관측(세션 {s}초) → 탐지 미구현 추정, 인라인 syscall·Swift 구현 가능성 확인(기대 미탐지)"
+    refs: [https://mas.owasp.org/MASWE/MASVS-RESILIENCE/MASWE-0051/]
+
+  - id: RESILIENCE-03
+    group: RESILIENCE
+    title: 앱 가상화·복제 환경 탐지 미구현
+    masvs: MASVS-RESILIENCE-1
+    maswe: [MASWE-0052]
+    mastg: []
+    mtop10: [M7]
+    platform: [android, ios]
+    severity: medium
+    method: hybrid
+    tags: [android-resilience, ios-resilience, virtualization]
+    description: >
+      앱이 가상화·멀티 계정 앱(Parallel Space, VirtualApp 계열, 앱 복제 도구) 내부에서 실행되거나 재서명·복제된 형태로 실행되는지
+      탐지하지 않는 약점 (MASWE-0052). 가상화 호스트 앱은 루팅 없이도 대상 앱의 파일·네트워크·API 호출을 가로채고 후킹할 수 있어
+      데이터 탈취와 계정 다중 생성·부정 사용에 악용됨. 점검 범위는 데이터 경로·UID·프로세스 공유 검사, 가상화 호스트 패키지 검사,
+      iOS 번들 ID·프로비저닝 프로파일·서명 정보 일치 검사와 탐지 후 대응.
+    howto: |
+      [Android] 가상화 앱(Parallel Space, Dual Space, VirtualXposed 등)에 대상 앱을 등록해 실행하고 차단·경고 여부를 관찰. jadx 소스에서 getApplicationInfo().dataDir 가 /data/user/0/<pkg> 와 일치하는지 검사하는 코드, getPackagesForUid 로 UID 공유 앱 수를 검사하는 코드, /proc/self/maps 에서 호스트 앱 라이브러리를 찾는 코드, 가상화 앱 패키지명 조회 코드를 확인. `adb shell ps -A | grep <pkg>` 로 프로세스 UID 와 부모 프로세스가 가상화 호스트인지 비교.
+      [iOS] IPA 를 다른 Team ID 로 재서명(Sideloadly·AltStore·ios-deploy)하고 번들 ID 를 변경해 설치한 뒤 실행 여부를 관찰. 소스·바이너리에서 Bundle.main.bundleIdentifier 비교, embedded.mobileprovision 의 Team ID·application-identifier 검사, 서명 정보 검증 코드를 확인. 복제 앱 설치 후 Keychain 접근 그룹과 데이터 분리 여부를 확인.
+      [공통] 탐지 시 대응(종료, 서버 통보, 기능 제한)과 Play Integrity·App Attest 로 서버 측에서 복제·재서명 앱을 거부하는지 RESILIENCE-07/RESILIENCE-08 과 연계해 확인.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_pass
+          pass_summary: 가상화·복제 환경 탐지 구현 흔적 발견
+          absent_status: review
+          absent_summary: 가상화·복제 환경 탐지 흔적 없음(단순 /proc/self/maps 읽기·경로 조회는 인정하지 않음) → 미구현 가능성, 가상화 앱 등록·재서명 설치로 동적 점검
+          patterns:
+            - {regex: 'com\.lbe\.parallel|com\.parallel\.space|com\.ludashi\.dualspace|com\.excelliance\.(dualaid|multiaccounts)|com\.jiubang\.commerce\.gomultiple|com\.dual\.space|io\.va\.exposed|com\.lody\.virtual|VirtualApp|com\.bly\.dkplat|com\.qihoo\.magic|com\.applisto\.appcloner|com\.oasisfeng\.island|com\.trendmicro\.tmas|com\.polestar\.domultiple|com\.cloneapp\.parallelspace|DualApp|CloneApp', desc: 가상화·멀티 계정·앱 복제 도구 패키지명 검사}
+            - {regex: '(dataDir|sourceDir|nativeLibraryDir|getPackageCodePath\(\))[^\n]*\.(contains|startsWith|equals|indexOf|matches)\s*\(|\.(contains|startsWith|equals|indexOf|matches)\s*\([^\n]*"/data/(user/0|data)/', desc: 앱 데이터·코드 경로 비교 검사 (가상화 호스트 경로 식별)}
+            - {regex: 'getPackagesForUid\s*\(', desc: UID 공유 패키지 검사}
+            - {regex: 'bundleIdentifier\s*(!=|==)\s*"|embedded\.mobileprovision|team-identifier|SecTaskCopySigningIdentifier|SecTaskCreateFromSelf', desc: 번들 ID·프로비저닝 프로파일·서명 식별자 일치 검사}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_pass
+          pass_summary: 재서명·복제 환경 검사 문자열 발견
+          absent_status: review
+          absent_summary: 재서명·복제 환경 검사 문자열 없음 → 미구현 가능성, 재서명 IPA 설치로 동적 점검
+          patterns:
+            - {regex: 'embedded\.mobileprovision', desc: 프로비저닝 프로파일 런타임 검사 문자열}
+            - {regex: 'SecTaskCopySigningIdentifier|SecTaskCreateFromSelf|SecTaskCopyValueForEntitlement', desc: 자기 서명 식별자·entitlement 검사 API}
+            - {regex: 'DualApp|CloneApp|VirtualApp|AppCloner|Parallel Space', desc: 앱 복제 환경 식별 문자열}
+    refs: [https://mas.owasp.org/MASWE/MASVS-RESILIENCE/MASWE-0052/]
+
+  - id: RESILIENCE-04
+    group: RESILIENCE
+    title: 에뮬레이터·가상 기기 탐지 미구현
+    masvs: MASVS-RESILIENCE-1
+    maswe: [MASWE-0053]
+    mastg: [MASTG-TEST-0351, MASTG-TEST-0367]
+    mtop10: [M7]
+    covers: [AND-08]
+    platform: [android, ios]
+    severity: medium
+    method: hybrid
+    tags: [android-resilience, ios-resilience, emulator-detection]
+    description: >
+      앱이 에뮬레이터(Android Emulator, Genymotion, BlueStacks 등), iOS 시뮬레이터, 가상 기기(Corellium) 에서 실행되는지 탐지하지
+      않는 약점 (MASWE-0053). 가상 환경에서는 스냅샷·메모리 전체 덤프·트래픽 가로채기·자동화 봇 운영이 용이해 분석과 대량 부정 사용이
+      쉬워짐. 점검 범위는 시스템 속성·Build 필드·에뮬레이터 지문 파일·센서 검사, 시뮬레이터 환경 변수·sysctl 검사의 구현 여부와
+      탐지 후 대응, 반환값 조작으로 우회할 때의 저항성.
+    howto: |
+      [Android] MASTG-TEST-0351: Android Emulator(또는 Genymotion)에서 앱을 실행한 뒤 차단 여부를 관찰. jadx 소스에서 ro.kernel.qemu·ro.hardware 속성, Build.FINGERPRINT/MODEL/HARDWARE 의 generic·goldfish·ranchu 비교, /dev/socket/qemud 등 파일 검사, 센서·전화 상태 검사를 확인. 탐지 호출(텔레포니·시스템 속성·QEMU 파일·패키지·GPU 검사)은 hook.observe(emulator_detection_android) 증적으로 추적(Build.* 필드 직접 읽기는 후킹 불가)하고 반환값 조작 우회는 운영자 technique 스크립트로 확인.
+      [iOS] MASTG-TEST-0367: 시뮬레이터 빌드가 제공되면 Xcode 시뮬레이터에서, 가능하면 Corellium 가상 기기에서 실행해 차단 여부를 관찰. 바이너리·소스에서 SIMULATOR_DEVICE_NAME 등 환경 변수 검사, sysctl hw.machine·kern.osversion 비교, 가상 기기 특유의 커널·장치 트리 문자열 검사를 확인하고 환경 변수·sysctl·장치 트리 검사 호출은 hook.observe(virtual_device_ios) 증적으로 확인하며 반환값 조작 우회는 운영자 technique 스크립트로 확인.
+      [Android] 자동 점검 adb.emulator_detection 은 에뮬레이터 속성(ro.kernel.qemu, goldfish/ranchu)이 있는 기기에서 앱이 실행 중이면 취약으로 1차 판정하며 실기기에서는 확인필요로 남음.
+      [자동] hook.observe(emulator_detection_android, virtual_device_ios) 가 텔레포니·시스템 속성·QEMU 파일·패키지·GPU 검사와 시뮬레이터 환경 변수·sysctl·장치 파일·NFC/Bluetooth·attest 검사 호출을 30초 주기로 집계해 호출 관측은 양호(탐지 로직 존재), 세션 120초 이상 미관측은 확인필요(미구현 추정, Build.* 필드 검사는 후킹 불가)로 1차 판정(MASTG-TEST-0351/0367). 잔여 수동 단계: 에뮬레이터·시뮬레이터에서 실제 차단 동작 확인, Build.* 기반 검사의 정적 확인.
+    checks:
+      - name: adb.emulator_detection
+        interval: 60
+      - name: source.grep
+        params:
+          mode: match_is_pass
+          pass_summary: 에뮬레이터·가상 기기 탐지 구현 흔적 발견
+          absent_status: review
+          absent_summary: 에뮬레이터·가상 기기 탐지 흔적 없음 → 미구현 가능성, 에뮬레이터·시뮬레이터 실행으로 동적 점검
+          patterns:
+            - {regex: 'ro\.kernel\.qemu|ro\.hardware\b|ro\.boot\.(hardware|qemu)|qemu\.sf\.|ro\.bootloader|ro\.bootmode|init\.svc\.qemu|ro\.kernel\.android\.qemud', desc: 에뮬레이터 식별 시스템 속성 검사}
+            - {regex: 'goldfish|ranchu|vbox86|generic_x86|google_sdk|sdk_gphone|sdk_google|Android SDK built for|Genymotion|BlueStacks|LDPlayer|MEmu|droid4x|/dev/socket/(qemud|genyd|baseband_genyd)|/dev/qemu_pipe|libc_malloc_debug_qemu|/sys/qemu_trace|ueventd\.(android_x86|vbox86|goldfish|ranchu)\.rc|com\.bignox|com\.bluestacks|com\.genymotion', desc: 에뮬레이터 지문 문자열·파일 경로}
+            - {regex: 'Build\.(FINGERPRINT|MODEL|MANUFACTURER|BRAND|DEVICE|PRODUCT|HARDWARE|BOARD|BOOTLOADER|HOST)[^;\n]*"(generic|unknown|google_sdk|sdk|sdk_x86|sdk_gphone|emulator|Emulator|Android SDK built for|goldfish|ranchu|vbox86|nox|Nox|Genymotion|Droid4X|andy|ttVM)', desc: Build 필드와 에뮬레이터 식별 문자열 비교 (User-Agent 등 단순 조회 제외)}
+            - {regex: 'SIMULATOR_(DEVICE_NAME|RUNTIME_VERSION|UDID|HOST_HOME|ROOT)|corellium|/Library/Developer/CoreSimulator|"(x86_64|i386)"[^\n]*simulator|simulator[^\n]*"(x86_64|i386)"', desc: iOS 시뮬레이터·가상 기기 런타임 식별 검사 (컴파일 시점 분기·hw.machine 조회 제외), flags: i}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_pass
+          pass_summary: 시뮬레이터·가상 기기 식별 문자열 발견
+          absent_status: review
+          absent_summary: 시뮬레이터·가상 기기 식별 문자열 없음(hw.machine 등 기기 모델 조회 sysctl 키는 인정하지 않음) → 미구현 가능성, 시뮬레이터·가상 기기 실행으로 동적 점검
+          patterns:
+            - {regex: 'SIMULATOR_(DEVICE_NAME|RUNTIME_VERSION|UDID|HOST_HOME|ROOT)|/Applications/Xcode\.app|CoreSimulator', desc: 시뮬레이터 환경 변수·경로 문자열}
+            - {regex: 'corellium|Corellium|/usr/libexec/corellium', desc: 가상 기기(Corellium) 식별 문자열}
+      - name: hook.observe
+        interval: 30
+        timeout: 30
+        params:
+          scripts: [emulator_detection_android, virtual_device_ios]
+          other_status: pass
+          absent_status: review
+          summary_pass: "에뮬레이터·가상 기기 탐지 호출 관측({n}건: 텔레포니·시스템 속성·QEMU 파일·패키지·GPU) → 탐지 로직 존재 (Build.* 필드 직접 읽기는 미관측)"
+          absent_summary: "에뮬레이터·가상 기기 탐지 호출 미관측(세션 {s}초) → 탐지 미구현 추정 (Build.* 필드 검사는 후킹 불가)"
+    refs: [https://mas.owasp.org/MASWE/MASVS-RESILIENCE/MASWE-0053/]
+
+  - id: RESILIENCE-05
+    group: RESILIENCE
+    title: 기기 무결성 증명(Device Attestation) 미구현
+    masvs: MASVS-RESILIENCE-1
+    maswe: [MASWE-0054]
+    mastg: []
+    mtop10: [M7]
+    covers: [AND-07]
+    platform: [android, ios]
+    severity: medium
+    method: hybrid
+    tags: [android-resilience, ios-resilience, attestation]
+    description: >
+      기기가 정품·무결 상태인지 서버가 검증할 수 있는 증명(Play Integrity deviceIntegrity 판정, 하드웨어 키 증명, DeviceCheck 토큰)을
+      구현하지 않는 약점 (MASWE-0054). 백엔드가 루팅·에뮬레이터·변조 환경에서 온 요청을 구분하지 못하면 클라이언트 측 탐지가 우회된 뒤
+      남는 보호 수단이 없음. 점검 범위는 증명 API 사용 여부, 토큰의 서버 측 검증(nonce 바인딩, 만료, 판정 수준)과 실패 시 대응.
+    howto: |
+      [Android] jadx 소스에서 Play Integrity API(IntegrityManager.requestIntegrityToken, StandardIntegrityManager) 또는 하드웨어 키 증명(KeyGenParameterSpec.setAttestationChallenge 와 인증서 체인 검증) 사용 여부를 확인. SafetyNet Attestation 만 사용하면 지원 종료 상태이므로 전환 여부를 확인. Burp 로 토큰 전송 요청을 가로채 토큰 누락·재사용·nonce 변조 시 서버 응답을 비교하고, 루팅 기기·에뮬레이터에서 deviceIntegrity 판정(MEETS_DEVICE_INTEGRITY, MEETS_STRONG_INTEGRITY) 미충족 시 서버가 거부하는지 확인. 서버가 Google 검증 엔드포인트 또는 서명 검증으로 토큰을 복호화·검증하는지 백엔드 담당자와 확인.
+      [iOS] DeviceCheck(DCDevice.generateToken) 또는 App Attest 를 통해 서버가 기기 상태 비트를 조회·기록하는지, 토큰이 서버로만 전달되고 Apple 서버에서 검증되는지 확인. 탈옥 기기에서 토큰 발급·검증 흐름이 거부되는지 Burp 로 확인.
+      [공통] 증명 토큰 전송이 없거나 서버가 토큰 없이도 동일하게 응답하면 미구현으로 판정. 앱 자체의 신원 증명은 RESILIENCE-07/RESILIENCE-08 에서 판정.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_pass
+          pass_summary: 기기 증명 API 사용 흔적 발견
+          absent_status: review
+          absent_summary: 기기 증명 API 사용 흔적 없음 → 기기 증명 미구현 가능성, 서버 측 검증 여부를 Burp 로 확인
+          patterns:
+            - {regex: 'com\.google\.android\.play\.core\.integrity|IntegrityManagerFactory|StandardIntegrityManager|requestIntegrityToken|IntegrityTokenRequest|prepareIntegrityToken|setCloudProjectNumber', desc: Play Integrity API 참조}
+            - {regex: 'setAttestationChallenge|attestationChallenge|KeyGenParameterSpec[^;]*[Aa]ttestation|android\.software\.device_id_attestation', desc: 하드웨어 키 증명(Key Attestation) 참조 (일반 KeyStore getCertificateChain 제외)}
+            - {regex: 'SafetyNet\.getClient|SafetyNetApi|SafetyNetClient|com\.google\.android\.gms\.safetynet', desc: SafetyNet Attestation API 참조(지원 종료 API 전환 여부 확인)}
+            - {regex: '\bDCDevice\b|\bDeviceCheck\b|DCAppAttestService', desc: DeviceCheck·App Attest API 참조}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_pass
+          pass_summary: DeviceCheck·App Attest API 참조 발견
+          absent_status: review
+          absent_summary: DeviceCheck·App Attest API 참조 없음 → 기기 증명 미구현 가능성, 서버 측 검증 여부를 Burp 로 확인
+          patterns:
+            - {regex: 'DCDevice|generateTokenWithCompletionHandler:|\bDeviceCheck\b|DCAppAttestService', desc: DeviceCheck·App Attest API 참조}
+    refs: [https://mas.owasp.org/MASWE/MASVS-RESILIENCE/MASWE-0054/]
+
+  # ---------------------------------------------------------------- MASVS-RESILIENCE-2
+  - id: RESILIENCE-06
+    group: RESILIENCE
+    title: 악성 앱·악성 환경 탐지 미구현
+    masvs: MASVS-RESILIENCE-2
+    maswe: [MASWE-0055]
+    mastg: []
+    mtop10: [M7]
+    platform: [android, ios]
+    severity: low
+    method: hybrid
+    tags: [android-resilience, ios-resilience, malware-detection]
+    description: >
+      기기에 설치된 악성 앱이나 앱을 공격할 수 있는 구성 요소(접근성 서비스 남용, 화면 오버레이, 원격 제어 앱, 화면 공유)를 탐지하지
+      않는 약점 (MASWE-0055). 금융·인증 앱은 오버레이 피싱, 접근성 기반 입력 가로채기, 원격 제어 사기에 노출됨.
+      점검 범위는 Play Protect 연동, 접근성 서비스·오버레이·원격 제어 앱 검사, iOS 화면 미러링·녹화 상태 검사의 구현 여부와 탐지 후 대응.
+    howto: |
+      [Android] 접근성 서비스를 사용하는 테스트 앱, SYSTEM_ALERT_WINDOW 오버레이 앱, 원격 제어 앱(TeamViewer QuickSupport·AnyDesk)을 설치·활성화한 상태에서 로그인·이체 화면 진입 시 경고·차단 여부를 관찰. jadx 소스에서 getEnabledAccessibilityServiceList, FLAG_WINDOW_IS_OBSCURED·setFilterTouchesWhenObscured·setHideOverlayWindows, SafetyNet isVerifyAppsEnabled·listHarmfulApps, 설치 앱 목록 조회(QUERY_ALL_PACKAGES) 코드를 확인. 오버레이 앱을 띄운 채 민감 입력 화면에서 터치 필터링이 동작하는지 실증.
+      [iOS] 샌드박스 특성상 앱 수준 악성 앱 탐지 범위가 제한되므로 UIScreen.isCaptured 기반 화면 미러링·녹화 감지 시 민감 화면 마스킹·거래 차단 동작, 탈옥 탐지(RESILIENCE-02)·App Attest(RESILIENCE-08) 연계로 대체하는지 확인.
+      [공통] 탐지가 플랫폼 보안 서비스(Play Protect, App Attest)에 위임되어 있으면 서버 측 판정과 연계되는지, 탐지 시 대응(경고, 기능 제한, 서버 통보)이 구현되어 있는지 확인.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_pass
+          pass_summary: 악성 앱·악성 환경 탐지 구현 흔적 발견
+          absent_status: review
+          absent_summary: 악성 앱·악성 환경 탐지 흔적 없음 → 미구현 가능성, 오버레이·접근성·원격 제어 앱 환경에서 동적 점검
+          patterns:
+            - {regex: 'isVerifyAppsEnabled|enableVerifyApps|listHarmfulApps|HarmfulAppsData|VerifyAppsUserResponse', desc: Play Protect(Verify Apps) API 참조}
+            - {regex: 'getEnabledAccessibilityServiceList|ENABLED_ACCESSIBILITY_SERVICES', desc: 접근성 서비스 활성 목록 검사 (AccessibilityManager 단순 참조 제외)}
+            - {regex: 'FLAG_WINDOW_IS_OBSCURED|FLAG_WINDOW_IS_PARTIALLY_OBSCURED|setFilterTouchesWhenObscured|filterTouchesWhenObscured\s*=|setHideOverlayWindows', desc: 화면 오버레이·탭재킹 방어 검사}
+            - {regex: 'com\.teamviewer|com\.anydesk|com\.rsupport|com\.sand\.airdroid|com\.google\.chromeremotedesktop|com\.splashtop|com\.realvnc|(getInstalledPackages|getInstalledApplications)[^\n]*(remote|Remote|harmful|Harmful|malware|Malware|blacklist|Blacklist|denylist|Denylist)', desc: 원격 제어 앱 패키지·악성 앱 목록 검사}
+            - {regex: 'isCaptured|capturedDidChangeNotification|UIScreenCapturedDidChangeNotification', desc: 화면 미러링·녹화 상태 검사(iOS)}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_pass
+          pass_summary: 화면 미러링·녹화 상태 검사 문자열 발견
+          absent_status: review
+          absent_summary: 화면 미러링·녹화 상태 검사 문자열 없음 → 악성 환경 탐지 미구현 가능성, 화면 공유 상태에서 동적 점검
+          patterns:
+            - {regex: 'isCaptured|capturedDidChangeNotification|UIScreenCapturedDidChangeNotification', desc: 화면 미러링·녹화 상태 검사}
+            - {regex: 'DCAppAttestService|DCDevice', desc: 플랫폼 증명 서비스 연계}
+    refs: [https://mas.owasp.org/MASWE/MASVS-RESILIENCE/MASWE-0055/]
+
+  - id: RESILIENCE-07
+    group: RESILIENCE
+    title: Android 앱 증명(Play Integrity) 미구현 및 APK 서명 검증 미흡
+    masvs: MASVS-RESILIENCE-2
+    maswe: [MASWE-0056]
+    mastg: [MASTG-TEST-0224, MASTG-TEST-0225]
+    mtop10: [M7]
+    covers: [AND-07]
+    platform: [android]
+    severity: medium
+    method: hybrid
+    tags: [android-resilience, attestation, apk-signature]
+    description: >
+      앱 인스턴스의 신원·무결성(서명, 설치 출처)을 서버가 검증할 수 있는 형태로 증명하지 않거나 백엔드가 이를 강제하지 않는 약점
+      (MASWE-0056). 재패키징·변조된 앱이 정상 앱과 동일하게 API 를 호출할 수 있어 클라이언트 측 보호가 무력화됨.
+      점검 범위는 Play Integrity appIntegrity 판정의 서버 측 검증, 런타임 서명 자체 검증, APK 서명 체계 버전(v2 이상)과 서명 키 크기.
+    howto: |
+      [Android] Play Integrity appRecognitionVerdict(PLAY_RECOGNIZED)·accountDetails 를 서버가 검증하는지 확인. apktool 로 문자열을 변경해 리패키징하고 자체 키로 재서명·설치한 뒤 로그인·API 호출이 거부되는지 Burp 로 관찰. jadx 소스에서 PackageManager.GET_SIGNING_CERTIFICATES·signingInfo·getInstallerPackageName 기반 자체 검증 코드를 확인하고 Frida 로 반환값을 조작해 우회 가능 여부를 확인.
+      [Android] MASTG-TEST-0224: `apksigner verify --verbose --print-certs base.apk` 로 v1(JAR) 서명만 사용하는지 확인(v2/v3 부재 시 취약). MASTG-TEST-0225: 서명 인증서의 키 알고리즘·크기(RSA 2048 미만, EC 256 미만 시 취약)와 서명 다이제스트 알고리즘(SHA-1 시 취약)을 확인. `keytool -printcert -jarfile base.apk` 로 인증서 상세를 비교.
+      [Android] SafetyNet Attestation API 만 사용하는 경우 지원 종료 상태이므로 Play Integrity 전환 여부를 확인하고, 토큰의 nonce·패키지명·서명 해시·만료가 서버에서 검증되는지 백엔드 담당자와 확인.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_pass
+          pass_summary: 앱 증명·서명 검증 구현 흔적 발견
+          absent_status: review
+          absent_summary: Play Integrity·서명 검증 흔적 없음 → 앱 증명 미구현 가능성, 리패키징 앱으로 동적 점검
+          patterns:
+            - {regex: 'com\.google\.android\.play\.core\.integrity|IntegrityManagerFactory|StandardIntegrityManager|requestIntegrityToken|IntegrityTokenRequest|prepareIntegrityToken', desc: Play Integrity API 참조}
+            - {regex: 'hasSigningCertificate\s*\(|checkSignatures\s*\(|(GET_SIGNING_CERTIFICATES|GET_SIGNATURES|signingInfo|getApkContentsSigners|getSigningCertificateHistory|\.signatures\b)[^\n]*(equals\(|hashCode\(|MessageDigest|SHA|digest|compare|expected|EXPECTED|verify|valid|trusted|TRUSTED)|(equals\(|hashCode\(|MessageDigest|SHA|digest|compare|expected|EXPECTED|verify|valid|trusted|TRUSTED)[^\n]*(GET_SIGNING_CERTIFICATES|GET_SIGNATURES|signingInfo|getApkContentsSigners|getSigningCertificateHistory|\.signatures\b)', desc: 런타임 APK 서명 자체 검증 (서명 참조와 비교·해시 결합, 키 해시 로깅 제외)}
+            - {regex: 'getInstallerPackageName\s*\(|getInstallSourceInfo\s*\(|getInitiatingPackageName\s*\(|installingPackageName|(installer|Installer|INSTALLER)[^\n]*"com\.android\.vending"|"com\.android\.vending"[^\n]*(installer|Installer|INSTALLER|equals)', desc: 설치 출처(installer) 검사 (스토어 이동 setPackage 제외)}
+            - {regex: 'getPackageCodePath\(\)[^;\n]*(CRC32|MessageDigest|checksum|ZipFile|getEntry)|sourceDir[^;\n]*(CRC32|MessageDigest|checksum|getCrc|ZipFile)|classes\.dex[^;\n]*(CRC32|getCrc|MessageDigest)|getEntry\(\s*"classes\.dex"', desc: APK·DEX 체크섬 검증 참조}
+            - {regex: 'SafetyNet\.getClient|SafetyNetApi|SafetyNetClient|com\.google\.android\.gms\.safetynet', desc: SafetyNet Attestation API 참조(지원 종료 API 전환 여부 확인)}
+    refs: [https://mas.owasp.org/MASWE/MASVS-RESILIENCE/MASWE-0056/]
+
+  - id: RESILIENCE-08
+    group: RESILIENCE
+    title: iOS App Attest 미구현 및 코드 서명 형식 미흡
+    masvs: MASVS-RESILIENCE-2
+    maswe: [MASWE-0056]
+    mastg: [MASTG-TEST-0220]
+    mtop10: [M7]
+    covers: [IOS-06]
+    platform: [ios]
+    severity: medium
+    method: hybrid
+    tags: [ios-resilience, attestation, code-signature]
+    description: >
+      App Attest(DCAppAttestService)로 앱 인스턴스 키를 Apple 이 증명하고 서버가 attestation·assertion 을 검증하는 메커니즘이 없거나,
+      구식 코드 서명 형식(CodeDirectory v20100, SHA-1 해시)을 사용하는 약점 (MASWE-0056). 재서명·복제된 앱이 정상 앱과 동일하게
+      API 를 호출할 수 있어 서버가 앱 신원을 신뢰할 근거가 없음. 점검 범위는 appattest-environment entitlement, attestKey·generateAssertion
+      사용, 서버 측 검증(challenge, App ID, counter, receipt), 코드 서명 버전·해시 알고리즘.
+    howto: |
+      [iOS] `codesign -d --entitlements :- Payload/<App>.app` 으로 com.apple.developer.devicecheck.appattest-environment 값(production)을 확인. 바이너리·소스에서 DCAppAttestService.attestKey·generateAssertion 호출과 서버 전송 요청을 찾고 Burp 로 attestation 객체·assertion 누락·재사용 시 서버 응답을 비교. 다른 Team ID 로 재서명한 IPA 로 API 호출이 거부되는지 확인하고 서버가 challenge(nonce)·App ID·counter·receipt 를 검증하는지 백엔드 담당자와 확인.
+      [iOS] MASTG-TEST-0220: `codesign -dvvv Payload/<App>.app` 에서 CodeDirectory 버전(v20400 이상 권장)과 hash type(sha256), Hash choices 에 sha256 포함 여부를 확인. sha1 단독 또는 v20100 형식은 취약으로 판정. 번들 내 Frameworks 도 동일하게 확인.
+      [iOS] 자동 점검 ios.entitlements(check: app-attest) 는 entitlement 존재 여부만 확인하므로 서버 검증 여부는 점검자가 확정.
+    checks:
+      - name: ios.entitlements
+        params:
+          check: app-attest
+      - name: ios.binary_strings
+        params:
+          mode: match_is_pass
+          pass_summary: App Attest·DeviceCheck API 참조 발견
+          absent_status: review
+          absent_summary: App Attest API 참조 없음 → 앱 증명 미구현 가능성, 재서명 IPA 로 동적 점검
+          patterns:
+            - {regex: 'DCAppAttestService|attestKeyWithCompletionHandler|generateAssertion|generateKeyWithCompletionHandler|appattest-environment', desc: App Attest API·entitlement 참조}
+            - {regex: 'DCDevice|generateTokenWithCompletionHandler', desc: DeviceCheck 토큰 API 참조}
+      - name: source.grep
+        params:
+          mode: match_is_pass
+          pass_summary: App Attest·코드 서명 검증 구현 코드 발견
+          absent_status: review
+          absent_summary: App Attest·코드 서명 검증 코드 없음 → 바이너리 문자열 결과와 재서명 IPA 동적 점검으로 확인
+          patterns:
+            - {regex: 'DCAppAttestService|attestKey\(|generateAssertion\(|generateKey\(\s*completionHandler|appattest-environment', desc: App Attest API·entitlement 참조}
+            - {regex: 'DCDevice\.current|generateToken\(', desc: DeviceCheck 토큰 API 참조}
+            - {regex: 'SecStaticCodeCheckValidity|SecCodeCopySigningInformation|SecRequirementCreateWithString', desc: 코드 서명 자체 검증 API 참조}
+    refs: [https://mas.owasp.org/MASWE/MASVS-RESILIENCE/MASWE-0056/]
+
+  - id: RESILIENCE-09
+    group: RESILIENCE
+    title: 앱 리소스·저장 데이터 무결성 미검증
+    masvs: MASVS-RESILIENCE-2
+    maswe: [MASWE-0057]
+    mastg: [MASTG-TEST-0338, MASTG-TEST-0387]
+    mtop10: [M7]
+    platform: [android, ios]
+    severity: low
+    method: hybrid
+    tags: [android-resilience, ios-resilience, integrity]
+    description: >
+      앱이 의존하는 리소스(에셋, 설정 파일, 네이티브 라이브러리)와 저장된 설정값·DB 가 변조되지 않았는지 검증하지 않는 약점 (MASWE-0057).
+      공격자가 설정 파일로 서버 주소·기능 플래그를 바꾸거나 저장된 값을 조작해 로직을 우회할 수 있음.
+      점검 범위는 HMAC·전자서명·체크섬 기반 무결성 검증 API 의 사용, 검증 키의 보관 위치, 변조 탐지 시 대응.
+    howto: |
+      [Android] MASTG-TEST-0338: jadx 소스에서 javax.crypto.Mac(HMAC), java.security.Signature, MessageDigest·CRC32 로 에셋·설정 파일·SharedPreferences·DB 값을 검증하는 코드와 키 보관 위치(Keystore 사용 여부)를 확인. apktool 로 assets/ 의 설정 파일(json·properties) 값을 변경해 리패키징·설치한 뒤 변조가 탐지되는지, 루팅 기기에서 shared_prefs XML 또는 SQLite 값을 직접 수정해 앱이 거부하는지 관찰.
+      [iOS] MASTG-TEST-0387: 바이너리·소스에서 CCHmac, SecKeyVerifySignature, CryptoKit HMAC·SHA256 으로 번들 리소스·plist·저장값을 검증하는 코드를 확인. 탈옥 기기에서 .app 내 plist·json 리소스나 Documents 의 저장 파일을 수정(필요 시 ldid 로 재서명)한 뒤 실행 시 탐지 여부를 관찰. objection `ios plist cat` 으로 값을 확인하고 수정 후 재실행.
+      [공통] 검증 키가 코드에 하드코딩되어 있으면 CRYPTO 항목과 연계해 키 추출로 검증을 우회할 수 있는지 확인.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_pass
+          pass_summary: HMAC·전자서명 또는 검증 문맥의 체크섬 API 사용 흔적 발견
+          absent_status: review
+          absent_summary: 무결성 검증 API 사용 흔적 없음(비밀번호 해시 등 단순 MessageDigest·CC_SHA 사용은 인정하지 않음) → 리소스·저장값 무결성 미검증 가능성, 리소스 변조 후 동적 점검
+          patterns:
+            - {regex: 'javax\.crypto\.Mac\b|Mac\.getInstance\(\s*"Hmac|HmacSHA(1|256|384|512)|java\.security\.Signature\b|Signature\.getInstance\(', desc: HMAC·전자서명 기반 무결성 검증 API}
+            - {regex: '(MessageDigest|CRC32|Adler32|DigestInputStream|\.getCrc\(\))[^\n]*(assets|getAssets|openRawResource|R\.raw|expected|EXPECTED|verify|Verify|integrity|Integrity|checksum|Checksum|tamper|Tamper)|(expected|EXPECTED|verify|Verify|integrity|Integrity|checksum|Checksum|tamper|Tamper|getAssets|openRawResource)[^\n]*(MessageDigest|CRC32|Adler32|DigestInputStream|\.getCrc\(\))', desc: 리소스·저장값 체크섬 검증 (해시 API 와 검증 문맥 결합)}
+            - {regex: 'CCHmac|SecKeyVerifySignature|SecKeyRawVerify|HMAC<|isValidAuthenticationCode|\.isValidSignature\(', desc: iOS HMAC·서명 검증 API 참조}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_pass
+          pass_summary: HMAC·서명 검증 API 참조 발견
+          absent_status: review
+          absent_summary: HMAC·서명 검증 API 참조 없음(단순 해시 CC_SHA·CryptoKit 다이제스트는 인정하지 않음) → 리소스 무결성 미검증 가능성, 리소스 변조 후 동적 점검
+          patterns:
+            - {regex: 'CCHmac|SecKeyVerifySignature|SecKeyRawVerify|9CryptoKit4HMACV|isValidAuthenticationCode|isValidSignature', desc: HMAC·서명 검증 API 참조}
+    refs: [https://mas.owasp.org/MASWE/MASVS-RESILIENCE/MASWE-0057/]
+
+  - id: RESILIENCE-10
+    group: RESILIENCE
+    title: 런타임 코드 무결성·후킹 탐지 미구현
+    masvs: MASVS-RESILIENCE-2
+    maswe: [MASWE-0058]
+    mastg: [MASTG-TEST-0341, MASTG-TEST-0354]
+    mtop10: [M7]
+    platform: [android, ios]
+    severity: medium
+    method: hybrid
+    tags: [android-resilience, ios-resilience, hook-detection]
+    description: >
+      루팅·탈옥 환경에서 메모리 패치, 코드 주입, 메서드 후킹으로 실행 흐름이 변경되는 것을 런타임에 탐지하지 않는 약점 (MASWE-0058).
+      Frida·Xposed·Substrate 로 인증 결과 변조, 피닝 우회, 루팅 탐지 무력화가 탐지 없이 가능해짐.
+      점검 범위는 스택 트레이스·메모리 맵 검사, 네이티브 함수 프롤로그·dyld 이미지 검사, 메서드 구현 주소 검증의 구현 여부와 탐지 후 대응.
+    howto: |
+      [Android] MASTG-TEST-0341: jadx 소스·네이티브 라이브러리에서 XposedBridge 스택 트레이스 검사, /proc/self/maps 에서 frida·substrate 라이브러리 검색, 네이티브 함수 첫 바이트 비교, dl_iterate_phdr 기반 모듈 검증 코드를 확인. 루팅 기기에서 `xraygun serve` 로 앱에 부착한 상태에서 `xraygun hooks probe`(또는 대시보드 후킹 패널의 프로브 실행)로 민감 API(AccountManager 토큰, KeyStore 키, Cipher.doFinal, SQLite 질의, EncryptedSharedPreferences) 후킹 프로브를 적용하고 앱이 후킹을 탐지해 종료·거부하는지 관찰. LSPosed 모듈로 동일 함수를 후킹해 비교.
+      [iOS] MASTG-TEST-0354: 바이너리·소스에서 _dyld_get_image_name 으로 주입 dylib 검사, method_getImplementation·dladdr 로 메서드 구현 모듈 검증, fishhook 기반 심볼 재바인딩 탐지 코드를 확인. 탈옥 기기에서 `xraygun hooks probe` 로 SecItemCopyMatching·CCCrypt·LAContext evaluatePolicy·NSURLSession 프로브를 적용하거나 DYLD_INSERT_LIBRARIES 로 dylib 을 주입한 뒤 앱 반응을 관찰.
+      [공통] 탐지 로직이 Java/Swift 계층에만 있으면 동일 계층 후킹으로 우회되므로 네이티브 구현·서버 연계 여부를 확인.
+      [자동] hook.probe(hook_detection_probe_<platform>; grace_seconds 20, auto_load false) 는 운영자가 `xraygun hooks probe` 를 실행할 때까지 확인필요(프로브 미적용)로 대기하고, 적용 후 30초 주기로 평가해 프로브 콜백(민감 API 호출 데이터 수신, 길이·해시만 기록)이 도착하면 취약(런타임 무결성 검증 부재), 프로브 적용 직후 유예 20초 내 세션이 process-terminated 로 종료되면 양호(방어 대응 관측, 우회 가능성 별도 평가), 민감 API 미호출이면 확인필요(로그인·암복호화 기능 수행 후 재점검)로 판정(MASTG-TEST-0341/0354). 런타임 보호 앱은 프로브 적용 시 세션이 종료될 수 있으므로 다른 항목의 관측을 마친 뒤 실행하고, 탐지 후 서버 통보 요청 여부는 flow.* 증적에서 부착 직후 요청으로 확인. 잔여 수동 단계: 우회 견고성(KNOW-0030/0087) 평가, RESILIENCE-19 의 계측 도구 탐지와 연계.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_pass
+          pass_summary: 후킹·코드 무결성 검사 구현 흔적 발견
+          absent_status: review
+          absent_summary: 후킹·코드 무결성 검사 흔적 없음 → 미구현 가능성, Frida 후킹으로 동적 점검
+          patterns:
+            - {regex: 'de\.robv\.android\.xposed|XposedBridge|XposedHelpers|LSPosed|EdXposed|com\.saurik\.substrate|libsubstrate', desc: Xposed·Substrate 후킹 흔적 검사}
+            - {regex: '/proc/self/maps|/proc/self/task|/proc/self/fd|/proc/self/mem', desc: 메모리 맵 기반 주입 라이브러리 검사}
+            - {regex: 'dl_iterate_phdr|(dladdr\s*\(|Dl_info)[^\n]*(dli_fname|dli_sname|hook|Hook|inject|Inject|substrate|Substrate|frida|Frida|detect|Detect|original|expected)|(hook|Hook|inject|Inject|substrate|Substrate|frida|Frida|detect|Detect)[^\n]*(dladdr\s*\(|Dl_info)', desc: 네이티브 모듈 열거·구현 주소 검증 (dl_iterate_phdr, 검사 문맥이 결합된 dladdr)}
+            - {regex: '(_dyld_get_image_name|_dyld_image_count|_dyld_register_func_for_add_image)[^\n]*(substrate|Substrate|frida|Frida|hook|Hook|inject|Inject|tweak|Tweak|cycript|detect|Detect|suspicious|dylib)|(substrate|Substrate|frida|Frida|hook|Hook|inject|Inject|tweak|Tweak|cycript|detect|Detect|suspicious)[^\n]*(_dyld_get_image_name|_dyld_image_count)|(method_getImplementation|class_getMethodImplementation)[^\n]*(expected|original|verify|compare|!=|==|dladdr)|rebind_symbols[^\n]*(detect|Detect|check|verify)|dyld_image_header', desc: dyld 이미지·메서드 구현 주소 검증(iOS, 검사 문맥 결합. 크래시 리포터의 단순 dyld 열거 제외)}
+            - {regex: 'getStackTrace\(\)[^;\n]*(xposed|Xposed|hook|Hook)|StackTraceElement[^;\n]*(xposed|Xposed)', desc: 스택 트레이스 후킹 흔적 검사}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_pass
+          pass_summary: 주입 프레임워크 이름 검사 문자열 발견
+          absent_status: review
+          absent_summary: 주입 프레임워크 검사 문자열 없음(dyld·dladdr API 참조는 크래시 리포터도 사용하므로 인정하지 않음) → 미구현 가능성, Frida 후킹·dylib 주입으로 동적 점검
+          patterns:
+            - {regex: 'MobileSubstrate|libsubstrate|libsubstitute|libhooker|ElleKit|SubstrateInserter|TweakInject', desc: 주입 프레임워크 이름 검사 문자열}
+      - name: hook.probe
+        interval: 30
+        timeout: 30
+        params:
+          grace_seconds: 20
+          auto_load: false
+    refs: [https://mas.owasp.org/MASWE/MASVS-RESILIENCE/MASWE-0058/]
+
+  # ---------------------------------------------------------------- MASVS-RESILIENCE-3
+  - id: RESILIENCE-11
+    group: RESILIENCE
+    title: 코드 난독화 미적용
+    masvs: MASVS-RESILIENCE-3
+    maswe: [MASWE-0059]
+    mastg: [MASTG-TEST-0368, MASTG-TEST-0369, MASTG-TEST-0391]
+    mtop10: [M7]
+    covers: [AND-08]
+    platform: [android, ios]
+    severity: medium
+    method: hybrid
+    tags: [android-resilience, ios-resilience, obfuscation]
+    description: >
+      보안 관련 로직(루팅·탈옥 탐지, 암호화, 인증, 라이선스)이 식별자·문자열·제어 흐름이 노출된 채 배포되어 정적 분석과 변조가
+      용이한 약점 (MASWE-0059). 난독화가 없으면 jadx·Ghidra 로 보호 로직의 위치를 즉시 찾아 패치 지점을 특정할 수 있음.
+      점검 범위는 R8/ProGuard·DexGuard 적용 범위, 네이티브 심볼 스트립, iOS 심볼·문자열 난독화, 보안 로직의 식별 난이도.
+    howto: |
+      [Android] MASTG-TEST-0368: jadx 로 열어 앱 패키지의 클래스·메서드명이 의미 있는 이름인지, 보안 관련 클래스(RootCheck, TokenCipher 등)가 평문으로 식별되는지 확인. 소스 빌드 설정이 있으면 minifyEnabled 와 proguard-rules.pro 의 -dontobfuscate·광범위 keep 규칙을 확인. 문자열 암호화·제어 흐름 난독화(DexGuard, 상용 솔루션) 적용 여부와 네이티브 보호 로직의 JNI 심볼 노출을 확인.
+      [Android] MASTG-TEST-0369: lib/*/*.so 에 대해 `nm -D`·`readelf -s` 로 보안 함수명이 노출되는지, `file` 결과가 not stripped 인지 확인. 네이티브 보안 로직이 있으면 Ghidra 로 식별에 걸리는 시간을 기록.
+      [iOS] MASTG-TEST-0391: `nm Payload/<App>.app/<App> | swift demangle` 과 `strings` 로 보안 관련 클래스·메서드명(isJailbroken 등)이 평문으로 남는지, ObjC 클래스명·셀렉터와 Swift 메타데이터 노출 정도를 확인. 상용 난독화(제어 흐름·문자열 암호화) 적용 시 Hopper·Ghidra 에서 보안 로직 식별 난이도를 기록.
+      [공통] 자동 점검 source.obfuscation 은 디컴파일 결과의 짧은 식별자 비율로 R8 적용 여부를 추정하므로 앱 패키지 범위에서 보안 로직의 난독화 여부를 점검자가 확정.
+    checks:
+      - name: source.obfuscation
+        params:
+          threshold: 0.3
+      - name: source.grep
+        params:
+          mode: match_is_review
+          exts: ['.java', '.kt', '.smali', '.gradle', '.kts', '.pro', '.txt', '.cfg', '.swift', '.m', '.h']
+          max_hits: 40
+          fail_summary: 난독화 미적용 정황(R8 비활성·보안 클래스명 평문·소스 파일명 잔존) → 보안 로직 난독화 범위 확인
+          pass_summary: 난독화 미적용 정황 없음 → source.obfuscation 결과와 바이너리 심볼로 적용 범위 확인
+          patterns:
+            - {regex: 'minifyEnabled\s*(=\s*)?false|isMinifyEnabled\s*=\s*false|-dontobfuscate|-dontshrink|-keep\s+class\s+\*\*\s*\{\s*\*\s*;\s*\}', desc: R8/ProGuard 비활성화·전체 keep 규칙}
+            - {regex: '-keepattributes\s+[^\n]*(SourceFile|LineNumberTable|LocalVariableTable)', desc: 소스 파일명·줄 번호 속성 유지 규칙}
+            - {regex: '^\s*\.source\s+"[A-Za-z0-9_]+\.(java|kt)"', desc: 소스 파일명 속성 잔존(smali .source)}
+            - {regex: '\b(class|interface|object)\s+[A-Za-z]*(Jailbreak|Jailbroken|RootCheck|RootDetect|Rooted|Tamper|Integrity|Frida|Hook|AntiDebug|Debugger|License|Cipher|Encrypt|Decrypt|Secret|Otp|Pinning)[A-Za-z0-9_]*', desc: 보안 관련 클래스명 평문 노출}
+            - {regex: '\b(is|check|detect|verify)(Rooted|Jailbroken|Jailbreak|Frida|Debugger|Hooked|Hooking|Emulator|Tampered|Tamper|Integrity|Signature|License|Pinning)[A-Za-z]*\s*\(', desc: 보안 관련 메서드명 평문 노출}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_review
+          max_hits: 40
+          fail_summary: 보안 관련 심볼·클래스명 평문 노출 → 난독화 미적용 추정, 보안 로직 식별 난이도 확인
+          pass_summary: 보안 관련 심볼 평문 노출 없음 → 난독화 적용 또는 심볼 스트립 추정, 적용 범위 수동 확인
+          patterns:
+            - {regex: '[A-Za-z]*(Jailbreak|Jailbroken|Tamper|Integrity|Frida|AntiDebug|Debugger|License|Cipher|Encrypt|Decrypt|Secret|Pinning|Otp)[A-Za-z]*(ViewController|Manager|Service|Helper|Checker|Detector|Handler|Validator|Util|Guard)', desc: 보안 관련 클래스명 평문 노출}
+            - {regex: '(is|check|detect|verify)(Jailbroken|Jailbreak|Rooted|Debugger|Frida|Hooked|Tampered|Integrity|Emulator|Simulator|Signature|Pinning)[A-Za-z]*', desc: 보안 관련 메서드명 평문 노출}
+            - {regex: '_\$s[0-9]+[A-Za-z_]+[0-9]+[A-Za-z_]*(Jailbreak|Security|Cipher|Encrypt|Decrypt|Secret|License|Pinning|AntiDebug)[A-Za-z0-9_]*', desc: Swift 맹글링 심볼에 보안 로직 명칭 잔존}
+    refs: [https://mas.owasp.org/MASWE/MASVS-RESILIENCE/MASWE-0059/]
+
+  - id: RESILIENCE-12
+    group: RESILIENCE
+    title: 리소스·에셋 난독화 미적용
+    masvs: MASVS-RESILIENCE-3
+    maswe: [MASWE-0060]
+    mastg: []
+    mtop10: [M7]
+    platform: [android, ios]
+    severity: low
+    method: hybrid
+    tags: [android-resilience, ios-resilience, obfuscation]
+    description: >
+      레이아웃·문자열·설정 파일·에셋 등 리소스가 원본 이름과 평문 내용 그대로 배포되어 앱 동작 구조와 보안 설정(서버 주소, 기능 플래그,
+      규칙 파일)이 쉽게 파악되는 약점 (MASWE-0060). 보호 로직에 영향을 주는 리소스가 노출되면 변조 지점을 특정하기 쉬움.
+      점검 범위는 리소스 이름 축약·최적화 적용 여부, 민감 에셋 암호화, 번들 내 평문 설정 파일.
+    howto: |
+      [Android] apktool 디코딩 결과의 res/values/public.xml 과 res/layout 파일명이 원본(activity_login 등)인지, assets/ 와 res/raw 에 서버 주소·기능 플래그·규칙 파일이 평문(json·properties·js)으로 있는지 확인. aapt2 optimize(--shorten-resource-paths)·리소스 난독화 도구(AndResGuard 등) 적용 여부와 민감 에셋의 암호화·무결성 검증(RESILIENCE-09) 여부를 확인. 자동 점검 source.grep 은 난독화 적용 흔적(AndResGuard·경로 축약 설정·축약된 public.xml 이름·에셋 암호화) 만 양호 근거로 수집하며, 흔적이 없으면 확인필요로 남겨 점검자가 리소스 트리를 보고 확정.
+      [iOS] `unzip -l app.ipa` 로 번들 내 plist·json·strings·js 리소스를 나열하고 서버 주소·API 키·기능 플래그가 평문인지 확인. 에셋 카탈로그(.car)는 `assetutil --info` 로 열람. 민감 리소스가 암호화되어 런타임에 복호화되는지 소스·바이너리에서 확인.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_pass
+          pass_summary: 리소스 난독화·경로 축약·에셋 암호화 적용 흔적 확인
+          absent_status: review
+          absent_summary: 리소스 난독화 적용 흔적 없음 → 원본 리소스 이름·평문 에셋 잔존 가능성, apktool 결과의 res/values/public.xml·assets/ 와 번들 리소스를 수동 확인
+          exts: ['.xml', '.gradle', '.kts', '.properties', '.java', '.kt', '.smali', '.pro', '.txt', '.yml', '.yaml', '.toml']
+          max_hits: 30
+          patterns:
+            - {regex: 'AndResGuard|andresguard|andResGuard|ResGuard|resguard', desc: AndResGuard 리소스 난독화 도구 설정}
+            - {regex: 'shorten-resource-paths|shortenResourcePaths|isShortenResourcePaths|resource-path-shortening|android\.enableResourceOptimizations\s*=\s*true|aapt2\s+optimize|resourcesShrinkingMode|optimizedResourceShrinking', desc: aapt2 리소스 경로 축약·최적화 설정}
+            - {regex: '<public\s+type="(layout|xml|raw|menu|navigation|drawable|anim)"\s+name="[A-Za-z0-9]{1,2}"', desc: 축약된 리소스 이름(public.xml, 난독화 적용 흔적)}
+            - {regex: 'AssetEncrypt|EncryptedAsset|decrypt[A-Za-z_]*Asset|[Aa]sset[A-Za-z_]*[Dd]ecrypt|AssetDecryptor|resources\.arsc[^\n]*(obfuscat|encrypt)', desc: 에셋 암호화·복호화 구현}
+    refs: [https://mas.owasp.org/MASWE/MASVS-RESILIENCE/MASWE-0060/]
+
+  - id: RESILIENCE-13
+    group: RESILIENCE
+    title: 디버그 아티팩트 잔존
+    masvs: MASVS-RESILIENCE-3
+    maswe: [MASWE-0061]
+    mastg: [MASTG-TEST-0219, MASTG-TEST-0263, MASTG-TEST-0264, MASTG-TEST-0265, MASTG-TEST-0288, MASTG-TEST-0358, MASTG-TEST-0359]
+    mtop10: [M7]
+    covers: [COMMON-09]
+    platform: [android, ios]
+    severity: medium
+    method: hybrid
+    tags: [android-resilience, ios-resilience, debug-artifacts]
+    description: >
+      운영 빌드에 상세 로깅, StrictMode, 테스트 코드·테스트 서버 주소, 디버그 심볼, 디버그 전용 라이브러리(Stetho·Flipper·FLEX) 등
+      개발용 아티팩트가 남아 있는 약점 (MASWE-0061). 내부 구조·구현 세부·개발 환경 정보가 노출되고 디버그 경로가 공격 표면이 됨.
+      점검 범위는 로깅 수준, StrictMode 호출, 네이티브·Mach-O 디버그 심볼, 디버그 라이브러리, 테스트 코드·테스트 엔드포인트.
+    howto: |
+      [Android] MASTG-TEST-0265/MASTG-TEST-0264: jadx 소스에서 StrictMode.setThreadPolicy/setVmPolicy 참조를 찾고 런타임 호출은 hook.observe(strictmode_android) 증적으로 확인(attach 모드는 Application.onCreate 구간을 놓치므로 hooks.mode: spawn 권고). MASTG-TEST-0263: `adb logcat | grep -i strictmode` 로 위반 로그 출력 여부를 확인. MASTG-TEST-0288: lib/*/*.so 에 `readelf -S` 의 .debug_ 섹션과 `file` 의 not stripped 여부를 확인. BuildConfig.DEBUG 분기, Log.d/v·HttpLoggingInterceptor(Level.BODY), Stetho·Flipper·LeakCanary, 테스트 서버 주소·테스트 계정, androidTest 클래스 잔존 여부를 확인. 런타임 Log.v/d·__android_log_print 출력의 내부 경로·엔드포인트·버전 문자열(iOS MASTG-TEST-0359 의 Android 대응 관측)은 hook.observe(logging_android) 증적(verbose)으로 확인.
+      [iOS] MASTG-TEST-0219: `nm Payload/<App>.app/<App> | wc -l` 과 `otool -l <App> | grep -A4 LC_SYMTAB` 으로 디버그 심볼 잔존을 확인(스트립된 바이너리는 심볼 수가 적음). MASTG-TEST-0358: 바이너리 문자열의 NSLog·print·os_log debug 포맷 문자열, 개발자 경로(/Users/<name>/)·DerivedData 문자열, FLEX·Reveal 프레임워크를 확인. MASTG-TEST-0359: `idevicesyslog -p <App>` 로 실행 중 상세 로그·구현 세부 출력 여부를 확인하고 NSLog/os_log 호출 인자의 내부 경로·엔드포인트·버전 문자열은 hook.observe(logging_ios) 증적(verbose)으로 확인. embedded.mobileprovision 의 유형(development·ad-hoc)과 번들 내 .dSYM·테스트 번들 잔존을 확인.
+      [공통] 자동 점검 adb.logcat_sensitive 는 StrictMode 위반과 HTTP 본문 로깅 패턴을 누적 탐지하며, ios.bundle_inventory 는 프로비저닝 유형·잔존 디버그 파일을 정보로 제공.
+      [자동] hook.observe(strictmode_android, logging_android, logging_ios) 가 StrictMode.setVmPolicy/setThreadPolicy/penaltyLog 호출과 상세 로그(내부 경로·엔드포인트·버전 문자열) 출력을 30초 주기로 집계해 StrictMode 호출(strictmode)은 취약, 상세 로그(verbose)는 확인필요, 세션 120초 이상 미관측은 양호로 1차 판정(MASTG-TEST-0264/0359; Android 상세 로그는 logging_android 의 verbose 이벤트로 STORAGE-07 과 같은 관측을 공유). 잔여 수동 단계: 운영 빌드 포함 여부 확인, 심볼·디버그 라이브러리 정적 확인.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_review
+          max_hits: 60
+          fail_summary: 디버그 아티팩트 잔존 정황(StrictMode·디버그 분기·상세 로그·디버그 라이브러리·테스트 코드) → 운영 빌드 포함 여부 확인
+          pass_summary: 디버그 아티팩트 패턴 없음 → 네이티브·Mach-O 심볼과 런타임 로그는 수동 확인
+          patterns:
+            - {regex: 'StrictMode\.(setThreadPolicy|setVmPolicy|enableDefaults|ThreadPolicy|VmPolicy)|penaltyLog\(|detectAll\(', desc: StrictMode API 참조}
+            - {regex: 'BuildConfig\.DEBUG|BuildConfig\.BUILD_TYPE|"debug"\.equals\(|isDebuggable\(|FLAG_DEBUGGABLE', desc: 디버그 빌드 분기 코드}
+            - {regex: 'Log\.(d|v)\(|Timber\.(d|v)\(|System\.out\.print|printStackTrace\(\)', desc: 상세 로그·스택 트레이스 출력}
+            - {regex: 'LeakCanary|leakcanary|com\.facebook\.flipper|FlipperClient|com\.facebook\.stetho|Stetho|com\.readystatesoftware\.chuck|chuckerteam|HttpLoggingInterceptor|Level\.BODY|Level\.HEADERS', desc: 디버그 전용 라이브러리·HTTP 로깅 인터셉터}
+            - {regex: '(dev|staging|stage|test|qa|uat|sandbox)[-.][a-z0-9.-]*\.(com|net|io|kr|org|dev)\b|10\.0\.2\.2|192\.168\.\d+\.\d+', desc: 테스트·개발 서버 주소 잔존, flags: i}
+            - {regex: 'org\.junit|androidx\.test\.|@VisibleForTesting|@TestOnly|Espresso|androidTest|XCTest|XCTAssert', desc: 테스트 코드·테스트 프레임워크 잔존}
+            - {regex: 'NSLog\(|debugPrint\(|dump\(|os_log\([^)]*\.debug|OS_LOG_TYPE_DEBUG|assertionFailure\(', desc: iOS 로깅·assert API 참조}
+      - name: adb.logcat_sensitive
+        interval: 15
+        params:
+          initial_lines: 300
+          keep: 30
+          patterns:
+            - {regex: 'StrictMode|policy violation|StrictModeDiskReadViolation|StrictModeDiskWriteViolation|StrictModeNetworkViolation', desc: StrictMode 위반 로그}
+            - {regex: 'OkHttp[^\n]*(-->|<--)|HttpLoggingInterceptor|Level\.BODY', desc: HTTP 요청·응답 로깅 출력}
+            - {regex: '\s[DV]\s(Debug|DEBUG|Test|TEST)[A-Za-z]*\s*:', desc: 디버그·테스트 태그 로그}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_review
+          max_hits: 40
+          fail_summary: 디버그 아티팩트 문자열(로깅 API·개발 경로·디버그 라이브러리·테스트 서버) → 운영 빌드 포함 여부 확인
+          pass_summary: 디버그 아티팩트 문자열 없음 → 심볼 테이블과 런타임 로그는 수동 확인
+          patterns:
+            - {regex: 'NSLog|debugPrint|_swift_stdlib_print|os_log_debug|OS_LOG_TYPE_DEBUG|NSAssert|assertionFailure|__assert_rtn', desc: 로깅·assert API 참조}
+            - {regex: '/Users/[A-Za-z0-9._-]+/|/Volumes/[A-Za-z0-9._-]+/|DerivedData|/Library/Developer/Xcode|\.xcodeproj|\.xcworkspace|\.swiftmodule', desc: 개발 환경·빌드 경로 문자열 잔존}
+            - {regex: '(dev|staging|stage|test|qa|uat|sandbox)[-.][a-z0-9.-]*\.(com|net|io|kr|org|dev)\b|192\.168\.\d+\.\d+|localhost:\d+', desc: 테스트·개발 서버 주소 잔존, flags: i}
+            - {regex: '\bFLEX\b|FLEXManager|libReveal|RevealServer|FlipperClient|FlipperKit|FBRetainCycleDetector|DebugLayer|Pulse\.framework|netfox', desc: 디버그 전용 라이브러리 잔존}
+            - {regex: 'XCTest|XCTAssert|xctest', desc: 테스트 프레임워크 잔존}
+      - name: ios.bundle_inventory
+      - name: hook.observe
+        interval: 30
+        timeout: 30
+        params:
+          scripts: [strictmode_android, logging_android, logging_ios]
+          fail_tags: [strictmode]
+          review_tags: [verbose]
+          absent_status: pass
+          summary_fail: "StrictMode.setVmPolicy/penaltyLog 호출 {k}건 → 운영 빌드 디버그 아티팩트 잔존, 구현 세부 로그 노출"
+          summary_review: "상세 로그 {k}건(내부 경로·엔드포인트·버전 문자열) → 운영 빌드 포함 여부 확인 (attach 모드는 onCreate 구간 미관측, spawn 모드 권고)"
+          absent_summary: "StrictMode API·상세 로그 미관측(세션 {s}초) → 수행한 기능 범위에서 디버그 아티팩트 미확인, spawn 모드(Application.onCreate 구간)와 주요 기능 수행 후 재평가"
+    refs: [https://mas.owasp.org/MASWE/MASVS-RESILIENCE/MASWE-0061/]
+
+  - id: RESILIENCE-14
+    group: RESILIENCE
+    title: 애플리케이션 계층 페이로드 암호화 미적용
+    masvs: MASVS-RESILIENCE-3
+    maswe: [MASWE-0062]
+    mastg: []
+    mtop10: [M7, M5]
+    platform: [android, ios]
+    severity: low
+    method: hybrid
+    tags: [android-resilience, ios-resilience, payload-encryption]
+    description: >
+      전송 계층(TLS) 암호화에만 의존하고 요청·응답 본문에 대한 추가 암호화·서명을 적용하지 않는 약점 (MASWE-0062).
+      피닝 우회나 사용자 CA 설치로 TLS 가 종단되면 API 구조·파라미터가 즉시 노출되고 변조·재전송이 용이함.
+      점검 범위는 민감 API 본문 암호화(JWE, 세션 키 봉인), 요청 서명·nonce, 키 교환 방식과 키 보관, 서버 측 검증.
+    howto: |
+      [공통] 캡처 세션(피닝 우회 후 또는 피닝 미적용 상태)의 로그인·이체·개인정보 조회 요청을 대시보드 트래픽 패널에서 열어 본문이 평문 JSON 인지, 암호화·서명 헤더(X-Signature 등)와 nonce·타임스탬프가 있는지 확인. 암호화되어 있으면 재전송·변조 시 서버가 거부하는지와 키 교환(ECDH, 서버 공개키)·키 보관 방식(하드코딩 여부)을 확인.
+      [Android] jadx 소스에서 OkHttp Interceptor·RequestBody 생성 시 Cipher/JWE 적용 코드와 키 유도 위치를 확인. 암호화 직전 평문의 본문 구조는 운영자 작성 hooks/ 스크립트(`xraygun hooks new --template java-method`)로 확인.
+      [iOS] 소스·바이너리에서 URLSession 요청 생성 시 CryptoKit·JOSESwift·SecKeyCreateEncryptedData 적용 코드를 확인. `-[NSMutableURLRequest setHTTPBody:]` 인자 관찰은 운영자 작성 hooks/ 스크립트(objc-method 템플릿)로 수행해 암호화 여부를 확인.
+      [공통] 본 항목은 MASVS-R 프로파일의 심층 방어이며 TLS 자체의 보호 수준은 NETWORK 항목에서 판정.
+      [자동] flow.sensitive 는 증적 전용(evidence_only): 캡처 세션 플로우의 평문 본문에서 개인정보·자격증명 패턴과 입력 마커를 30초 주기로 찾아 확인필요로만 기록(평문 JSON 본문의 존재 자체가 애플리케이션 계층 암호화 미적용의 증적). MASTG 동적 테스트 없음, 런타임 증적은 참고용 (판정은 정적 점검·수동 확인).
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_pass
+          pass_summary: 애플리케이션 계층 암호화·서명 구현 흔적 발견
+          absent_status: review
+          absent_summary: 페이로드 암호화·요청 서명 흔적 없음 → TLS 단독 의존 가능성, Burp 로 본문 평문 여부 확인
+          patterns:
+            - {regex: 'com\.nimbusds\.jose|JWEObject|JWEEncrypter|JWEDecrypter|jose4j|JsonWebEncryption|application/jose|JOSESwift|JWEHeader|\bJWE\b', desc: JWE 기반 페이로드 암호화 라이브러리 참조}
+            - {regex: 'X-(Encrypted|Encrypt|Signature|Sign|Hmac|Nonce|Body-Hash)', desc: 페이로드 암호화·서명 헤더 (X-Timestamp 단독 제외), flags: i}
+            - {regex: 'KeyAgreement\.getInstance\(|\bECDH\b|X25519|Curve25519|libsodium|lazysodium|crypto_box|\bHPKE\b|SecKeyCreateEncryptedData|SecKeyCopyKeyExchangeResult|JOSESwift', desc: 세션 키 합의·공개키 봉인 암호화 API 참조 (로컬 저장용 AES.GCM/SealedBox 제외)}
+            - {regex: '\b(encrypt|cipher|seal|sign(Request|Payload|Body|ature))[A-Za-z]*\(\s*[^)]*(body|payload|request|json)', desc: 요청 본문 암호화·서명 호출 흔적 (signIn 등 인증 호출 제외), flags: i}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_pass
+          pass_summary: 봉인 암호화·JWE·서명 헤더 문자열 발견
+          absent_status: review
+          absent_summary: JWE·봉인 암호화·서명 헤더 문자열 없음(범용 CryptoKit 심볼은 인정하지 않음) → TLS 단독 의존 가능성, Burp 로 본문 평문 여부 확인
+          patterns:
+            - {regex: 'JOSESwift|JWEHeader|\bJWE\b|SecKeyCreateEncryptedData|SecKeyCopyKeyExchangeResult|libsodium|crypto_box_seal', desc: JWE·공개키 봉인 암호화 API 참조 (범용 CryptoKit AES.GCM 심볼 제외)}
+            - {regex: 'X-(Encrypted|Encrypt|Signature|Sign|Hmac|Nonce|Body-Hash)', desc: 페이로드 암호화·서명 헤더 문자열 (X-Timestamp 단독 제외), flags: i}
+      - name: flow.sensitive
+        interval: 30
+        timeout: 60
+        params:
+          evidence_only: true
+    refs: [https://mas.owasp.org/MASWE/MASVS-RESILIENCE/MASWE-0062/]
+
+  # ---------------------------------------------------------------- MASVS-RESILIENCE-4
+  - id: RESILIENCE-15
+    group: RESILIENCE
+    title: Android debuggable 활성 빌드 배포
+    masvs: MASVS-RESILIENCE-4
+    maswe: [MASWE-0063]
+    mastg: [MASTG-TEST-0226]
+    mtop10: [M7, M8]
+    covers: [COMMON-09]
+    platform: [android]
+    severity: high
+    method: hybrid
+    tags: [android-resilience, android-manifest, debuggable]
+    description: >
+      운영 빌드의 AndroidManifest.xml 에 android:debuggable="true" 가 설정되어 비루팅 기기에서도 run-as 로 앱 데이터 접근, JDWP 디버거
+      연결, 런타임 코드 조작이 가능한 약점 (MASWE-0063). 점검 범위는 매니페스트의 debuggable 속성과 설치된 패키지의 DEBUGGABLE 플래그·JDWP 노출 여부.
+      userdebug/eng 빌드 기기와 에뮬레이터는 앱 설정과 무관하게 모든 프로세스를 JDWP 에 노출하므로 jdwp 노출만으로는 자동 확정 불가, 점검자 확인 필요.
+    howto: |
+      [Android] MASTG-TEST-0226: apktool 디코딩 결과의 AndroidManifest.xml 또는 `aapt dump badging base.apk` 의 application-debuggable 로 확인. 기기에서 `adb shell dumpsys package <pkg> | grep -i flags` 의 DEBUGGABLE 과 `adb jdwp` 목록에 앱 pid 포함 여부, `adb shell run-as <pkg> ls` 성공 여부로 실증. 자동 점검 manifest.debuggable·adb.debuggable 결과로 판정.
+      [확인필요 판정 시] adb.debuggable 의 확인필요(review)는 앱 DEBUGGABLE 플래그 없이 `adb jdwp` 에만 앱 pid 가 노출된 경우. userdebug/eng 빌드 기기와 에뮬레이터(ro.debuggable=1)는 모든 앱 프로세스를 jdwp 목록에 올리므로 jdwp 노출은 기기 속성이며 앱 약점의 근거가 아님. `adb shell getprop ro.debuggable` 과 `ro.build.type` 으로 기기 빌드를 확인한 뒤, `adb shell dumpsys package <pkg> | grep -i flags` 의 DEBUGGABLE 플래그 또는 매니페스트(apktool 결과·`aapt dump badging`)의 application-debuggable 중 하나라도 있으면 취약, 둘 다 없으면 양호로 확정. 기기 빌드 속성을 읽지 못한 확인필요도 같은 절차로 확정. user 빌드 실기기에서 jdwp 노출이 재현되면 플러그인이 취약으로 판정하므로 가능하면 user 빌드 실기기에서 재점검.
+    checks:
+      - name: manifest.debuggable
+      - name: adb.debuggable
+        interval: 60
+    refs: [https://mas.owasp.org/MASWE/MASVS-RESILIENCE/MASWE-0063/]
+
+  - id: RESILIENCE-16
+    group: RESILIENCE
+    title: WebView 원격 디버깅·검사 도구 노출
+    masvs: MASVS-RESILIENCE-4
+    maswe: [MASWE-0063]
+    mastg: [MASTG-TEST-0227]
+    mtop10: [M7, M8]
+    platform: [android, ios]
+    severity: high
+    method: hybrid
+    tags: [android-resilience, ios-resilience, webview]
+    description: >
+      WebView.setWebContentsDebuggingEnabled(true) 또는 WKWebView.isInspectable=true 가 운영 빌드에 남아 Chrome DevTools·Safari Web Inspector 로
+      웹 콘텐츠·JavaScript 컨텍스트·쿠키를 검사·조작할 수 있는 약점 (MASWE-0063). 하이브리드 앱에서는 세션 토큰 탈취와 스크립트 주입으로 이어짐.
+      점검 범위는 활성화 호출과 조건 분기(BuildConfig.DEBUG 등), 런타임 devtools 소켓·검사 가능 상태.
+    howto: |
+      [Android] MASTG-TEST-0227: jadx 소스에서 setWebContentsDebuggingEnabled 호출과 인자(리터럴 true, BuildConfig.DEBUG 분기)를 확인하고 런타임 호출 인자는 hook.observe(webview_debug_android) 증적으로 확인. WebView 화면을 연 상태에서 `adb shell cat /proc/net/unix | grep webview_devtools_remote` 로 디버깅 소켓이 열리는지 확인하고 chrome://inspect#devices 에서 앱 WebView 가 inspect 가능한지 실증.
+      [Android] 자동 점검 adb.webview_debug 는 60초 주기로 /proc/net/unix 에서 앱 pid 의 @webview_devtools_remote_<pid> 소켓을 찾아 노출 시 취약으로 판정하고, `adb forward tcp:<빈 포트> localabstract:webview_devtools_remote_<pid>` 로 DevTools /json 의 페이지 URL·제목을 증적에 기록한 뒤 forward 를 해제. 앱 미실행이면 확인필요이므로 WebView 화면을 연 상태에서 판정하고, @chrome_devtools_remote 등 다른 프로세스의 소켓은 정보로만 기록. 정적 점검(source.grep)은 BuildConfig.DEBUG 분기를 구분하지 못하므로 운영 빌드 판정은 런타임 소켓 결과를 우선.
+      [iOS] 소스·바이너리에서 WKWebView isInspectable(setInspectable:) 설정을 확인하고, 기기를 Mac 에 연결해 Safari 개발자용 메뉴에서 앱 WebView 가 검사 가능한지 확인. iOS 16.4 이상에서 isInspectable 이 활성이면 운영 빌드도 노출되며 get-task-allow 와 무관함. 런타임 값은 hook.observe(webview_debug_ios) 증적의 `-[WKWebView setInspectable:]` 호출 인자로 확정(iOS 16.4 미만은 unsupported 태그).
+      [자동] hook.observe(webview_debug_android, webview_debug_ios) 가 setWebContentsDebuggingEnabled 와 setInspectable: 호출 인자를 30초 주기로 집계해 디버그 플래그 분기 없는 true 호출(debug-enabled)은 취약, 조건부 호출·OS 미지원(debug-conditional, unsupported)은 확인필요, 세션 120초 이상 미관측은 양호로 1차 판정(MASTG-TEST-0227)하고 adb.webview_debug 의 런타임 소켓 결과와 교차 확인. 잔여 수동 단계: 릴리즈 빌드 분기 확인, Safari Web Inspector·chrome://inspect 실증.
+    checks:
+      - name: adb.webview_debug
+        interval: 60
+      - name: source.grep
+        params:
+          mode: match_is_review
+          fail_summary: WebView 디버깅·검사 허용 설정 호출 → 운영 빌드에서 활성인지(리터럴 true·조건 분기) 확인
+          pass_summary: WebView 디버깅·검사 허용 설정 호출 없음 → 런타임 devtools 소켓 노출은 기기에서 확인
+          patterns:
+            - {regex: 'setWebContentsDebuggingEnabled\(\s*true\s*\)', desc: setWebContentsDebuggingEnabled(true) 리터럴 활성화}
+            - {regex: 'setWebContentsDebuggingEnabled\(', desc: setWebContentsDebuggingEnabled 호출(인자 확인)}
+            - {regex: 'isInspectable\s*=\s*true|setInspectable:\s*YES|\.inspectable\s*=\s*YES', desc: WKWebView isInspectable 활성화}
+            - {regex: 'isInspectable|setInspectable:', desc: WKWebView isInspectable 설정 호출(값 확인)}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_review
+          fail_summary: isInspectable 셀렉터 참조 → 운영 빌드 WKWebView 검사 허용 여부 확인
+          pass_summary: isInspectable 셀렉터 참조 없음 → Safari Web Inspector 노출은 기기에서 확인
+          patterns:
+            - {regex: 'setInspectable:|isInspectable', desc: WKWebView isInspectable 셀렉터 참조}
+      - name: hook.observe
+        interval: 30
+        timeout: 30
+        params:
+          scripts: [webview_debug_android, webview_debug_ios]
+          fail_tags: [debug-enabled]
+          review_tags: [debug-conditional, unsupported]
+          absent_status: pass
+          summary_fail: "setWebContentsDebuggingEnabled(true)/setInspectable:YES 호출 {k}건(디버그 플래그 분기 없음) → DevTools·Web Inspector 로 WebView 콘텐츠·JavaScript·쿠키 검사 가능"
+          summary_review: "디버그 플래그 조건부 호출 {k}건 → 릴리즈 빌드 분기 확인"
+          absent_summary: "WebView 디버깅 활성 호출 미관측(세션 {s}초) → 수행한 기능 범위에서 디버깅 활성 미확인, spawn 모드·WebView 화면 수행 후 재평가 (DevTools 소켓 실측은 adb.webview_debug)"
+    refs: [https://mas.owasp.org/MASWE/MASVS-RESILIENCE/MASWE-0063/]
+
+  - id: RESILIENCE-17
+    group: RESILIENCE
+    title: iOS get-task-allow entitlement 잔존
+    masvs: MASVS-RESILIENCE-4
+    maswe: [MASWE-0063]
+    mastg: [MASTG-TEST-0261]
+    mtop10: [M7, M8]
+    covers: [IOS-04, COMMON-09]
+    platform: [ios]
+    severity: high
+    method: hybrid
+    tags: [ios-resilience, entitlements, debuggable]
+    description: >
+      배포 빌드의 entitlements 에 get-task-allow=true 가 남아 디버거(lldb·debugserver)가 프로세스에 연결하고 메모리·실행 흐름을 조작할 수
+      있는 약점 (MASWE-0063). 개발·ad-hoc 프로비저닝 프로파일로 서명된 빌드가 배포될 때 발생함.
+      점검 범위는 실행파일 코드 서명의 entitlements, embedded.mobileprovision 의 프로파일 유형, 실제 디버거 연결 가능 여부.
+    howto: |
+      [iOS] MASTG-TEST-0261: `codesign -d --entitlements :- Payload/<App>.app` 또는 `ldid -e` 로 get-task-allow 값을 확인하고, `security cms -D -i embedded.mobileprovision` 으로 프로파일 유형(ProvisionsAllDevices, ProvisionedDevices 유무)을 확인. 탈옥 기기에서 `debugserver` 로, 비탈옥 기기에서 Xcode·lldb 로 attach 가 성공하면 취약으로 실증. 점검 대상이 App Store·TestFlight 배포본과 동일한지 확인.
+      [iOS] 자동 점검 ios.entitlements(check: get-task-allow) 는 실행파일 코드 서명 또는 embedded.mobileprovision 에서 값을 읽어 1차 판정하며 ios.bundle_inventory 는 프로비저닝 유형을 정보로 제공.
+    checks:
+      - name: ios.entitlements
+        params:
+          check: get-task-allow
+      - name: ios.bundle_inventory
+    refs: [https://mas.owasp.org/MASWE/MASVS-RESILIENCE/MASWE-0063/]
+
+  - id: RESILIENCE-18
+    group: RESILIENCE
+    title: 디버거 연결 탐지 미구현
+    masvs: MASVS-RESILIENCE-4
+    maswe: [MASWE-0064]
+    mastg: [MASTG-TEST-0352, MASTG-TEST-0353, MASTG-TEST-0401, MASTG-TEST-0402]
+    mtop10: [M7]
+    platform: [android, ios]
+    severity: medium
+    method: hybrid
+    tags: [android-resilience, ios-resilience, anti-debugging]
+    description: >
+      런타임에 JDWP·ptrace 기반 디버거 연결을 탐지하고 민감 작업을 보호하지 않는 약점 (MASWE-0064).
+      디버거로 분기 조작, 메모리 내 키·토큰 열람, 보호 로직의 단계별 우회가 가능해짐.
+      점검 범위는 Debug.isDebuggerConnected·TracerPid·ptrace 검사(Android), ptrace PT_DENY_ATTACH·sysctl P_TRACED·exception port 검사(iOS)의
+      구현 여부, 탐지 후 대응, 반환값 조작으로 우회할 때의 저항성.
+    howto: |
+      [Android] MASTG-TEST-0352: jadx 소스·네이티브 라이브러리에서 Debug.isDebuggerConnected, FLAG_DEBUGGABLE 검사, /proc/self/status 의 TracerPid 읽기, ptrace(PTRACE_TRACEME) 자기 추적 코드를 확인. MASTG-TEST-0353: 루팅 기기에서 `adb forward tcp:7777 jdwp:<pid>` 후 `jdb -attach localhost:7777` 로 연결(필요 시 debuggable 리패키징)하고, 네이티브는 `gdbserver --attach` 로 연결해 앱이 탐지·종료하는지 관찰. isDebuggerConnected·TracerPid 읽기·ptrace 호출은 hook.observe(debugger_detection_android) 증적으로 확인하고 반환값 고정 우회는 운영자 technique 스크립트(bypass_debugger_* 등)로 확인(적용 중 판정 보류).
+      [iOS] MASTG-TEST-0401: 바이너리·소스에서 ptrace(PT_DENY_ATTACH), sysctl kinfo_proc 의 P_TRACED 비트 검사, getppid·isatty·task_get_exception_ports 검사를 확인(ptrace 가 dlsym 으로 동적 해석되는지 포함). MASTG-TEST-0402: 탈옥 기기에서 `debugserver -x backboard *:1234 <App>` 또는 lldb 로 attach 해 종료·거부 여부를 관찰하고 ptrace·sysctl P_TRACED·getppid·exception port 검사 호출은 hook.observe(debugger_detection_ios) 증적으로 확인하며 우회 가능 여부는 운영자 technique 스크립트로 확인.
+      [자동] hook.observe(debugger_detection_android, debugger_detection_ios) 가 isDebuggerConnected·TracerPid 읽기·ptrace·sysctl P_TRACED·getppid·exception port 검사 호출을 30초 주기로 집계해 호출 관측은 양호(탐지 로직 존재, 대응은 디버거 부착 후 확인), 세션 120초 이상 미관측은 확인필요(미구현 추정, 인라인 syscall 구현 가능성)로 1차 판정(MASTG-TEST-0353/0402). bypass_debugger_* 이름의 technique 스크립트 적용 중에는 판정 보류. 잔여 수동 단계: 디버거 부착 후 앱 반응 관찰.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_pass
+          pass_summary: 디버거 탐지 구현 흔적 발견
+          absent_status: review
+          absent_summary: 디버거 탐지 구현 흔적 없음 → 미구현 가능성, 디버거 연결로 동적 점검
+          patterns:
+            - {regex: 'Debug\.isDebuggerConnected|isDebuggerConnected\(|Debug\.waitingForDebugger|waitingForDebugger\(', desc: Java 디버거 연결 검사 API}
+            - {regex: 'TracerPid', desc: TracerPid 기반 ptrace 검사}
+            - {regex: 'ptrace\(|PTRACE_TRACEME|PTRACE_ATTACH|PT_DENY_ATTACH|PT_TRACE_ME|PT_ATTACH', desc: ptrace 기반 디버거 방지·검사}
+            - {regex: 'ApplicationInfo\.FLAG_DEBUGGABLE|FLAG_DEBUGGABLE', desc: 디버그 가능 플래그 런타임 검사}
+            - {regex: 'android\.ddm|DdmVmInternal|JDWP|jdwp|DdmHandle', desc: JDWP 스레드·DDM 검사}
+            - {regex: 'kinfo_proc|P_TRACED|KERN_PROC_PID|task_get_exception_ports|exception_port|sysctl\s*\([^\n]*(KERN_PROC|kinfo|P_TRACED)|getppid\(\)\s*(!=|==)\s*1\b', desc: sysctl(kinfo_proc)·exception port·부모 PID 기반 디버거 검사(iOS, 기기 모델 조회 sysctlbyname·isatty 제외)}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_pass
+          pass_summary: 디버거 탐지 API 참조 발견
+          absent_status: review
+          absent_summary: 디버거 탐지 API 참조 없음(sysctlbyname·getppid·isatty 는 로깅·기기 조회에도 쓰여 인정하지 않음) → 미구현 가능성, debugserver·lldb 연결로 동적 점검
+          patterns:
+            - {regex: 'ptrace|PT_DENY_ATTACH|kinfo_proc|P_TRACED|KERN_PROC_PID|task_get_exception_ports', desc: ptrace·sysctl(kinfo_proc)·exception port 기반 디버거 검사 API (sysctlbyname·getppid·isatty 범용 심볼 제외)}
+      - name: hook.observe
+        interval: 30
+        timeout: 30
+        params:
+          scripts: [debugger_detection_android, debugger_detection_ios]
+          other_status: pass
+          absent_status: review
+          suspend_on: [bypass_debugger_*]
+          summary_pass: "디버거 탐지 호출 관측(isDebuggerConnected·TracerPid 읽기·ptrace·sysctl P_TRACED {n}건) → 탐지 로직 존재(대응은 디버거 부착 후 확인)"
+          absent_summary: "디버거 탐지 호출 미관측(세션 {s}초) → 탐지 미구현 추정, 인라인 syscall 구현 가능성 확인(기대 미탐지)"
+    refs: [https://mas.owasp.org/MASWE/MASVS-RESILIENCE/MASWE-0064/]
+
+  - id: RESILIENCE-19
+    group: RESILIENCE
+    title: 동적 계측 도구 탐지 미구현
+    masvs: MASVS-RESILIENCE-4
+    maswe: [MASWE-0065]
+    mastg: []
+    mtop10: [M7]
+    platform: [android, ios]
+    severity: medium
+    method: hybrid
+    tags: [android-resilience, ios-resilience, instrumentation-detection]
+    description: >
+      Frida·Xposed/LSPosed·Substrate·objection 등 동적 계측·후킹 프레임워크의 존재(프로세스, 포트, 라이브러리, 패키지)를 탐지하지 않는
+      약점 (MASWE-0065). 계측 도구로 루팅 탐지·피닝·인증 로직을 즉시 우회할 수 있어 다른 보호 메커니즘이 무력화됨.
+      점검 범위는 frida-server 프로세스·27042 포트·메모리 맵 라이브러리·Xposed 패키지 검사, iOS 주입 dylib·Substrate 검사의 구현 여부와 탐지 후 대응.
+    howto: |
+      [Android] 루팅 기기에서 frida-server 를 실행한 뒤 앱을 시작해 종료·경고 여부를 관찰하고, `xraygun serve`(hooks.mode: spawn 과 attach 각각)로 부착이 성공하는지 확인. jadx 소스·네이티브에서 /proc/self/maps 의 frida·gadget 문자열 검색, 27042 포트 연결 시도, frida-agent 스레드명(gmain, gum-js-loop) 검사, Xposed 패키지(de.robv.android.xposed.installer, org.lsposed.manager) 조회 코드를 확인. frida-server 이름·포트 변경 시에도 탐지되는지 비교.
+      [iOS] 탈옥 기기에서 frida-server 를 실행하거나 FridaGadget.dylib 을 주입한 IPA 로 실행해 앱 반응을 관찰. 바이너리·소스에서 FridaGadget·frida-server·libcycript·MobileSubstrate·libhooker 문자열 검사, 27042 포트 검사, _dyld_get_image_name 기반 주입 라이브러리 검사를 확인.
+      [공통] 자동 점검 adb.frida_detection 은 frida/xposed 흔적이 있는 상태에서 앱이 실행 중이면 취약으로 1차 판정. 탐지가 Java/ObjC 계층에만 있으면 동일 계층 후킹으로 우회되므로 네이티브·서버 연계 여부를 확인.
+      [공통] RESILIENCE-10 의 hook.probe 결과와 연계: 프로브 적용 직후 세션 종료(process-terminated)는 계측 탐지 대응의 근거, 프로브 콜백 수신은 탐지 부재의 근거. xraygun 자체가 Frida 로 부착하므로 부착 직후 앱이 종료되거나 후킹 상태가 앱 대기·분리됨을 반복하면 계측 도구 탐지가 동작하는 것으로 기록하고(`xraygun hooks status`, 후킹 패널의 세션 신호 startup_terminated) 탐지 기법은 jailbreak_detection_ios 의 frida-port-check 증적(iOS)과 정적 결과로 확정. 본 항목에 별도 hook.* 스펙은 없음.
+    checks:
+      - name: adb.frida_detection
+        interval: 15
+      - name: source.grep
+        params:
+          mode: match_is_pass
+          pass_summary: 동적 계측 도구 탐지 구현 흔적 발견
+          absent_status: review
+          absent_summary: 계측 도구 탐지 흔적 없음 → 미구현 가능성, frida-server 실행 상태에서 동적 점검
+          patterns:
+            - {regex: 'frida|FRIDA|re\.frida\.server|frida-server|frida-agent|frida-gadget|libfrida|gum-js-loop|gmain|gdbus|linjector|27042|27043', desc: Frida 흔적(프로세스·포트·스레드·라이브러리) 검사}
+            - {regex: 'de\.robv\.android\.xposed\.installer|org\.lsposed\.manager|org\.meowcat\.edxposed\.manager|XposedInstaller|LSPosed|EdXposed|xposed', desc: Xposed 설치 앱·패키지 검사, flags: i}
+            - {regex: 'FridaGadget|frida-gadget|/usr/sbin/frida-server|/usr/lib/frida|libcycript|cycript|objection|MobileSubstrate\.dylib|libsubstrate|SubstrateInserter|libhooker|TweakInject|DYLD_INSERT_LIBRARIES', desc: iOS 계측·주입 도구 흔적 검사}
+            - {regex: '/proc/net/tcp|/proc/self/maps|/proc/[^/"]*/(cmdline|status)', desc: 포트·메모리 맵·프로세스 열거 기반 검사}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_pass
+          pass_summary: 계측·주입 도구 검사 문자열 발견
+          absent_status: review
+          absent_summary: 계측·주입 도구 검사 문자열 없음 → 미구현 가능성, frida-server·FridaGadget 환경에서 동적 점검
+          patterns:
+            - {regex: 'FridaGadget|frida-gadget|frida-server|frida_agent|libfrida|/usr/lib/frida|27042|gum-js-loop|frida', desc: Frida 흔적 검사 문자열}
+            - {regex: 'libcycript|cycript|objection|MobileSubstrate|libsubstrate|libsubstitute|SubstrateInserter|libhooker|TweakInject|ElleKit|DYLD_INSERT_LIBRARIES', desc: 계측·주입 프레임워크 검사 문자열}
+    refs: [https://mas.owasp.org/MASWE/MASVS-RESILIENCE/MASWE-0065/]

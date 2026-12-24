@@ -1,0 +1,35 @@
+PODS:
+  - Alamofire (5.6.4)
+  - Firebase/Core (10.15.0):
+    - Firebase/CoreOnly
+    - FirebaseAnalytics (~> 10.15.0)
+  - Firebase/CoreOnly (10.15.0):
+    - FirebaseCore (= 10.15.0)
+  - FirebaseAnalytics (10.15.0):
+    - FirebaseCore (~> 10.15.0)
+  - FirebaseCore (10.15.0)
+  - SDWebImage (5.18.2)
+
+DEPENDENCIES:
+  - Alamofire (~> 5.6)
+  - Firebase/Core
+  - SDWebImage
+
+SPEC REPOS:
+  trunk:
+    - Alamofire
+    - Firebase
+    - FirebaseAnalytics
+    - FirebaseCore
+    - SDWebImage
+
+SPEC CHECKSUMS:
+  Alamofire: 4e95d97098eacb88856099c4fc79b526a299e48c
+  Firebase: 66043bd4579e5b73811f96829c694c7af8d67435
+  FirebaseAnalytics: 7761cbadb00a717d8d0939363eb46041526474fa
+  FirebaseCore: 2cec518b43635f96afe7ac3a9c513e47558694bc
+  SDWebImage: 3d7c9a3dc9a4a3e2cfde1ea1da6a5d2f3a3b1f2e
+
+PODFILE CHECKSUM: 0123456789abcdef0123456789abcdef01234567
+
+COCOAPODS: 1.12.1

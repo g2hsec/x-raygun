@@ -1,0 +1,536 @@
+# STORAGE 조각 (MASVS-STORAGE / MASWE-0001 - MASWE-0006)
+# 항목 정렬: MASVS 컨트롤 → MASWE ID 순. 플랫폼별 절차가 다르거나 플랫폼 상세 점검 코드가 필요한 약점은 항목을 분리.
+# source.grep 의 exclude_prefixes 는 jadx 출력의 kotlin 표준 라이브러리(kotlin/, kotlinx/ 또는 sources/kotlin/, sources/kotlinx/)를 루트 기준
+# 경로 접두사로 제외한다. 디렉터리 이름 kotlin 을 exclude_dirs 에 넣으면 app/src/main/kotlin 같은 Gradle 소스 루트까지 가지치기되므로 쓰지 않는다.
+group:
+  id: STORAGE
+  title: 저장소 (MASVS-STORAGE)
+  description: 단말 내 민감 데이터의 안전한 저장과 유출 방지
+  masvs: [MASVS-STORAGE-1, MASVS-STORAGE-2]
+items:
+  # ---------------------------------------------------------------- MASVS-STORAGE-1
+  - id: STORAGE-01
+    group: STORAGE
+    title: 내부 저장소 민감 데이터 비암호화 저장
+    masvs: MASVS-STORAGE-1
+    maswe: [MASWE-0001]
+    mastg: [MASTG-TEST-0207, MASTG-TEST-0287, MASTG-TEST-0300, MASTG-TEST-0301, MASTG-TEST-0302,
+            MASTG-TEST-0304, MASTG-TEST-0305, MASTG-TEST-0306, MASTG-TEST-0320, MASTG-TEST-0388]
+    mtop10: [M9]
+    covers: [COMMON-02]
+    platform: [android, ios]
+    severity: high
+    method: hybrid
+    tags: [android-storage, ios-storage, sandbox]
+    description: >
+      앱이 인증 토큰, 비밀번호, 개인정보 등 민감 데이터를 앱 샌드박스(내부 저장소) 에 암호화 없이 저장하는 약점 (MASWE-0001).
+      샌드박스는 루팅·탈옥, 잘못된 파일 권한, 백업 추출, 플랫폼 취약점을 통해 접근될 수 있으므로 평문 저장 시 민감 데이터가 직접 노출됨.
+      점검 범위는 SharedPreferences/DataStore, SQLite/Room, 내부 파일, WebView 캐시(Android) 와 UserDefaults, plist,
+      CoreData/Realm, App Group 컨테이너(iOS).
+    howto: |
+      [공통] 로그인·결제·개인정보 조회 등 민감 기능을 수행한 뒤 앱 데이터 디렉터리를 추출해 토큰, 비밀번호, 개인정보, 카드번호의 평문 존재 여부를 확인. 암호화 저장이면 키 보관 위치를 STORAGE-04/STORAGE-05 와 연계해 확인. 자동 점검(source.grep)은 민감 값을 담는 키 이름(password, token, pin_code, card_number 등)만 적중하도록 한정하고 주요 서드파티 라이브러리 디렉터리를 제외하므로, jadx 출력 전체를 source_dir 로 지정한 경우 증적의 파일 경로로 앱 코드 여부를 구분하고 상수 키(KEY_TOKEN 등)로 저장되는 값은 adb.prefs_plaintext/adb.sqlite_scan 결과와 기기 추출로 확인.
+      [Android] MASTG-TEST-0207: `adb shell run-as <pkg>`(debuggable) 또는 su 로 /data/data/<pkg>/shared_prefs, databases, files, cache 열람 후 `adb pull` 로 추출. sqlite3 로 테이블 덤프, `strings` 로 WAL/journal 파일 확인. MASTG-TEST-0287: SharedPreferences putString 계열 인자는 hook.observe(storage_writes_android) 증적의 키·마스킹 값으로 확인. MASTG-TEST-0305: DataStore(datastore/ 디렉터리의 .preferences_pb) 내용과 edit 호출 인자 확인. MASTG-TEST-0304/MASTG-TEST-0306: jadx 소스에서 Room @Entity 필드, SupportFactory(SQLCipher), EncryptedSharedPreferences 적용 여부 확인(증적의 encrypted-prefs 태그는 암호화 저장소 경유 기록). MASTG-TEST-0320: WebView 사용 시 app_webview/ 의 Cookies, Local Storage 에 세션 정보 잔존 여부 확인.
+      [iOS] MASTG-TEST-0302: 탈옥 기기에서 /var/mobile/Containers/Data/Application/<UUID>/ 의 Documents, Library/Preferences/<bundle>.plist, Library/Caches, Library/Application Support 확인. objection `ios plist cat`, `ios nsuserdefaults get`, `ios cookies get`, `sqlite connect` 로 내용 열람. MASTG-TEST-0300/MASTG-TEST-0301: 바이너리 문자열(`strings`, otool -s __TEXT __cstring)과 hook.observe(storage_writes_ios) 증적으로 NSUserDefaults setObject:forKey:, writeToFile:atomically:, NSKeyedArchiver, NSPersistentContainer, Realm 호출 인자 확인. MASTG-TEST-0388: App Group 공유 컨테이너(group.<id>) 에 저장되는 데이터의 민감성 확인. Data Protection 클래스는 STORAGE-02 에서 확인.
+      [자동] hook.observe(storage_writes_android, storage_writes_ios, keychain_access_ios) 가 SharedPreferences·DataStore·SQLite·내부 파일·UserDefaults·CoreData/Realm·Keychain 기록 호출을 20초 주기로 집계해 민감 키·값의 평문 전달(plaintext-sensitive: 같은 스레드 2초 내 암호화 연산 없음)은 취약, 그 밖의 저장 호출은 확인필요, 세션 120초 이상 미관측은 양호로 1차 판정. 증적은 대시보드 후킹 패널 또는 `xraygun hooks events --item STORAGE-01` 로 열람하고 결정적 호출은 `xraygun hooks pin SEQ --item STORAGE-01` 으로 항목에 지정. 잔여 수동 단계: 민감 기능 수행, 기록 값·파일의 민감성 확정, MASTG-TEST-0302 컨테이너 스냅샷 비교.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_fail
+          fail_summary: 민감 데이터 평문 저장 API 사용 흔적 → 기기 접근 시 자격증명·개인정보 직접 노출
+          pass_summary: 민감 키 저장·world-readable 패턴 없음 → 저장 API 사용 범위는 수동 확인
+          exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, conscrypt, bouncycastle, spongycastle, google, apache, squareup, facebook, tink, Pods, Carthage, SourcePackages]
+          exclude_prefixes: [kotlin, kotlinx, sources/kotlin, sources/kotlinx]
+          patterns:
+            - {regex: 'MODE_WORLD_READABLE|MODE_WORLD_WRITEABLE', desc: world-readable/writeable 파일 모드}
+            - {regex: 'put(String|StringSet|Int|Long|Float|Boolean)\s*\(\s*"[^"]*((\b|_|(?-i:[a-z](?=[A-Z])))pass(word|wd|phrase|code)?(?-i:(?![a-z]))(?!_?(hint|hash|hashed|len|length|rule|policy|changed|reset|visible|field|label|title|error|retry|attempts?|count|min|max|strength|required|enabled|set|expired?|expiry|type|version|salt|confirm|match|mask|toggle|show|hide|input|placeholder|prompt))|pwd(?-i:(?![a-z]))(?!_?(hint|hash|len|length|changed|reset|error|field|label|title))|(\b|_|(?-i:[a-z](?=[A-Z])))pw(?-i:(?![a-z]))(?!_?(hint|hash|len|length|changed|reset|error|field|label|title))|(\b|_|(?-i:[a-z](?=[A-Z])))pin(_?code)?(?-i:(?![a-z]))(?!_?(enabled|set|length|len|hash|attempts?|retry|retries|count|required|lock|locked|timeout|error|hint|label|title|visible|mismatch|entry|input|screen|view|mode|type|changed|reset|verified|failed|max|min|policy))|otp(_?code)?(?-i:(?![a-z]))(?!_?(sent|resend|timer|timeout|expir|length|len|input|field|screen|enabled|required|hint|label|title|error|count|attempts?))|token(?-i:(?![a-z]))(?!_?(expir|refresh(_?(at|time|date))?|count|type|length|len|version|ttl|time|date|received|sent|exists|valid|enabled|hint|label|title|error|prefix|header|kind|format))|secret(_?key)?(?-i:(?![a-z]))(?!_?(question|answer|hint|mode|label|title))|cv[vc](_?code)?(?-i:(?![a-z]))|card_?(no|num|number)(?-i:(?![a-z]))|(account|acct)_?(no|num|number)(?-i:(?![a-z]))|session_?(id|token|key)(?-i:(?![a-z]))|credential|private_?key|주민(등록)?번호|계좌번호|비밀번호|카드번호)[^"]*"', desc: SharedPreferences 민감 키 저장, flags: i}
+            - {regex: '(string|int|long|float|boolean|byteArray)PreferencesKey\s*\(\s*"[^"]*((\b|_|(?-i:[a-z](?=[A-Z])))pass(word|wd|phrase|code)?(?-i:(?![a-z]))(?!_?(hint|hash|hashed|len|length|rule|policy|changed|reset|visible|field|label|title|error|retry|attempts?|count|min|max|strength|required|enabled|set|expired?|expiry|type|version|salt|confirm|match|mask|toggle|show|hide|input|placeholder|prompt))|pwd(?-i:(?![a-z]))(?!_?(hint|hash|len|length|changed|reset|error|field|label|title))|(\b|_|(?-i:[a-z](?=[A-Z])))pw(?-i:(?![a-z]))(?!_?(hint|hash|len|length|changed|reset|error|field|label|title))|(\b|_|(?-i:[a-z](?=[A-Z])))pin(_?code)?(?-i:(?![a-z]))(?!_?(enabled|set|length|len|hash|attempts?|retry|retries|count|required|lock|locked|timeout|error|hint|label|title|visible|mismatch|entry|input|screen|view|mode|type|changed|reset|verified|failed|max|min|policy))|otp(_?code)?(?-i:(?![a-z]))(?!_?(sent|resend|timer|timeout|expir|length|len|input|field|screen|enabled|required|hint|label|title|error|count|attempts?))|token(?-i:(?![a-z]))(?!_?(expir|refresh(_?(at|time|date))?|count|type|length|len|version|ttl|time|date|received|sent|exists|valid|enabled|hint|label|title|error|prefix|header|kind|format))|secret(_?key)?(?-i:(?![a-z]))(?!_?(question|answer|hint|mode|label|title))|cv[vc](_?code)?(?-i:(?![a-z]))|card_?(no|num|number)(?-i:(?![a-z]))|(account|acct)_?(no|num|number)(?-i:(?![a-z]))|session_?(id|token|key)(?-i:(?![a-z]))|credential|private_?key|주민(등록)?번호|계좌번호|비밀번호|카드번호)[^"]*"', desc: DataStore 민감 키 정의, flags: i}
+            - {regex: '(openFileOutput|FileOutputStream|FileWriter|RandomAccessFile|writeText|writeBytes)\s*\([^)\n]*((\b|_|(?-i:[a-z](?=[A-Z])))pass(word|wd|phrase|code)?(?-i:(?![a-z]))(?!_?(hint|hash|hashed|len|length|rule|policy|changed|reset|visible|field|label|title|error|retry|attempts?|count|min|max|strength|required|enabled|set|expired?|expiry|type|version|salt|confirm|match|mask|toggle|show|hide|input|placeholder|prompt))|pwd(?-i:(?![a-z]))(?!_?(hint|hash|len|length|changed|reset|error|field|label|title))|(\b|_|(?-i:[a-z](?=[A-Z])))pw(?-i:(?![a-z]))(?!_?(hint|hash|len|length|changed|reset|error|field|label|title))|(\b|_|(?-i:[a-z](?=[A-Z])))pin(_?code)?(?-i:(?![a-z]))(?!_?(enabled|set|length|len|hash|attempts?|retry|retries|count|required|lock|locked|timeout|error|hint|label|title|visible|mismatch|entry|input|screen|view|mode|type|changed|reset|verified|failed|max|min|policy))|otp(_?code)?(?-i:(?![a-z]))(?!_?(sent|resend|timer|timeout|expir|length|len|input|field|screen|enabled|required|hint|label|title|error|count|attempts?))|token(?-i:(?![a-z]))(?!_?(expir|refresh(_?(at|time|date))?|count|type|length|len|version|ttl|time|date|received|sent|exists|valid|enabled|hint|label|title|error|prefix|header|kind|format))|secret(_?key)?(?-i:(?![a-z]))(?!_?(question|answer|hint|mode|label|title))|cv[vc](_?code)?(?-i:(?![a-z]))|card_?(no|num|number)(?-i:(?![a-z]))|(account|acct)_?(no|num|number)(?-i:(?![a-z]))|session_?(id|token|key)(?-i:(?![a-z]))|credential|private_?key|주민(등록)?번호|계좌번호|비밀번호|카드번호)', desc: 내부 파일 민감 데이터 기록, flags: i}
+            - {regex: '(CREATE\s+TABLE[^;\n]*|ContentValues[^;\n]*put\s*\(\s*"[^"]*|[A-Za-z_]*[Vv]alues\.put\s*\(\s*"[^"]*|@ColumnInfo\([^)]*name\s*=\s*"[^"]*|SQLiteDatabase[^;\n]*)((\b|_|(?-i:[a-z](?=[A-Z])))pass(word|wd|phrase|code)?(?-i:(?![a-z]))(?!_?(hint|hash|hashed|len|length|rule|policy|changed|reset|visible|field|label|title|error|retry|attempts?|count|min|max|strength|required|enabled|set|expired?|expiry|type|version|salt|confirm|match|mask|toggle|show|hide|input|placeholder|prompt))|pwd(?-i:(?![a-z]))(?!_?(hint|hash|len|length|changed|reset|error|field|label|title))|(\b|_|(?-i:[a-z](?=[A-Z])))pw(?-i:(?![a-z]))(?!_?(hint|hash|len|length|changed|reset|error|field|label|title))|(\b|_|(?-i:[a-z](?=[A-Z])))pin(_?code)?(?-i:(?![a-z]))(?!_?(enabled|set|length|len|hash|attempts?|retry|retries|count|required|lock|locked|timeout|error|hint|label|title|visible|mismatch|entry|input|screen|view|mode|type|changed|reset|verified|failed|max|min|policy))|otp(_?code)?(?-i:(?![a-z]))(?!_?(sent|resend|timer|timeout|expir|length|len|input|field|screen|enabled|required|hint|label|title|error|count|attempts?))|token(?-i:(?![a-z]))(?!_?(expir|refresh(_?(at|time|date))?|count|type|length|len|version|ttl|time|date|received|sent|exists|valid|enabled|hint|label|title|error|prefix|header|kind|format))|secret(_?key)?(?-i:(?![a-z]))(?!_?(question|answer|hint|mode|label|title))|cv[vc](_?code)?(?-i:(?![a-z]))|card_?(no|num|number)(?-i:(?![a-z]))|(account|acct)_?(no|num|number)(?-i:(?![a-z]))|session_?(id|token|key)(?-i:(?![a-z]))|credential|private_?key|주민(등록)?번호|계좌번호|비밀번호|카드번호)', desc: SQLite/Room 민감 컬럼 저장, flags: i}
+            - {regex: 'Defaults[^\n]*(set[A-Za-z]*\(|setObject:|setValue:|setBool:|setInteger:)[^\n]*forKey:\s*@?"[^"]*((\b|_|(?-i:[a-z](?=[A-Z])))pass(word|wd|phrase|code)?(?-i:(?![a-z]))(?!_?(hint|hash|hashed|len|length|rule|policy|changed|reset|visible|field|label|title|error|retry|attempts?|count|min|max|strength|required|enabled|set|expired?|expiry|type|version|salt|confirm|match|mask|toggle|show|hide|input|placeholder|prompt))|pwd(?-i:(?![a-z]))(?!_?(hint|hash|len|length|changed|reset|error|field|label|title))|(\b|_|(?-i:[a-z](?=[A-Z])))pw(?-i:(?![a-z]))(?!_?(hint|hash|len|length|changed|reset|error|field|label|title))|(\b|_|(?-i:[a-z](?=[A-Z])))pin(_?code)?(?-i:(?![a-z]))(?!_?(enabled|set|length|len|hash|attempts?|retry|retries|count|required|lock|locked|timeout|error|hint|label|title|visible|mismatch|entry|input|screen|view|mode|type|changed|reset|verified|failed|max|min|policy))|otp(_?code)?(?-i:(?![a-z]))(?!_?(sent|resend|timer|timeout|expir|length|len|input|field|screen|enabled|required|hint|label|title|error|count|attempts?))|token(?-i:(?![a-z]))(?!_?(expir|refresh(_?(at|time|date))?|count|type|length|len|version|ttl|time|date|received|sent|exists|valid|enabled|hint|label|title|error|prefix|header|kind|format))|secret(_?key)?(?-i:(?![a-z]))(?!_?(question|answer|hint|mode|label|title))|cv[vc](_?code)?(?-i:(?![a-z]))|card_?(no|num|number)(?-i:(?![a-z]))|(account|acct)_?(no|num|number)(?-i:(?![a-z]))|session_?(id|token|key)(?-i:(?![a-z]))|credential|private_?key|주민(등록)?번호|계좌번호|비밀번호|카드번호)[^"]*"', desc: UserDefaults 민감 키 저장, flags: i}
+            - {regex: '(NSKeyedArchiver|archivedData|\.write\(to|writeToFile|writeToURL|createFile\(atPath)[^\n]*((\b|_|(?-i:[a-z](?=[A-Z])))pass(word|wd|phrase|code)?(?-i:(?![a-z]))(?!_?(hint|hash|hashed|len|length|rule|policy|changed|reset|visible|field|label|title|error|retry|attempts?|count|min|max|strength|required|enabled|set|expired?|expiry|type|version|salt|confirm|match|mask|toggle|show|hide|input|placeholder|prompt))|pwd(?-i:(?![a-z]))(?!_?(hint|hash|len|length|changed|reset|error|field|label|title))|(\b|_|(?-i:[a-z](?=[A-Z])))pw(?-i:(?![a-z]))(?!_?(hint|hash|len|length|changed|reset|error|field|label|title))|(\b|_|(?-i:[a-z](?=[A-Z])))pin(_?code)?(?-i:(?![a-z]))(?!_?(enabled|set|length|len|hash|attempts?|retry|retries|count|required|lock|locked|timeout|error|hint|label|title|visible|mismatch|entry|input|screen|view|mode|type|changed|reset|verified|failed|max|min|policy))|otp(_?code)?(?-i:(?![a-z]))(?!_?(sent|resend|timer|timeout|expir|length|len|input|field|screen|enabled|required|hint|label|title|error|count|attempts?))|token(?-i:(?![a-z]))(?!_?(expir|refresh(_?(at|time|date))?|count|type|length|len|version|ttl|time|date|received|sent|exists|valid|enabled|hint|label|title|error|prefix|header|kind|format))|secret(_?key)?(?-i:(?![a-z]))(?!_?(question|answer|hint|mode|label|title))|cv[vc](_?code)?(?-i:(?![a-z]))|card_?(no|num|number)(?-i:(?![a-z]))|(account|acct)_?(no|num|number)(?-i:(?![a-z]))|session_?(id|token|key)(?-i:(?![a-z]))|credential|private_?key|주민(등록)?번호|계좌번호|비밀번호|카드번호)', desc: iOS 파일 아카이브 민감 데이터 기록, flags: i}
+      - name: adb.prefs_plaintext
+        interval: 60
+      - name: adb.sqlite_scan
+        interval: 120
+        timeout: 300   # DB 최대 10개 x (본문 + WAL) 을 기기 측 head -c 로 읽음 (파일당 read_data_file 상한 120초) → 기본 120초로는 부족
+        params:
+          # 기본값(true)과 같지만 명시: 체크포인트 전의 최근 기록(로그인 직후 토큰 등)은 <db>-wal 프레임에만 있으므로 본문과 함께 스캔
+          include_wal: true
+      - name: ios.binary_strings
+        params:
+          mode: match_is_review
+          fail_summary: 비암호화 저장 API 참조 → 저장되는 데이터의 민감 여부 확인
+          pass_summary: 비암호화 저장 API 참조 없음 → 저장 경로는 동적 점검으로 확인
+          patterns:
+            - {regex: 'NSUserDefaults|standardUserDefaults', desc: NSUserDefaults 참조}
+            - {regex: 'NSKeyedArchiver|archivedDataWithRootObject|writeToFile:atomically:|writeToURL:', desc: 파일 아카이브 저장 API 참조}
+            - {regex: 'NSPersistentContainer|NSManagedObjectContext|RLMRealm|RealmSwift|sqlite3_open', desc: CoreData/Realm/SQLite 저장 API 참조}
+            - {regex: 'NSHTTPCookieStorage|WKWebsiteDataStore', desc: 쿠키/WebView 데이터 저장 API 참조}
+      - name: hook.observe
+        interval: 20
+        timeout: 30
+        params:
+          scripts: [storage_writes_android, storage_writes_ios, keychain_access_ios]
+          fail_tags: [plaintext-sensitive]
+          review_tags: [plaintext, prefs-write, userdefaults, file-write, sqlite-write, coredata, realm, keychain]
+          absent_status: pass
+          summary_fail: "SharedPreferences·파일·UserDefaults 기록 API 에 민감 키·값 평문 전달 {k}건(선행 암호화 연산 없음; {apis}) → 기기 접근 시 자격증명·개인정보 직접 노출"
+          summary_review: "저장 API 호출 {n}건 관측(민감 패턴 미일치 또는 암호화 선행 추정) → 기록 값·파일의 민감성 수동 확인(0302 스냅샷 비교 병행)"
+          absent_summary: "세션 중 민감 패턴 저장 호출 미관측(세션 {s}초) → 평문 저장 흔적 없음, 수행한 기능 범위 확인"
+    refs: [https://mas.owasp.org/MASWE/MASVS-STORAGE/MASWE-0001/]
+
+  - id: STORAGE-02
+    group: STORAGE
+    title: iOS Data Protection 클래스 미적용 파일 저장
+    masvs: MASVS-STORAGE-1
+    maswe: [MASWE-0001]
+    mastg: [MASTG-TEST-0299]
+    mtop10: [M9]
+    covers: [IOS-02]
+    platform: [ios]
+    severity: medium
+    method: hybrid
+    tags: [ios-storage, data-protection]
+    description: >
+      민감 파일에 NSFileProtectionComplete 또는 NSFileProtectionCompleteUnlessOpen 보호 클래스를 적용하지 않고
+      NSFileProtectionNone 이나 기본값(CompleteUntilFirstUserAuthentication) 으로 저장하는 약점 (MASWE-0001 의 iOS 파일 보호 부분).
+      보호 클래스가 느슨하면 기기 잠금 상태에서도 파일 키가 메모리에 남아 물리 접근·탈옥 환경에서 파일 복호화가 가능함.
+      점검 범위는 entitlements 의 기본 보호 클래스(com.apple.developer.default-data-protection), 파일 기록 API 의 보호 옵션,
+      샌드박스 내 민감 파일의 실제 NSFileProtectionKey 값.
+    howto: |
+      [iOS] MASTG-TEST-0299: `codesign -d --entitlements :- <App>.app` 으로 com.apple.developer.default-data-protection 값을 확인(미설정 시 기본 CompleteUntilFirstUserAuthentication). 소스·바이너리에서 FileManager createFile attributes 의 .protectionKey, Data.write(to:options:) 의 .completeFileProtection, NSFileProtectionNone 참조를 확인. 탈옥 기기에서 민감 기능 수행 후 Documents, Library/Application Support 내 민감 파일의 NSFileProtectionKey 를 MASTG 의 FileDP 도구로 일괄 조회하거나 hook.observe(file_protection_ios) 증적의 파일별 보호 클래스와 대조. 기기 잠금 후 접근 가능 여부를 ssh 로 실증(`cat` 성공 여부). Keychain 접근성 클래스는 STORAGE-05 에서 확인.
+      [자동] hook.observe(file_protection_ios) 가 앱이 기록하는 파일의 보호 클래스(createFile attributes, Data.write options, setAttributes 의 NSFileProtectionKey)를 30초 주기로 수집해 NSFileProtectionNone 은 취약, CompleteUntilFirstUserAuthentication 기본값은 확인필요, 전부 Complete/CompleteUnlessOpen 이면 양호로 1차 판정. 잔여 수동 단계: 민감 파일 여부 확정(토큰·개인정보 저장 경로), 기본 보호 클래스 entitlement 와 대조, 증적의 파일 경로를 실제 속성(attributesOfItemAtPath)과 비교.
+    checks:
+      - name: ios.entitlements
+        params:
+          check: data-protection
+      - name: ios.binary_strings
+        params:
+          mode: match_is_fail
+          fail_summary: NSFileProtectionNone 보호 클래스 참조 → 잠금 상태에서도 파일 평문 접근 가능
+          pass_summary: NSFileProtectionNone 참조 없음 → 민감 파일의 실제 보호 클래스는 기기에서 확인
+          patterns:
+            - {regex: 'NSFileProtectionNone|NSDataWritingFileProtectionNone', desc: NSFileProtectionNone 보호 클래스 참조}
+      - name: source.grep
+        params:
+          mode: match_is_fail
+          fail_summary: 파일 보호 클래스 None 지정 코드 → 잠금 상태에서도 파일 평문 접근 가능
+          pass_summary: 파일 보호 클래스 None 지정 코드 없음 → 기본 보호 클래스와 민감 파일 적용 여부 확인
+          exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, conscrypt, bouncycastle, spongycastle, google, apache, squareup, facebook, tink, Pods, Carthage, SourcePackages]
+          exclude_prefixes: [kotlin, kotlinx, sources/kotlin, sources/kotlinx]
+          patterns:
+            - {regex: 'NSFileProtectionNone|NSDataWritingFileProtectionNone|FileProtectionType\.none\b|\.noFileProtection\b|protectionKey\s*:\s*\.none\b', desc: 파일 보호 클래스 None 지정}
+      - name: hook.observe
+        interval: 30
+        timeout: 30
+        params:
+          scripts: [file_protection_ios]
+          fail_tags: [protection-none]
+          review_tags: [until-first-auth]
+          pass_tags: [complete, complete-unless-open]
+          summary_fail: "앱 기록 파일 {k}건이 NSFileProtectionNone 으로 저장 → 기기 잠금 상태에서도 파일 복호화 가능"
+          summary_review: "기록 파일 보호 클래스 수집(CompleteUntilFirstUserAuthentication 기본값 {k}건) → 민감 파일 여부 확정 후 Complete/CompleteUnlessOpen 적용 판단"
+          summary_pass: "기록 파일 전부 Complete/CompleteUnlessOpen → 잠금 상태 보호 적용"
+    refs: [https://mas.owasp.org/MASWE/MASVS-STORAGE/MASWE-0001/]
+
+  - id: STORAGE-03
+    group: STORAGE
+    title: 외부·공유 저장소 민감 데이터 비암호화 저장
+    masvs: MASVS-STORAGE-1
+    maswe: [MASWE-0002]
+    mastg: [MASTG-TEST-0200, MASTG-TEST-0201, MASTG-TEST-0202, MASTG-TEST-0303]
+    mtop10: [M9]
+    covers: [COMMON-02]
+    platform: [android, ios]
+    severity: high
+    method: hybrid
+    tags: [android-storage, ios-storage, external-storage]
+    description: >
+      앱이 외부 저장소(/sdcard, 공용 미디어 컬렉션, Downloads) 또는 다른 앱과 공유되는 위치(App Group, iCloud 컨테이너) 에
+      민감 데이터를 암호화 없이 저장하는 약점 (MASWE-0002). 공유 저장소는 다른 앱이 사용자 상호작용 없이 읽을 수 있어 평문 저장 시
+      즉시 유출 가능. 점검 범위는 외부 저장소 API·권한 사용과 실제 기록되는 파일 내용, iOS App Group/iCloud 컨테이너에 두는 데이터의 민감성.
+    howto: |
+      [Android] MASTG-TEST-0200: 민감 기능 수행 후 `adb shell ls -lR /sdcard/Android/data/<pkg> /sdcard/Download /sdcard/Documents` 와 `find /sdcard -newer <기준파일>` 로 앱이 기록한 파일을 찾아 내용 확인. MASTG-TEST-0201: 외부 저장소 경로 API 와 파일 기록 호출은 hook.observe(external_storage_android) 증적(경로·API·백트레이스)으로 확인. MASTG-TEST-0202: AndroidManifest.xml 의 WRITE_EXTERNAL_STORAGE, MANAGE_EXTERNAL_STORAGE, requestLegacyExternalStorage 와 jadx 소스의 getExternalFilesDir, MediaStore 사용 위치 확인. 다른 앱 권한으로 읽히는지 `adb shell ls -l` 의 소유자·권한으로 확인.
+      [iOS] MASTG-TEST-0303: 바이너리·소스에서 containerURL(forSecurityApplicationGroupIdentifier:), UserDefaults(suiteName:), NSUbiquitousKeyValueStore, url(forUbiquityContainerIdentifier:) 참조를 찾고 entitlements 의 com.apple.security.application-groups, com.apple.developer.icloud-container-identifiers 확인. 탈옥 기기에서 /private/var/mobile/Containers/Shared/AppGroup/<UUID>/ 내용을 열람하고 Extension 과 공유되는 데이터의 민감성 판단(App Group 기록은 STORAGE-01 의 storage_writes_ios 증적 appgroup 태그로 보조 확인).
+      [자동] hook.observe(external_storage_android) 가 getExternalStorageDirectory·getExternalFilesDir·MediaStore 삽입과 /sdcard 경로 파일 기록을 30초 주기로 집계해 민감 패턴 포함 쓰기(external-sensitive)는 취약, 그 밖의 외부 저장소 기록(external·shared)은 확인필요, 세션 120초 이상 미관측은 양호로 1차 판정. iOS 는 스크립트 미제공으로 수동 점검. 잔여 수동 단계: 증적 경로의 파일을 `adb pull` 로 받아 내용·암호화 여부 확인(MASTG-TEST-0200).
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_review
+          fail_summary: 외부·공유 저장소 API 사용 흔적 → 기록되는 데이터의 민감 여부 확인
+          pass_summary: 외부·공유 저장소 API 사용 흔적 없음 → 런타임 파일 기록 위치는 동적 점검으로 확인
+          exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, conscrypt, bouncycastle, spongycastle, google, apache, squareup, facebook, tink, Pods, Carthage, SourcePackages]
+          exclude_prefixes: [kotlin, kotlinx, sources/kotlin, sources/kotlinx]
+          patterns:
+            - {regex: 'getExternalStorageDirectory|getExternalStoragePublicDirectory|getExternalFilesDirs?\(|getExternalCacheDirs?\(|getExternalMediaDirs', desc: 외부 저장소 경로 API}
+            - {regex: '(WRITE|READ|MANAGE)_EXTERNAL_STORAGE', desc: 외부 저장소 권한}
+            - {regex: 'requestLegacyExternalStorage\s*=\s*"true"|preserveLegacyExternalStorage', desc: 레거시 외부 저장소 접근 허용}
+            - {regex: 'MediaStore\.(Files|Downloads|Images|Video|Audio)\.[A-Za-z]*(getContentUri|EXTERNAL_CONTENT_URI)|contentResolver\.insert\(\s*MediaStore', desc: MediaStore 공용 컬렉션 기록}
+            - {regex: '"/sdcard/|"/storage/emulated/|"/mnt/sdcard', desc: 외부 저장소 경로 하드코딩}
+            - {regex: 'containerURL\(forSecurityApplicationGroupIdentifier|containerURLForSecurityApplicationGroupIdentifier|UserDefaults\(suiteName:|initWithSuiteName:', desc: App Group 공유 컨테이너 API}
+            - {regex: 'NSUbiquitousKeyValueStore|forUbiquityContainerIdentifier|URLForUbiquityContainerIdentifier|NSPersistentCloudKitContainer', desc: iCloud 컨테이너/키-값 저장소 API}
+            - {regex: 'com\.apple\.security\.application-groups|com\.apple\.developer\.icloud-container-identifiers|com\.apple\.developer\.ubiquity-kvstore-identifier', desc: 공유 컨테이너 entitlement}
+      - name: adb.file_permissions
+        interval: 120
+        timeout: 180   # 데이터 디렉터리 find(run_in_data_dir 40초) + 외부 저장소 경로별 ls (경로당 20초) 순차 실행
+      - name: ios.binary_strings
+        params:
+          mode: match_is_review
+          fail_summary: 공유 컨테이너·iCloud 저장 API 참조 → 공유되는 데이터의 민감 여부 확인
+          pass_summary: 공유 컨테이너·iCloud 저장 API 참조 없음 → 공유 저장소 미사용 추정, entitlements 로 확정
+          patterns:
+            - {regex: 'containerURLForSecurityApplicationGroupIdentifier|initWithSuiteName:|suiteName', desc: App Group 공유 컨테이너 API 참조}
+            - {regex: 'NSUbiquitousKeyValueStore|URLForUbiquityContainerIdentifier|NSPersistentCloudKitContainer', desc: iCloud 저장 API 참조}
+            - {regex: '\bgroup\.[A-Za-z0-9]+(\.[A-Za-z0-9\-]+)+', desc: App Group 식별자 문자열}
+      - name: hook.observe
+        interval: 30
+        timeout: 30
+        params:
+          scripts: [external_storage_android]
+          fail_tags: [external-sensitive]
+          review_tags: [external, shared]
+          absent_status: pass
+          summary_fail: "외부 저장소 기록 중 민감 패턴 포함 쓰기 {k}건 → 다른 앱이 사용자 상호작용 없이 열람 가능"
+          summary_review: "외부 저장소 파일 기록 {n}건(경로·API·백트레이스) → 파일 내용의 민감성·암호화 여부 수동 확인"
+          absent_summary: "외부 저장소 API 호출 미관측(세션 {s}초) → 외부 저장소 미사용 추정"
+    refs: [https://mas.owasp.org/MASWE/MASVS-STORAGE/MASWE-0002/]
+
+  - id: STORAGE-04
+    group: STORAGE
+    title: Android Keystore 외부 암호 키 저장
+    masvs: MASVS-STORAGE-1
+    maswe: [MASWE-0003]
+    mastg: [MASTG-TEST-0212]
+    mtop10: [M9, M10]
+    covers: [AND-03]
+    platform: [android]
+    severity: high
+    method: hybrid
+    tags: [android-keystore, crypto-key]
+    description: >
+      데이터 암호화·서명에 쓰는 키를 Android Keystore 가 아닌 소스 코드, assets, SharedPreferences, 내부 파일 등에 보관하는 약점 (MASWE-0003).
+      패키지나 샌드박스에서 키가 복구되면 암호화된 저장 데이터와 통신 보호가 무력화됨.
+      점검 범위는 하드코딩 키·IV, 파일 기반 키 저장소(BKS/PKCS12) 와 그 비밀번호, Keystore 사용 시 키 접근 제한
+      (setUserAuthenticationRequired, StrongBox, setUnlockedDeviceRequired) 적용 여부.
+    howto: |
+      [Android] MASTG-TEST-0212: jadx 소스에서 SecretKeySpec/IvParameterSpec 에 전달되는 리터럴·상수, Base64/hex 문자열 상수, `KeyStore.getInstance("BKS")`/`"PKCS12"` 와 load() 비밀번호를 확인. `KeyStore.getInstance("AndroidKeyStore")`, KeyGenParameterSpec.Builder 사용 여부와 setUserAuthenticationRequired(true), setIsStrongBoxBacked(true), setUnlockedDeviceRequired(true) 적용 여부 확인. 런타임: SecretKeySpec 생성자와 Cipher.init 호출은 hook.observe(crypto_params_android) 증적(raw-key: 코드 상수 추정 키, keystore-param: AndroidKeyStore 파라미터)으로 키 바이트의 출처(코드 상수, 파일, 서버 수신, Keystore) 추적. 추출한 앱 데이터(shared_prefs, files, databases) 에서 키/IV 로 추정되는 Base64·hex 값 존재 여부 확인. EncryptedSharedPreferences/EncryptedFile 사용 시 MasterKey 가 AndroidKeyStore 에 생성되는지 확인. `adb shell dumpsys keystore`(지원 버전) 또는 Keystore 별칭 조회로 앱 키 존재 여부 확인.
+      [자동] hook.observe(crypto_params_android) 는 증적 전용(evidence_only): SecretKeySpec 생성과 AndroidKeyStore 파라미터 관측을 30초 주기로 수집해 확인필요로만 기록. MASTG 동적 테스트 없음, 런타임 증적은 참고용 (판정은 정적 점검·수동 확인).
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_fail
+          fail_summary: Keystore 외부 키 보관 흔적 → 패키지·샌드박스에서 키 복구 시 암호화 무력화
+          pass_summary: 하드코딩 키·키 평문 저장 패턴 없음 → AndroidKeyStore 사용과 키 접근 제한은 수동 확인
+          exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, conscrypt, bouncycastle, spongycastle, google, apache, squareup, facebook, tink, Pods, Carthage, SourcePackages]
+          exclude_prefixes: [kotlin, kotlinx, sources/kotlin, sources/kotlinx]
+          patterns:
+            - {regex: 'SecretKeySpec\(\s*"[^"]+"\.(getBytes|toByteArray)|SecretKeySpec\(\s*new\s+byte\[\]\s*\{|SecretKeySpec\(\s*byteArrayOf\(|IvParameterSpec\(\s*"[^"]+"\.(getBytes|toByteArray)|IvParameterSpec\(\s*new\s+byte\[\]\s*\{|IvParameterSpec\(\s*byteArrayOf\(', desc: 리터럴 키/IV 로 SecretKeySpec/IvParameterSpec 생성}
+            - {regex: '\b(AES|DES|HMAC|ENC|ENCRYPTION|SECRET|PRIVATE|CIPHER|MASTER)[_A-Za-z]*(KEY|IV)\s*(:\s*String\s*)?=\s*"[A-Za-z0-9+/=_\-]{8,}"', desc: 키/IV 문자열 상수, flags: i}
+            - {regex: '-----BEGIN (RSA |EC |DSA |ENCRYPTED )?PRIVATE KEY-----', desc: PEM 개인키 블록}
+            - {regex: 'KeyStore\.getInstance\(\s*"(BKS|PKCS12|JKS|JCEKS|UBER)"\s*\)', desc: 파일 기반 키 저장소 사용}
+            - {regex: 'putString\(\s*"[^"]*(aes|rsa|enc|cipher|secret|private|master|hmac)[_a-z]*(key|iv)[^"]*"', desc: SharedPreferences 에 키 자료 저장, flags: i}
+            - {regex: '"[^"]*\.(jks|bks|p12|pfx|keystore)"', desc: 번들 내 키 저장소 파일 참조}
+            - {regex: '"[A-Za-z0-9+/=]{16,}"\.(getBytes|toByteArray)\(|Base64\.decode\(\s*"[A-Za-z0-9+/=]{16,}"', desc: 고정 문자열의 바이트 변환 (키 추정)}
+      - name: hook.observe
+        interval: 30
+        timeout: 30
+        params:
+          scripts: [crypto_params_android]
+          review_tags: [raw-key, keystore-param]
+          evidence_only: true
+          summary_review: "SecretKeySpec 생성 {k}건(코드 상수 추정) · AndroidKeyStore 파라미터 {n}건 → 키 보관 위치 수동 확인 (MASTG 동적 테스트 없음, 런타임 증적은 참고용)"
+    refs: [https://mas.owasp.org/MASWE/MASVS-STORAGE/MASWE-0003/]
+
+  - id: STORAGE-05
+    group: STORAGE
+    title: Keychain 외부 키 저장 및 접근성 클래스 설정 미흡
+    masvs: MASVS-STORAGE-1
+    maswe: [MASWE-0003]
+    mastg: [MASTG-TEST-0213, MASTG-TEST-0214]
+    mtop10: [M9, M10]
+    covers: [IOS-01]
+    platform: [ios]
+    severity: high
+    method: hybrid
+    tags: [ios-keychain, crypto-key]
+    description: >
+      암호 키를 Keychain 이나 Secure Enclave 대신 소스 코드, 번들 파일, UserDefaults, 샌드박스 파일에 보관하거나 Keychain 항목에
+      kSecAttrAccessibleAlways 등 느슨한 접근성 클래스를 적용하는 약점 (MASWE-0003). 번들에서 복구된 키는 저장 데이터 암호화를 무력화하고,
+      ThisDeviceOnly 가 아닌 접근성 클래스는 백업을 통해 Keychain 항목이 다른 기기로 이전될 수 있음.
+      점검 범위는 하드코딩 키, 번들 내 키 파일, SecItemAdd 의 kSecAttrAccessible 값, kSecAttrSynchronizable 과 SecAccessControl 설정.
+    howto: |
+      [iOS] MASTG-TEST-0213: 소스·바이너리에서 CCCrypt, SecKeyCreateWithData, SymmetricKey(data:) 에 전달되는 리터럴 키와 hex/Base64 상수를 확인 (`strings`, `otool -s __TEXT __cstring`, rabin2 -zz, Hopper/Ghidra 교차 참조). MASTG-TEST-0214: .app 번들에서 `find . -name "*.pem" -o -name "*.p12" -o -name "*.der" -o -name "*.key"` 로 키 파일을 찾고 Info.plist, 설정 plist, Core Data 모델, .strings 파일에 키 값이 없는지 확인. Keychain: objection `ios keychain dump` 로 항목별 Accessible 속성과 Synchronizable 여부를 확인하고 SecItemAdd/SecItemUpdate 의 kSecAttrAccessible, kSecAttrSynchronizable, kSecAttrAccessControl 인자는 hook.observe(keychain_access_ios) 증적으로 추적. 민감 키는 kSecAttrAccessibleWhenUnlockedThisDeviceOnly 또는 kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly 와 SecAccessControl(biometryCurrentSet) 적용 여부, Secure Enclave(kSecAttrTokenIDSecureEnclave) 사용 여부 확인. 암호화된 App Store IPA 는 탈옥 기기에서 frida-ios-dump 로 복호화 후 분석.
+      [자동] hook.observe(keychain_access_ios) 가 SecItemAdd/SecItemUpdate 의 접근성 클래스·동기화·접근 제어 인자를 30초 주기로 집계해 kSecAttrAccessibleAlways 계열(always)은 취약, ThisDeviceOnly 미적용(not-this-device-only, 접근성 클래스를 지정하지 않은 SecItemAdd 의 기본값 WhenUnlocked, ThisDeviceOnly 가 아닌 SecAccessControlCreateWithFlags 보호 클래스 포함) 또는 kSecAttrSynchronizable=true 는 확인필요, 기록 항목이 전부 ThisDeviceOnly 이면 양호로 1차 판정. 접근성 속성이 없는 조회·삭제(SecItemCopyMatching/SecItemDelete)와 ThisDeviceOnly 보호 클래스의 접근 제어 객체 생성은 판정에서 제외(other_status: ignore)하고, 판정 대상 기록이 없으면 확인필요. 잔여 수동 단계: 항목별 ThisDeviceOnly 필요성과 iCloud 동기화 허용 여부 판단, 번들 내 키 파일·리터럴 키 확인(MASTG-TEST-0213/0214).
+    checks:
+      - name: ios.binary_strings
+        params:
+          mode: match_is_review
+          fail_summary: 느슨한 Keychain 접근성 클래스 또는 키 자료 참조 → 키 보관 위치와 접근성 설정 확인
+          pass_summary: 느슨한 접근성 클래스·키 자료 참조 없음 → SecItemAdd 사용과 ThisDeviceOnly 적용은 수동 확인
+          patterns:
+            - {regex: 'kSecAttrAccessibleAlways', desc: kSecAttrAccessibleAlways 접근성 클래스 (deprecated)}
+            - {regex: 'kSecAttrAccessibleAfterFirstUnlock\b|kSecAttrAccessibleWhenUnlocked\b', desc: ThisDeviceOnly 미적용 접근성 클래스}
+            - {regex: 'kSecAttrSynchronizable', desc: iCloud Keychain 동기화 속성 참조}
+            - {regex: '-----BEGIN (RSA |EC |ENCRYPTED )?PRIVATE KEY-----', desc: PEM 개인키 블록}
+            - {regex: '\.(p12|pfx|pem|key)\b', desc: 키 파일 확장자 문자열}
+      - name: source.grep
+        params:
+          mode: match_is_review
+          fail_summary: 느슨한 Keychain 접근성 클래스 또는 키 자료 코드 → 키 보관 위치와 접근성 설정 확인
+          pass_summary: 느슨한 접근성 클래스·키 자료 코드 없음 → SecItemAdd 사용과 ThisDeviceOnly 적용은 수동 확인
+          exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, conscrypt, bouncycastle, spongycastle, google, apache, squareup, facebook, tink, Pods, Carthage, SourcePackages]
+          exclude_prefixes: [kotlin, kotlinx, sources/kotlin, sources/kotlinx]
+          patterns:
+            - {regex: 'kSecAttrAccessibleAlways|[Aa]ccessibility\s*[:(]\s*\.always', desc: kSecAttrAccessibleAlways 접근성 클래스 (deprecated)}
+            - {regex: 'kSecAttrAccessibleAfterFirstUnlock\b|kSecAttrAccessibleWhenUnlocked\b|[Aa]ccessibility\s*[:(]\s*\.(afterFirstUnlock|whenUnlocked)\b', desc: ThisDeviceOnly 미적용 접근성 클래스}
+            - {regex: 'kSecAttrSynchronizable[^\n]*(true|kCFBooleanTrue|YES)', desc: iCloud Keychain 동기화 활성}
+            - {regex: '(SymmetricKey\(data:|SecKeyCreateWithData\(|CCCrypt\()[^;]*"[A-Za-z0-9+/=]{16,}"', desc: 리터럴 키로 암호 객체 생성}
+            - {regex: '\b(AES|DES|HMAC|ENC|ENCRYPTION|SECRET|PRIVATE|CIPHER|MASTER)[_A-Za-z]*(KEY|IV)\s*(:\s*String\s*)?=\s*@?"[A-Za-z0-9+/=_\-]{8,}"', desc: 키/IV 문자열 상수, flags: i}
+            - {regex: '-----BEGIN (RSA |EC |ENCRYPTED )?PRIVATE KEY-----', desc: PEM 개인키 블록}
+            - {regex: 'Defaults[^\n]*forKey:\s*@?"[^"]*(aes|rsa|enc|cipher|secret|private|master|hmac)[_a-z]*(key|iv)[^"]*"', desc: UserDefaults 에 키 자료 저장, flags: i}
+            - {regex: '"[^"]*\.(p12|pfx|pem|der|key)"', desc: 번들 내 키 파일 참조}
+      - name: hook.observe
+        interval: 30
+        timeout: 30
+        params:
+          scripts: [keychain_access_ios]
+          fail_tags: [always]
+          patterns:
+            - {regex: '^SecItemAdd\b.*\baccessible=default\b.*\baccessControl=false\b', desc: 접근성 클래스 미지정 SecItemAdd (기본값 kSecAttrAccessibleWhenUnlocked)}
+            - {regex: '^SecAccessControlCreateWithFlags protection=(WhenUnlocked|AfterFirstUnlock|Always)\s', desc: ThisDeviceOnly 미적용 접근 제어 객체 보호 클래스}
+          pattern_status: review
+          review_tags: [not-this-device-only, synchronizable]
+          pass_tags: [this-device-only]
+          other_status: ignore
+          summary_fail: "Keychain 항목 기록 시 kSecAttrAccessibleAlways/AlwaysThisDeviceOnly 지정 {k}건 → 잠금 상태에서도 항목 접근 가능"
+          summary_review: "ThisDeviceOnly 미적용 접근성 클래스(미지정 시 기본 WhenUnlocked, 접근 제어 객체 보호 클래스 포함) 또는 kSecAttrSynchronizable=true {k}건 → 백업·iCloud 를 통한 다른 기기 이전 가능성 확인"
+          summary_pass: "Keychain 기록 {k}건 전부 ThisDeviceOnly 접근성 클래스 → 백업·다른 기기 이전 차단"
+          absent_summary: "접근성 클래스 판정 대상 Keychain 기록 미관측(세션 {s}초, 조회·삭제 등 판정 제외 이벤트 {n}건) → Keychain 저장 기능 수행 후 재점검"
+    refs: [https://mas.owasp.org/MASWE/MASVS-STORAGE/MASWE-0003/]
+
+  - id: STORAGE-06
+    group: STORAGE
+    title: 앱 패키지 내 하드코딩 시크릿·자격증명
+    masvs: MASVS-STORAGE-1
+    maswe: [MASWE-0004]
+    mastg: []
+    mtop10: [M9, M1]
+    covers: [COMMON-01]
+    platform: [android, ios]
+    severity: high
+    method: hybrid
+    tags: [secrets, hardcoded]
+    description: >
+      API 키, 서버 비밀번호, 클라우드 자격증명, 서명 시크릿 등 민감 데이터를 APK/IPA 패키지(코드, 리소스, 설정 파일, 네이티브 라이브러리) 에
+      포함해 배포하는 약점 (MASWE-0004). 패키지를 내려받은 누구나 디컴파일·문자열 추출로 값을 복구할 수 있어 백엔드 무단 접근, 과금 발생,
+      계정 탈취로 이어짐. 점검 범위는 소스·리소스·assets·strings 파일과 실행 파일 문자열, 환경별 설정 파일(local.properties, .env 등) 잔존 여부.
+    howto: |
+      [공통] MASTG v2 테스트 미정의 약점으로 MASWE-0004 설명 기반 점검. 패키지를 추출해 시크릿 형식(AWS/Google/Firebase/Stripe/Slack 키, PEM 블록, Basic 인증 URL, JWT, 고엔트로피 문자열) 과 자격증명 변수명을 검색하고, 발견 값이 실제 유효한지(권한 범위, 회전 필요 여부) 서비스 담당자와 확인. 클라이언트에 필요한 공개 식별자인지, 서버 측에 두어야 할 비밀인지 구분해 판정.
+      [Android] `apktool d app.apk`, `jadx -d out app.apk` 후 res/values/strings.xml, assets/, BuildConfig, *.properties, raw 리소스와 네이티브 .so 의 `strings` 출력을 검색. google-services.json, local.properties, 서명 키스토어 잔존 여부 확인. R8 난독화와 무관하게 문자열 상수는 복구되므로 상수 분리 여부가 아닌 존재 여부로 판정.
+      [iOS] `unzip app.ipa` 후 Payload/*.app 의 Info.plist, *.plist, *.json, *.strings 와 실행 파일·Frameworks 의 `strings`, `otool -s __TEXT __cstring`, rabin2 -zz 출력을 검색. 암호화된 App Store IPA 는 탈옥 기기에서 frida-ios-dump 로 복호화 후 분석. Swift 문자열은 작은 리터럴이 인라인되므로 Hopper/Ghidra 의 문자열 검색을 병행.
+    checks:
+      - name: secrets.scan
+        params:
+          max_hits: 50
+      - name: source.grep
+        params:
+          mode: match_is_fail
+          fail_summary: 하드코딩 시크릿·자격증명 패턴 → 패키지 추출만으로 백엔드 자격증명 노출
+          pass_summary: 알려진 시크릿 형식·자격증명 리터럴 없음 → 엔트로피 기반 탐지 결과와 함께 수동 확인
+          max_hits: 60
+          exts: [".java", ".kt", ".smali", ".xml", ".js", ".ts", ".swift", ".m", ".h", ".plist", ".json", ".properties", ".gradle", ".kts", ".cfg", ".txt", ".html", ".c", ".cpp", ".yaml", ".yml", ".env", ".ini", ".conf", ".toml", ".strings", ".pbxproj", ".dart", ".cs"]
+          exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, conscrypt, bouncycastle, spongycastle, google, apache, squareup, facebook, tink, Pods, Carthage, SourcePackages]
+          exclude_prefixes: [kotlin, kotlinx, sources/kotlin, sources/kotlinx]
+          patterns:
+            - {regex: 'AKIA[0-9A-Z]{16}', desc: AWS Access Key ID}
+            - {regex: 'AIza[0-9A-Za-z\-_]{35}', desc: Google API 키}
+            - {regex: '-----BEGIN (RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----', desc: PEM 개인키 블록}
+            - {regex: '\b(sk|rk)_(live|test)_[0-9A-Za-z]{20,}', desc: Stripe 시크릿 키}
+            - {regex: 'xox[abprs]-[0-9A-Za-z\-]{10,}', desc: Slack 토큰}
+            - {regex: '\bgh[pousr]_[A-Za-z0-9]{36}', desc: GitHub 토큰}
+            - {regex: 'https?://[^\s/:@"]{1,64}:[^\s/:@"]{1,64}@[^\s"]+', desc: URL 내 Basic 인증 자격증명}
+            - {regex: 'eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}', desc: JWT 토큰 리터럴}
+            - {regex: '(api[_-]?key|apikey|secret[_-]?key|client[_-]?secret|access[_-]?token|auth[_-]?token|private[_-]?key)\s*(:\s*String\s*)?[:=]\s*@?"[A-Za-z0-9+/=_\-.]{12,}"', desc: 시크릿 변수에 리터럴 값 할당, flags: i}
+            - {regex: '^\s*(api[_-]?key|apikey|secret[_-]?key|client[_-]?secret|password|passwd|pwd|access[_-]?token|private[_-]?key)\s*[=:]\s*"?[A-Za-z0-9+/=_\-]{8,}"?\s*$', desc: 설정 파일 시크릿 항목, flags: i}
+            - {regex: '(password|passwd|pwd)\s*(:\s*String\s*)?=\s*@?"[^"\s]{6,}"', desc: 비밀번호 리터럴 할당, flags: i}
+            - {regex: '<string\s+name="[^"]*(api_?key|secret_?key|client_?secret|app_?secret|consumer_?secret|access_?token|auth_?token|private_?key)[^"]*">\s*[A-Za-z0-9+/=_\-]{16,}\s*</string>', desc: strings.xml 시크릿 리소스 (키 형태 값만), flags: i}
+            - {regex: 'buildConfigField\s*\(\s*"String"\s*,\s*"[A-Z_]*(KEY|SECRET|TOKEN|PASSWORD|PWD)[A-Z_]*"', desc: BuildConfig 시크릿 필드 정의}
+      - name: ios.binary_strings
+        params:
+          mode: match_is_fail
+          fail_summary: 실행 파일 문자열에 시크릿·자격증명 패턴 → 패키지 추출만으로 백엔드 자격증명 노출
+          pass_summary: 실행 파일 문자열에 알려진 시크릿 형식 없음 → 엔트로피 기반 탐지 결과와 함께 수동 확인
+          max_hits: 60
+          patterns:
+            - {regex: 'AKIA[0-9A-Z]{16}', desc: AWS Access Key ID}
+            - {regex: 'AIza[0-9A-Za-z\-_]{35}', desc: Google API 키}
+            - {regex: '-----BEGIN (RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----', desc: PEM 개인키 블록}
+            - {regex: '\b(sk|rk)_(live|test)_[0-9A-Za-z]{20,}', desc: Stripe 시크릿 키}
+            - {regex: 'xox[abprs]-[0-9A-Za-z\-]{10,}', desc: Slack 토큰}
+            - {regex: '\bgh[pousr]_[A-Za-z0-9]{36}', desc: GitHub 토큰}
+            - {regex: 'https?://[^\s/:@"]{1,64}:[^\s/:@"]{1,64}@[^\s"]+', desc: URL 내 Basic 인증 자격증명}
+            - {regex: 'eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}', desc: JWT 토큰 리터럴}
+            - {regex: '(api[_-]?key|apikey|secret[_-]?key|client[_-]?secret|access[_-]?token|private[_-]?key)\s*[=:]\s*[A-Za-z0-9+/=_\-]{12,}', desc: 시크릿 변수명과 값 문자열, flags: i}
+    refs: [https://mas.owasp.org/MASWE/MASVS-STORAGE/MASWE-0004/]
+
+  # ---------------------------------------------------------------- MASVS-STORAGE-2
+  - id: STORAGE-07
+    group: STORAGE
+    title: 로그·크래시 리포트 민감 데이터 기록
+    masvs: MASVS-STORAGE-2
+    maswe: [MASWE-0005]
+    mastg: [MASTG-TEST-0203, MASTG-TEST-0231, MASTG-TEST-0296, MASTG-TEST-0297]
+    mtop10: [M9]
+    covers: [COMMON-03]
+    platform: [android, ios]
+    severity: high
+    method: hybrid
+    tags: [logging, crash-report, monitoring]
+    description: >
+      비밀번호, 세션 토큰, 개인정보, 카드번호 등 민감 데이터를 시스템 로그(logcat, unified logging), 앱 자체 로그 파일, 크래시 리포트 SDK 에
+      기록하는 약점 (MASWE-0005). 로그는 같은 기기의 다른 프로세스, 연결된 개발 도구, 서드파티 수집 서버에서 열람될 수 있어 민감 데이터가
+      직접 노출됨. 점검 범위는 로깅 API 호출 인자, 예외 스택트레이스, 크래시 리포트 커스텀 키·사용자 식별자, 릴리즈 빌드의 로그 제거 여부.
+    howto: |
+      [공통] 로그인·결제·개인정보 조회 흐름을 수행하며 실시간 로그를 수집해 민감값 노출을 확인. 릴리즈 빌드에서 로그 호출이 제거되는지(ProGuard/R8 assumenosideeffects, Swift 조건부 컴파일, 로그 레벨 설정) 와 크래시 리포트 SDK 에 전달되는 커스텀 키·브레드크럼 내용을 확인.
+      [Android] MASTG-TEST-0231: jadx 소스에서 Log.v/d/i/w/e, System.out, printStackTrace, Timber, Crashlytics.log/setCustomKey 호출의 인자를 확인. MASTG-TEST-0203: `adb logcat --pid=$(adb shell pidof <pkg>)` 로 모니터링하고 런타임 인자는 hook.observe(logging_android) 증적(태그·백트레이스)으로 추적. 앱 데이터 디렉터리(files, cache) 의 자체 로그 파일과 외부 저장소 로그 파일 확인.
+      [iOS] MASTG-TEST-0297: 바이너리·소스에서 NSLog, os_log, print, debugPrint 와 크래시 리포트 SDK 호출 인자를 확인. MASTG-TEST-0296: `idevicesyslog -p <프로세스명>` 또는 Console.app 로 수집하며 NSLog/os_log 포맷 인자는 hook.observe(logging_ios) 증적으로 추적. Library/Caches, Documents 의 로그 파일과 CrashReporter 디렉터리의 .ips 보고서 내용 확인.
+      [자동] hook.observe(logging_android, logging_ios) 가 Log.v/d/i/w/e·System.out·Timber 와 NSLog·os_log·print 호출 인자(마스킹)를 15초 주기로 집계해 민감 패턴 일치(sensitive)는 취약, 그 밖의 로그 호출(log·verbose·os-log)은 확인필요, 세션 120초 이상 미관측은 양호로 1차 판정하고 adb.logcat_sensitive/ios.syslog_sensitive 의 시스템 로그 결과와 교차 확인. 잔여 수동 단계: 릴리즈 빌드의 로그 제거 여부, 크래시 리포트 SDK 전달 내용, 앱 자체 로그 파일 확인.
+    checks:
+      - name: source.grep
+        params:
+          mode: match_is_fail
+          fail_summary: 로그·크래시 리포트 API 에 민감 변수 전달 흔적 → logcat·시스템 로그·수집 서버로 민감 데이터 노출
+          pass_summary: 로그 API 민감 변수 전달 패턴 없음 → 런타임 로그 모니터링으로 확인
+          exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, conscrypt, bouncycastle, spongycastle, google, apache, squareup, facebook, tink, Pods, Carthage, SourcePackages]
+          exclude_prefixes: [kotlin, kotlinx, sources/kotlin, sources/kotlinx]
+          patterns:
+            - {regex: '\bLog\.(v|d|i|w|e|wtf)\s*\([^;\n]*(\+|,|\(|\$\{?)\s*([A-Za-z0-9_.]*(_|\.|(?-i:[a-z0-9](?=[A-Z]))))?(password|passwd|passphrase|passcode|pwd|pw|pin|otp|token|secret|cvv|cvc|card_?(no|num|number)|account_?(no|num|number)|session_?(id|token|key)|rrn|ssn|주민|비밀번호|계좌|카드번호)(_?(code|value|str|string|text|bytes|hex|data|plain|raw|number|no|num))?\b', desc: Android Log 호출에 민감 변수 전달, flags: i}
+            - {regex: '(System\.(out|err)\.print(ln)?|Timber\.(v|d|i|w|e|wtf)|\bprintln)\s*\([^;\n]*(\+|,|\(|\$\{?)\s*([A-Za-z0-9_.]*(_|\.|(?-i:[a-z0-9](?=[A-Z]))))?(password|passwd|passphrase|passcode|pwd|pw|pin|otp|token|secret|cvv|cvc|card_?(no|num|number)|account_?(no|num|number)|session_?(id|token|key)|rrn|ssn|주민|비밀번호|계좌|카드번호)(_?(code|value|str|string|text|bytes|hex|data|plain|raw|number|no|num))?\b', desc: 콘솔 출력·Timber 에 민감 변수 전달, flags: i}
+            - {regex: '\b(NSLog|os_log|print|debugPrint|logger(\(\))?\.(log|debug|info|error|notice|warning|critical|fault)|console\.(log|debug|info|warn|error))\s*\([^;\n]*(\\\(|\+|,|\(|\$\{?)\s*([A-Za-z0-9_.]*(_|\.|(?-i:[a-z0-9](?=[A-Z]))))?(password|passwd|passphrase|passcode|pwd|pw|pin|otp|token|secret|cvv|cvc|card_?(no|num|number)|account_?(no|num|number)|session_?(id|token|key)|rrn|ssn|주민|비밀번호|계좌|카드번호)(_?(code|value|str|string|text|bytes|hex|data|plain|raw|number|no|num))?\b', desc: iOS·JS 로그 API 에 민감 변수 전달 (보간·포맷 인자), flags: i}
+            - {regex: '(Crashlytics|Sentry|Bugsnag|Instabug|Datadog)[^;\n]*\.(log|record|setCustomKey|setCustomValue|setUserId|setUserIdentifier|setExtra|setTag|setContext|captureMessage|leaveBreadcrumb|addBreadcrumb)\s*\([^;\n]*(\\\(|\+|,|\(|\$\{?)\s*([A-Za-z0-9_.]*(_|\.|(?-i:[a-z0-9](?=[A-Z]))))?(password|passwd|passphrase|passcode|pwd|pw|pin|otp|token|secret|cvv|cvc|card_?(no|num|number)|account_?(no|num|number)|session_?(id|token|key)|email|phone|rrn|ssn)(_?(code|value|str|string|text|data|address|number|no|num))?\b', desc: 크래시 리포트 SDK 에 민감 변수 전달, flags: i}
+            - {regex: '\b(Log\.(v|d|i|w|e|wtf)|NSLog|println|print|debugPrint|console\.(log|debug|info|warn|error))\s*\([^;\n]*(\.getText\(\)|(EditText|TextField|textField|Field|Input)[A-Za-z0-9_]*\.text\b)', desc: 입력 필드 값 로그 출력}
+      - name: adb.logcat_sensitive
+        interval: 10
+        params:
+          initial_lines: 500
+          keep: 30
+      - name: ios.syslog_sensitive
+        interval: 15
+        params:
+          seconds: 4
+          keep: 30
+      - name: ios.binary_strings
+        params:
+          mode: match_is_review
+          fail_summary: 로깅 API 참조 또는 민감 값 로그 포맷 문자열 → 릴리즈 빌드 로그 제거와 포맷 인자 확인
+          pass_summary: 로깅 API 참조 없음 → 런타임 로그 모니터링으로 확인
+          patterns:
+            - {regex: '(password|passwd|pwd|token|secret|pin|otp|card|cvv|session)\s*[:=]\s*%[@sd]', desc: 민감 값 로그 포맷 문자열, flags: i}
+            - {regex: 'NSLog|_os_log_impl|os_log_type_enabled', desc: 로깅 API 참조}
+      - name: hook.observe
+        interval: 15
+        timeout: 30
+        params:
+          scripts: [logging_android, logging_ios]
+          fail_tags: [sensitive]
+          review_tags: [log, verbose, os-log]
+          absent_status: pass
+          summary_fail: "로깅 API 인자에 민감 패턴 {k}건(태그·백트레이스 기록) → logcat·syslog 열람으로 민감 데이터 노출"
+          summary_review: "로깅 API 호출 {n}건, 민감 패턴 미일치 → 릴리즈 빌드 로그 제거 여부 확인"
+          absent_summary: "로깅 API 호출 미관측(세션 {s}초) → 수행한 기능 범위에서 런타임 로그 출력 미확인, 오류·로그인 경로 수행 후 재평가"
+    refs: [https://mas.owasp.org/MASWE/MASVS-STORAGE/MASWE-0005/]
+
+  - id: STORAGE-08
+    group: STORAGE
+    title: Android 백업 허용 및 민감 데이터 백업 제외 규칙 미흡
+    masvs: MASVS-STORAGE-2
+    maswe: [MASWE-0006]
+    mastg: [MASTG-TEST-0216, MASTG-TEST-0262]
+    mtop10: [M9]
+    covers: [AND-01]
+    platform: [android]
+    severity: high
+    method: hybrid
+    tags: [android-manifest, backup]
+    description: >
+      android:allowBackup 을 비활성화하지 않거나 fullBackupContent/dataExtractionRules 로 민감 데이터를 제외하지 않아 앱 데이터가
+      adb backup, 클라우드 백업, 기기 간 전송(D2D) 아카이브에 포함되는 약점 (MASWE-0006). 백업 아카이브는 PC 나 클라우드 계정에서
+      추출·복호화될 수 있어 토큰·개인정보가 노출됨. 점검 범위는 매니페스트 백업 속성, res/xml 백업 규칙의 include/exclude 범위,
+      커스텀 BackupAgent, 런타임 ALLOW_BACKUP 플래그.
+    howto: |
+      [Android] MASTG-TEST-0262: AndroidManifest.xml 의 android:allowBackup, android:fullBackupContent(targetSdk 30 이하), android:dataExtractionRules(targetSdk 31 이상), android:backupAgent 를 확인하고 res/xml 규칙 파일의 <include>/<exclude> 도메인(sharedpref, database, file, root, external) 이 민감 데이터를 제외하는지 확인. cloud-backup 의 disableIfNoEncryptionCapabilities 와 device-transfer 섹션을 각각 확인. MASTG-TEST-0216: `adb backup -apk -nosystem <pkg>` 후 `java -jar abe.jar unpack backup.ab backup.tar` 로 추출(Android 12 이상은 debuggable 앱만 adb backup 허용) 하거나 `adb shell bmgr backupnow <pkg>` 와 `bmgr restore` 로 클라우드 백업 경로에 포함되는 데이터를 확인. `adb shell dumpsys package <pkg>` 의 flags 에서 ALLOW_BACKUP 여부 확인. 백업 결과에 shared_prefs/databases 의 토큰·개인정보가 포함되면 취약.
+    checks:
+      - name: manifest.allow_backup
+      - name: adb.allow_backup
+        interval: 60
+      - name: source.grep
+        params:
+          mode: match_is_review
+          fail_summary: 백업 설정·규칙 흔적 → include/exclude 범위가 민감 데이터를 제외하는지 확인
+          pass_summary: 백업 허용·규칙 패턴 없음 → 매니페스트 분석 결과로 판정
+          exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, conscrypt, bouncycastle, spongycastle, google, apache, squareup, facebook, tink, Pods, Carthage, SourcePackages]
+          exclude_prefixes: [kotlin, kotlinx, sources/kotlin, sources/kotlinx]
+          patterns:
+            - {regex: 'android:allowBackup\s*=\s*"true"', desc: allowBackup=true 명시}
+            - {regex: 'android:(fullBackupContent|dataExtractionRules)\s*=\s*"@xml/', desc: 백업 규칙 파일 참조}
+            - {regex: '<include\s+domain\s*=\s*"(sharedpref|database|file|root|external)"', desc: 백업 포함(include) 규칙}
+            - {regex: '<exclude\s+domain\s*=\s*"(sharedpref|database|file|root|external)"', desc: 백업 제외(exclude) 규칙}
+            - {regex: '<cloud-backup[^>]*disableIfNoEncryptionCapabilities\s*=\s*"false"', desc: 암호화 불가 시에도 클라우드 백업 허용}
+            - {regex: 'android:backupAgent\s*=|extends\s+BackupAgent(Helper)?\b|:\s*BackupAgent(Helper)?\(\)|onFullBackup\(|onBackup\(', desc: 커스텀 BackupAgent 구현}
+    refs: [https://mas.owasp.org/MASWE/MASVS-STORAGE/MASWE-0006/]
+
+  - id: STORAGE-09
+    group: STORAGE
+    title: iOS 백업 제외 속성 미적용 민감 파일
+    masvs: MASVS-STORAGE-2
+    maswe: [MASWE-0006]
+    mastg: [MASTG-TEST-0215, MASTG-TEST-0298]
+    mtop10: [M9]
+    platform: [ios]
+    severity: high
+    method: hybrid
+    tags: [ios-storage, backup]
+    description: >
+      민감 데이터를 담은 파일에 NSURLIsExcludedFromBackupKey(isExcludedFromBackup) 를 설정하지 않아 iCloud 백업과 Finder/iTunes
+      로컬 백업에 포함되는 약점 (MASWE-0006). 암호화되지 않은 로컬 백업이나 탈취된 iCloud 계정을 통해 파일 내용이 복구될 수 있음.
+      점검 범위는 Documents, Library/Application Support 등 백업 대상 디렉터리의 민감 파일, 백업 제외 속성 설정 코드,
+      Keychain 항목의 ThisDeviceOnly 적용 여부.
+    howto: |
+      [iOS] MASTG-TEST-0215: 소스·바이너리에서 NSURLIsExcludedFromBackupKey, URLResourceValues.isExcludedFromBackup, setResourceValue:forKey: 참조와 적용 대상 파일 경로를 확인. 민감 파일이 백업 제외 경로(Library/Caches, tmp) 가 아닌 Documents, Library/Application Support 에 있으면 제외 속성 적용이 필요. MASTG-TEST-0298: NSURL setResourceValue:forKey:error: 와 파일 기록 API 는 hook.observe(backup_eligible_ios) 증적으로 민감 파일 생성 시 제외 속성이 설정되는지 확인. 실증: Finder/iTunes 로 암호화하지 않은 백업을 생성한 뒤 iMazing 또는 `idevicebackup2 backup`/`idevicebackup2 unback` 으로 추출해 앱 컨테이너(AppDomain-<bundle>) 의 Manifest.db 항목과 파일 내용 확인. Keychain 항목은 ThisDeviceOnly 클래스 적용 시 다른 기기 복원에서 제외됨(STORAGE-05 연계).
+      [자동] hook.observe(backup_eligible_ios) 가 백업 대상 디렉터리(Documents, Library/Application Support)의 파일 기록과 isExcludedFromBackup 설정, NSUbiquitousKeyValueStore 기록을 30초 주기로 집계해 제외 속성 없는 민감 패턴 쓰기(backup-sensitive)는 취약, 제외 미설정 기록(backup-eligible·icloud-kvs)은 확인필요, 전부 제외 설정(excluded)이거나 미관측이면 양호로 1차 판정. 잔여 수동 단계: 파일 내용의 민감성 확정, 백업 추출 실증(MASTG-TEST-0215).
+    checks:
+      - name: ios.binary_strings
+        # 바이너리의 백업 제외 API 참조도 적용 대상 파일을 증명하지 못하고 미일치는 백업 포함 가능성이므로 source.grep 과 같이 양쪽 모두 확인필요 (match_is_review + absent_status review)
+        params:
+          mode: match_is_review
+          fail_summary: 백업 제외 속성 설정 API 참조 발견 → 적용 대상이 민감 파일(토큰·개인정보 저장 경로) 전체인지 수동 확인
+          pass_summary: 백업 제외 속성 설정 API 참조 없음 → 민감 파일이 iCloud/로컬 백업에 포함될 가능성, 저장 경로와 파일 민감성 확인
+          absent_status: review
+          absent_summary: 백업 제외 속성 설정 API 참조 없음 → 민감 파일이 iCloud/로컬 백업에 포함될 가능성, 저장 경로와 파일 민감성 확인
+          patterns:
+            - {regex: 'NSURLIsExcludedFromBackupKey|isExcludedFromBackup', desc: 백업 제외 속성 설정 API}
+      - name: source.grep
+        # 일치(백업 제외 API 사용)도 적용 대상 파일 확인이 필요하고 미일치는 백업 포함 가능성이므로 양쪽 모두 확인필요 (match_is_review + absent_status review)
+        params:
+          mode: match_is_review
+          fail_summary: 백업 제외 속성 설정 코드 발견 → 적용 대상이 민감 파일(토큰·개인정보 저장 경로) 전체인지 수동 확인
+          pass_summary: 백업 제외 속성 설정 코드 없음 → 민감 파일이 iCloud/로컬 백업에 포함될 가능성, 저장 경로와 파일 민감성 확인
+          absent_status: review
+          absent_summary: 백업 제외 속성 설정 코드 없음 → 민감 파일이 iCloud/로컬 백업에 포함될 가능성, 저장 경로와 파일 민감성 확인
+          exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, conscrypt, bouncycastle, spongycastle, google, apache, squareup, facebook, tink, Pods, Carthage, SourcePackages]
+          exclude_prefixes: [kotlin, kotlinx, sources/kotlin, sources/kotlinx]
+          patterns:
+            - {regex: 'NSURLIsExcludedFromBackupKey|isExcludedFromBackup', desc: 백업 제외 속성 설정 코드}
+      - name: hook.observe
+        interval: 30
+        timeout: 30
+        params:
+          scripts: [backup_eligible_ios]
+          fail_tags: [backup-sensitive]
+          review_tags: [backup-eligible, icloud-kvs]
+          pass_tags: [excluded]
+          absent_status: pass
+          summary_fail: "백업 대상 디렉터리 기록 파일 중 민감 패턴 쓰기 {k}건, isExcludedFromBackup 미설정 → iCloud·로컬 백업에 민감 파일 포함"
+          summary_review: "백업 대상 파일 {n}건(제외 속성 설정 {k}건) → 파일 민감성 확인"
+          absent_summary: "백업 대상 디렉터리 기록 미관측(세션 {s}초) → 수행한 기능 범위에서 백업 포함 파일 미확인, 파일 저장 기능 수행 후 재평가"
+    refs: [https://mas.owasp.org/MASWE/MASVS-STORAGE/MASWE-0006/]

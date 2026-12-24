@@ -1,0 +1,2 @@
+// xraygun Burp Suite 전송 확장 (Montoya API, Java 21)
+rootProject.name = 'burp-xraygun-forwarder'

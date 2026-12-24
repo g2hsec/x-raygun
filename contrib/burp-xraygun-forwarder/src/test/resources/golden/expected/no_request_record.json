@@ -1,0 +1,106 @@
+{
+  "schema": "xraygun.flow/1",
+  "event": "response",
+  "session": "cap-burp",
+  "source": {
+    "tool": "burp",
+    "version": "Burp Suite Professional 2025.12"
+  },
+  "flow_id": "00000000-0000-4000-8000-000000000009",
+  "flow_type": "http",
+  "live": true,
+  "is_replay": null,
+  "marked": "",
+  "comment": "시험자 메모: 로그아웃 직후 요청",
+  "metadata": {
+    "burp_message_id": "9",
+    "burp_listener": "*:8080"
+  },
+  "timestamp_created": 1763450009.999,
+  "client": {
+    "id": null,
+    "peername": null,
+    "sockname": [
+      "*",
+      8080
+    ],
+    "transport": "tcp",
+    "tls": true,
+    "tls_established": true,
+    "tls_version": null,
+    "cipher": null,
+    "sni": null,
+    "alpn": null,
+    "timestamp_start": null,
+    "timestamp_tls_setup": null,
+    "timestamp_end": null,
+    "error": null,
+    "port": null
+  },
+  "server": {
+    "id": null,
+    "peername": null,
+    "sockname": null,
+    "transport": "tcp",
+    "tls": true,
+    "tls_established": true,
+    "tls_version": null,
+    "cipher": null,
+    "sni": null,
+    "alpn": null,
+    "timestamp_start": null,
+    "timestamp_tls_setup": null,
+    "timestamp_end": null,
+    "error": null,
+    "address": [
+      "api.example.test",
+      443
+    ]
+  },
+  "request": {
+    "method": "HEAD",
+    "scheme": "https",
+    "host": "api.example.test",
+    "pretty_host": "api.example.test",
+    "host_header": "api.example.test:443",
+    "port": 443,
+    "path": "/",
+    "url": "https://api.example.test/",
+    "pretty_url": "https://api.example.test/",
+    "http_version": "HTTP/1.1",
+    "headers": [
+      [
+        "Host",
+        "api.example.test:443"
+      ]
+    ],
+    "query": [],
+    "timestamp_start": null,
+    "timestamp_end": null,
+    "body": {
+      "present": false,
+      "streamed": false,
+      "size": 0
+    }
+  },
+  "response": {
+    "status_code": 204,
+    "reason": "No Content",
+    "http_version": "HTTP/1.1",
+    "headers": [],
+    "timestamp_start": null,
+    "timestamp_end": 1763450009.999,
+    "body": {
+      "present": false,
+      "streamed": false,
+      "size": 0
+    }
+  },
+  "error": null,
+  "websocket": null,
+  "derived": {
+    "mask_mode": "full",
+    "jwt": [],
+    "token_params": []
+  }
+}

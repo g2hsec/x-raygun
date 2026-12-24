@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>AppIDName</key>
+	<string>DemoApp</string>
+	<key>ApplicationIdentifierPrefix</key>
+	<array>
+		<string>ABCDE12345</string>
+	</array>
+	<key>CreationDate</key>
+	<date>2026-01-15T09:00:00Z</date>
+	<key>Platform</key>
+	<array>
+		<string>iOS</string>
+	</array>
+	<key>IsXcodeManaged</key>
+	<true/>
+	<key>Entitlements</key>
+	<dict>
+		<key>application-identifier</key>
+		<string>ABCDE12345.com.example.demoapp</string>
+		<key>aps-environment</key>
+		<string>development</string>
+		<key>com.apple.developer.associated-domains</key>
+		<array>
+			<string>applinks:demo.example.com</string>
+			<string>webcredentials:demo.example.com</string>
+		</array>
+		<key>com.apple.developer.team-identifier</key>
+		<string>ABCDE12345</string>
+		<key>get-task-allow</key>
+		<true/>
+		<key>keychain-access-groups</key>
+		<array>
+			<string>ABCDE12345.com.example.demoapp</string>
+			<string>ABCDE12345.com.example.shared</string>
+		</array>
+	</dict>
+	<key>ExpirationDate</key>
+	<date>2027-01-15T09:00:00Z</date>
+	<key>Name</key>
+	<string>iOS Team Provisioning Profile: com.example.demoapp</string>
+	<key>ProvisionedDevices</key>
+	<array>
+		<string>00008110-000000000000001E</string>
+	</array>
+	<key>TeamIdentifier</key>
+	<array>
+		<string>ABCDE12345</string>
+	</array>
+	<key>TeamName</key>
+	<string>Example Corp</string>
+	<key>TimeToLive</key>
+	<integer>365</integer>
+	<key>UUID</key>
+	<string>3f2a6c1e-7b8d-4e0f-9a1b-2c3d4e5f6a7b</string>
+	<key>Version</key>
+	<integer>1</integer>
+</dict>
+</plist>

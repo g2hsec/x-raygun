@@ -1,0 +1,191 @@
+{
+  "schema": "xraygun.flow/1",
+  "event": "response",
+  "session": "auto",
+  "source": {
+    "tool": "burp",
+    "version": "Burp Suite Professional 2025.12"
+  },
+  "flow_id": "00000000-0000-4000-8000-000000000001",
+  "flow_type": "http",
+  "live": true,
+  "is_replay": null,
+  "marked": "",
+  "comment": "",
+  "metadata": {
+    "burp_message_id": "1",
+    "burp_listener": "127.0.0.1:8080"
+  },
+  "timestamp_created": 1763450001.1,
+  "client": {
+    "id": null,
+    "peername": [
+      "127.0.0.1",
+      null
+    ],
+    "sockname": [
+      "127.0.0.1",
+      8080
+    ],
+    "transport": "tcp",
+    "tls": true,
+    "tls_established": true,
+    "tls_version": null,
+    "cipher": null,
+    "sni": null,
+    "alpn": null,
+    "timestamp_start": null,
+    "timestamp_tls_setup": null,
+    "timestamp_end": null,
+    "error": null,
+    "port": null
+  },
+  "server": {
+    "id": null,
+    "peername": [
+      "203.0.113.10",
+      443
+    ],
+    "sockname": null,
+    "transport": "tcp",
+    "tls": true,
+    "tls_established": true,
+    "tls_version": null,
+    "cipher": null,
+    "sni": null,
+    "alpn": null,
+    "timestamp_start": null,
+    "timestamp_tls_setup": null,
+    "timestamp_end": null,
+    "error": null,
+    "address": [
+      "api.example.test",
+      443
+    ]
+  },
+  "request": {
+    "method": "POST",
+    "scheme": "https",
+    "host": "api.example.test",
+    "pretty_host": "api.example.test",
+    "host_header": "api.example.test",
+    "port": 443,
+    "path": "/v1/login?lang=ko&access_token=<masked:22>&dup=1&dup=2",
+    "url": "https://api.example.test/v1/login?lang=ko&access_token=<masked:22>&dup=1&dup=2",
+    "pretty_url": "https://api.example.test/v1/login?lang=ko&access_token=<masked:22>&dup=1&dup=2",
+    "http_version": "HTTP/1.1",
+    "headers": [
+      [
+        "Host",
+        "api.example.test"
+      ],
+      [
+        "Authorization",
+        "Bearer <masked:182>"
+      ],
+      [
+        "Cookie",
+        "sid=<masked:19>; theme=<masked:4>"
+      ],
+      [
+        "Content-Type",
+        "application/x-www-form-urlencoded"
+      ],
+      [
+        "User-Agent",
+        "ExampleApp/3.2.1 (Android 14; Pixel 7)"
+      ],
+      [
+        "Content-Length",
+        "38"
+      ]
+    ],
+    "query": [
+      [
+        "lang",
+        "ko"
+      ],
+      [
+        "access_token",
+        "<masked:22>"
+      ],
+      [
+        "dup",
+        "1"
+      ],
+      [
+        "dup",
+        "2"
+      ]
+    ],
+    "timestamp_start": 1763450001.1,
+    "timestamp_end": 1763450001.15,
+    "body": {
+      "present": true,
+      "size": 38,
+      "decoded": true,
+      "sha256": "197b0cf3063577eac0a286eba66a7ddefec04e8c5b2888da6fee0d673a1fe136",
+      "content_type": "application/x-www-form-urlencoded",
+      "truncated": false,
+      "encoding": "utf-8",
+      "text": "user=alice&password=<masked:7>&remember=1"
+    }
+  },
+  "response": {
+    "status_code": 200,
+    "reason": "OK",
+    "http_version": "HTTP/1.1",
+    "headers": [
+      [
+        "Content-Type",
+        "application/json; charset=utf-8"
+      ],
+      [
+        "Set-Cookie",
+        "session=<masked:28>; Path=/; HttpOnly; Secure; SameSite=Lax"
+      ],
+      [
+        "Cache-Control",
+        "no-store"
+      ],
+      [
+        "Content-Length",
+        "139"
+      ]
+    ],
+    "timestamp_start": 1763450001.3,
+    "timestamp_end": 1763450001.32,
+    "body": {
+      "present": true,
+      "size": 139,
+      "decoded": true,
+      "sha256": "06423dab9bc5d7cd87ddc83a1555544a17f0834f124a069cac071e766663c4e4",
+      "content_type": "application/json; charset=utf-8",
+      "truncated": false,
+      "encoding": "utf-8",
+      "text": "{\"ok\": true, \"token\": \"<masked:31>\", \"refresh_token\": \"<masked:35>\", \"user\": {\"name\": \"alice\"}}"
+    }
+  },
+  "error": null,
+  "websocket": null,
+  "derived": {
+    "mask_mode": "full",
+    "jwt": [
+      {
+        "where": "authorization",
+        "alg": "HS256",
+        "typ": "JWT",
+        "kid": "k1",
+        "exp": 1700007200.0,
+        "iat": 1700000000.0,
+        "nbf": null,
+        "aud": "app,web",
+        "age_hours": 2.0,
+        "signed": true
+      }
+    ],
+    "token_params": [
+      "access_token"
+    ]
+  }
+}

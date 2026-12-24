@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 기기 파일시스템 전체를 공유 가능하게 하는 root-path -->
+    <root-path name="root" path="." />
+    <files-path name="reports" path="reports/" />
+    <external-path name="external_all" path="." />
+    <cache-path name="shared_cache" path="shared/" />
+</paths>

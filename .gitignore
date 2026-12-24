@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node / Gradle (contrib)
+node_modules/
+.gradle/
+
+# 진단 산출물: 고객 앱·증적·설정이 저장소에 올라가지 않도록 제외
+.xraygun/
+/evidence/
+/reports/
+/xraygun.yaml
+/hooks/
+*.apk
+*.ipa
+*.mitm
+!tests/fixtures/**/*.apk
+!tests/fixtures/**/*.ipa
+!tests/fixtures/**/*.mitm
+
+# 키·비밀값
+.env
+*.key
+*.p12
+*.keystore
+*.jks
+
+# OS / 편집기
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

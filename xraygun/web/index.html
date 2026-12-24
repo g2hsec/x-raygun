@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="모바일 앱 취약점 진단 체크리스트 실시간 모니터링 대시보드">
+<title>x-raygun 대시보드</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<a class="skip-link" href="#log-pane">하단 패널(로그·후킹·트래픽)로 건너뛰기</a>
+<header id="topbar" class="topbar">
+  <div class="brand">
+    <span class="brand-name">x-raygun</span>
+    <span class="brand-sub">모바일 앱 취약점 진단 모니터</span>
+  </div>
+  <div class="project" id="project-name" title="프로젝트">-</div>
+  <dl class="meta">
+    <div class="meta-item"><dt>대상</dt><dd id="target-info">-</dd></div>
+    <div class="meta-item"><dt>백엔드</dt><dd id="backend-info">-</dd></div>
+    <div class="meta-item meta-soft"><dt>체크리스트</dt><dd id="checklist-info">-</dd></div>
+    <div class="meta-item meta-fixed"><dt>서버 시각</dt><dd id="server-time" class="mono">-</dd></div>
+  </dl>
+  <div class="topbar-right">
+    <span id="device" class="conn device" data-state="unknown" role="status" aria-live="polite" hidden title="기기 연결 상태 (엔진의 기기 감시 결과)">
+      <span class="conn-dot" aria-hidden="true"></span><span id="device-text">기기 상태 확인 전</span>
+    </span>
+    <button id="hook-state" class="conn service-chip" data-state="idle" type="button" hidden title="후킹 서비스 상태 (클릭: 후킹 패널)" aria-describedby="hook-state-desc">
+      <span class="conn-dot" aria-hidden="true"></span><span id="hook-state-text">후킹 미부착</span><span id="hook-state-desc" class="visually-hidden"></span>
+    </button>
+    <button id="traffic-state" class="conn service-chip" data-state="idle" type="button" hidden title="트래픽 분석 상태 (클릭: 트래픽 패널)" aria-describedby="traffic-state-desc">
+      <span class="conn-dot" aria-hidden="true"></span><span id="traffic-state-text">트래픽 0건</span><span id="traffic-state-desc" class="visually-hidden"></span>
+    </button>
+    <span id="conn" class="conn" data-state="connecting" role="status" aria-live="polite" title="대시보드와 서버(WebSocket) 연결 상태">
+      <span class="conn-dot" aria-hidden="true"></span><span id="conn-text">연결 중</span>
+    </span>
+    <button id="btn-reconnect" class="btn btn-sm" type="button" hidden title="재접속 대기 없이 즉시 서버에 다시 연결">지금 재접속</button>
+    <button id="theme-toggle" class="btn btn-ghost" type="button" aria-pressed="false" title="라이트/다크 테마 전환">다크 모드</button>
+  </div>
+</header>
+
+<main id="main" class="main">
+  <section id="overview" class="overview" aria-label="요약">
+    <div id="kpi" class="kpi-grid">
+      <article class="kpi kpi-progress" id="kpi-progress">
+        <div class="kpi-label">진행률</div>
+        <div class="kpi-value" id="kpi-progress-value">0%</div>
+        <div class="meter" role="presentation"><div class="meter-fill" id="kpi-progress-bar"></div></div>
+        <div class="kpi-sub" id="kpi-progress-sub">0 / 0 완료</div>
+      </article>
+      <article class="kpi st-fail" id="kpi-fail">
+        <div class="kpi-label"><span class="dot" aria-hidden="true"></span>취약</div>
+        <div class="kpi-value" id="kpi-fail-value">0</div>
+        <div class="kpi-sub" id="kpi-fail-sub">상 0건</div>
+      </article>
+      <article class="kpi st-review" id="kpi-review">
+        <div class="kpi-label"><span class="dot" aria-hidden="true"></span>확인필요</div>
+        <div class="kpi-value" id="kpi-review-value">0</div>
+        <div class="kpi-sub" id="kpi-review-sub">수동 확인 대기</div>
+      </article>
+      <article class="kpi st-pass" id="kpi-pass">
+        <div class="kpi-label"><span class="dot" aria-hidden="true"></span>양호</div>
+        <div class="kpi-value" id="kpi-pass-value">0</div>
+        <div class="kpi-sub" id="kpi-pass-sub">적용 대상 0건 중</div>
+      </article>
+      <article class="kpi st-pending" id="kpi-pending">
+        <div class="kpi-label"><span class="dot" aria-hidden="true"></span>미점검·점검중</div>
+        <div class="kpi-value" id="kpi-pending-value">0</div>
+        <div class="kpi-sub" id="kpi-pending-sub">점검중 0 · 오류 0</div>
+      </article>
+      <article class="kpi st-na" id="kpi-na">
+        <div class="kpi-label"><span class="dot" aria-hidden="true"></span>해당없음</div>
+        <div class="kpi-value" id="kpi-na-value">0</div>
+        <div class="kpi-sub" id="kpi-na-sub">전체 0건 중</div>
+      </article>
+    </div>
+    <section class="card chart-card" aria-labelledby="chart-title">
+      <header class="card-head">
+        <h2 id="chart-title">분류별 현황</h2>
+        <ul id="chart-legend" class="legend" aria-label="범례"></ul>
+        <button id="overview-toggle" class="btn btn-ghost btn-sm overview-toggle" type="button" aria-expanded="true" aria-controls="overview" title="KPI 타일과 분류별 현황을 접어 항목 표를 넓게 표시">요약 접기</button>
+      </header>
+      <div id="group-chart" class="group-chart"></div>
+      <p class="chart-caption">막대 길이는 적용 대상 항목 수(해당없음 제외) 기준이며 구간 안의 숫자는 건수. 분류 행을 클릭하면 해당 분류로 필터 적용.</p>
+    </section>
+  </section>
+  <section id="overview-strip" class="card overview-strip" hidden aria-label="요약 (접힘)">
+    <button id="overview-expand" class="btn btn-ghost btn-sm overview-toggle" type="button" aria-expanded="false" aria-controls="overview" title="KPI 타일과 분류별 현황 펼치기">요약 펼치기</button>
+    <ul class="strip-kpis" aria-label="상태별 건수">
+      <li class="strip-kpi"><span class="strip-label">진행률</span><b id="strip-progress" class="mono">0% (0/0)</b></li>
+      <li class="strip-kpi st-fail"><span class="dot" aria-hidden="true"></span><span class="strip-label">취약</span><b id="strip-fail" class="mono">0 (상 0)</b></li>
+      <li class="strip-kpi st-review"><span class="dot" aria-hidden="true"></span><span class="strip-label">확인필요</span><b id="strip-review" class="mono">0</b></li>
+      <li class="strip-kpi st-pass"><span class="dot" aria-hidden="true"></span><span class="strip-label">양호</span><b id="strip-pass" class="mono">0</b></li>
+      <li class="strip-kpi st-pending"><span class="dot" aria-hidden="true"></span><span class="strip-label">미점검·점검중</span><b id="strip-pending" class="mono">0</b></li>
+      <li class="strip-kpi st-na"><span class="dot" aria-hidden="true"></span><span class="strip-label">해당없음</span><b id="strip-na" class="mono">0</b></li>
+    </ul>
+  </section>
+
+  <section id="toolbar" class="toolbar" aria-label="검색·필터·실행">
+    <input id="search" class="search" type="search" placeholder="검색: ID, 항목명, 표준 ID(MASWE-0001), 태그, 비고" aria-label="항목 검색" autocomplete="off">
+    <label class="inline-label check-label" title="검색어를 항목 증적 줄과 플러그인별 요약·증적에도 적용"><input id="search-evidence" type="checkbox"> 증적 포함</label>
+    <select id="f-group" aria-label="분류 필터"><option value="">전체 분류</option></select>
+    <select id="f-status" aria-label="상태 필터"><option value="">전체 상태</option></select>
+    <select id="f-method" aria-label="방식 필터">
+      <option value="">전체 방식</option>
+      <option value="auto">자동</option>
+      <option value="hybrid">자동+수동</option>
+      <option value="manual">수동</option>
+    </select>
+    <select id="f-severity" aria-label="심각도 필터">
+      <option value="">전체 심각도</option>
+      <option value="high">상</option>
+      <option value="medium">중</option>
+      <option value="low">하</option>
+      <option value="info">정보</option>
+    </select>
+    <select id="f-platform" aria-label="플랫폼 필터">
+      <option value="">전체 플랫폼</option>
+      <option value="android">android</option>
+      <option value="ios">ios</option>
+    </select>
+    <button id="btn-reset-filters" class="btn btn-ghost" type="button" title="검색어와 필터 초기화">필터 해제</button>
+    <span class="toolbar-spacer"></span>
+    <button id="btn-run-all" class="btn btn-primary" type="button" title="잠금(수동 판정)되지 않은 모든 자동 점검 항목 실행">전체 자동점검</button>
+    <a id="btn-report" class="btn" href="/api/report.md" download="xraygun-report.md" title="Markdown 리포트 다운로드">리포트(.md)</a>
+    <a id="btn-snapshot" class="btn" href="/api/snapshot" download="xraygun-snapshot.json" title="현재 상태 스냅샷 JSON 다운로드">스냅샷(JSON)</a>
+  </section>
+
+  <section id="workspace" class="workspace">
+    <section class="card table-card" aria-label="점검 항목 표">
+      <div class="table-scroll">
+        <table id="items-table" class="items-table">
+          <colgroup>
+            <col class="col-id">
+            <col class="col-title">
+            <col class="col-severity">
+            <col class="col-method">
+            <col class="col-status">
+            <col class="col-updated">
+            <col class="col-note">
+            <col class="col-lock">
+          </colgroup>
+          <thead>
+            <tr>
+              <th data-sort="id" scope="col"><button type="button" class="sort-btn" title="ID 앞부분이 분류(MASVS 카테고리)">ID</button></th>
+              <th data-sort="title" scope="col"><button type="button" class="sort-btn">항목</button></th>
+              <th data-sort="severity" scope="col"><button type="button" class="sort-btn">심각도</button></th>
+              <th data-sort="method" scope="col"><button type="button" class="sort-btn">방식</button></th>
+              <th data-sort="status" scope="col"><button type="button" class="sort-btn">상태</button></th>
+              <th data-sort="updated" scope="col"><button type="button" class="sort-btn">최근 점검</button></th>
+              <th data-sort="note" scope="col"><button type="button" class="sort-btn">비고</button></th>
+              <th data-sort="locked" scope="col"><button type="button" class="sort-btn">고정</button></th>
+            </tr>
+          </thead>
+          <tbody id="items-body"></tbody>
+        </table>
+      </div>
+      <footer class="table-foot">
+        <span id="row-count" class="muted">0 / 0 항목</span>
+        <span class="muted hint">행 클릭 또는 Enter: 상세 · Esc: 입력 해제 / 상세 닫기 · /: 검색 (증적 포함 선택 시 증적 본문 검색) · ArrowUp/Down·Home/End: 행 이동 (후킹·트래픽 표 동일, Tab 은 표당 한 번)</span>
+      </footer>
+    </section>
+
+    <section class="card log-card" id="log-pane" aria-labelledby="log-title" tabindex="-1">
+      <header class="card-head log-head">
+        <h2 id="log-title">실시간 로그</h2>
+        <div id="pane-tabs" class="pane-tabs" role="tablist" aria-label="하단 패널 (ArrowLeft/Right: 탭 이동)">
+          <button id="tab-log" class="btn btn-ghost btn-sm pane-tab" type="button" role="tab" data-pane="log" aria-selected="true" aria-controls="log-body" tabindex="0" title="엔진·플러그인 로그">로그</button>
+          <button id="tab-hooks" class="btn btn-ghost btn-sm pane-tab" type="button" role="tab" data-pane="hooks" aria-selected="false" aria-controls="hooks-body" tabindex="-1" title="Frida 후킹 세션 상태와 관측 이벤트">후킹</button>
+          <button id="tab-flows" class="btn btn-ghost btn-sm pane-tab" type="button" role="tab" data-pane="flows" aria-selected="false" aria-controls="flows-body" tabindex="-1" title="프록시 플로우 목록·상세·호스트 목록">트래픽</button>
+        </div>
+        <span id="log-count" class="muted">0건</span>
+        <span class="toolbar-spacer"></span>
+        <span id="log-tools" class="log-tools">
+          <label class="inline-label">레벨
+            <select id="log-level" aria-label="로그 레벨 필터">
+              <option value="">전체</option>
+              <option value="info">info</option>
+              <option value="ok">ok</option>
+              <option value="warn">warn</option>
+              <option value="fail">fail</option>
+              <option value="error">error</option>
+              <option value="device">기기</option>
+              <option value="hook">후킹</option>
+              <option value="flow">트래픽</option>
+            </select>
+          </label>
+          <button id="log-pause" class="btn btn-ghost btn-sm" type="button" aria-pressed="false">일시정지</button>
+          <button id="log-clear" class="btn btn-ghost btn-sm" type="button">지우기</button>
+        </span>
+        <button id="log-toggle" class="btn btn-ghost btn-sm" type="button" aria-expanded="true" aria-controls="log-body" title="로그 영역 접기 (건수는 계속 표시)">접기</button>
+      </header>
+      <div id="log-body" class="log-body" role="log" aria-live="off"></div>
+      <div id="hooks-body" class="pane-body hooks-body" role="tabpanel" aria-labelledby="tab-hooks" hidden>
+        <div id="hooks-status" class="hooks-status" role="status" aria-live="polite"></div>
+        <div class="hooks-actions" aria-label="후킹 세션 동작">
+          <span class="btn-group" role="group" aria-label="후킹 세션 부착·분리·재시작">
+            <button id="hk-attach" class="btn btn-sm" type="button" title="대상 앱에 Frida 세션 부착 (hooks.mode 기준, 앱 미실행 시 앱 대기)">부착</button>
+            <button id="hk-detach" class="btn btn-sm" type="button" title="세션 분리 (관측 버퍼 유지)">분리</button>
+            <button id="hk-restart" class="btn btn-sm" type="button" title="관측 버퍼를 비우고 새 후킹 세션 시작 (이전 증적은 hooks/&lt;세션&gt;/ 에 보존)">재시작</button>
+          </span>
+          <select id="hk-script" class="hk-script" aria-label="스크립트 적용" title="카탈로그에서 선택한 스크립트를 세션에 적용 (이미 적용된 스크립트는 재적용)">
+            <option value="">스크립트 적용…</option>
+          </select>
+          <select id="hk-unload" class="hk-script" aria-label="스크립트 해제" title="적용된 사용자·프로브·우회 스크립트와 마지막으로 적용된 관측 스크립트를 세션에서 해제 (POST /api/hooks/scripts/{name}/unload; 그 밖의 관측 스크립트는 세션 재시작으로 해제)">
+            <option value="">스크립트 해제…</option>
+          </select>
+          <button id="hk-probe" class="btn btn-sm" type="button" title="런타임 보호(루팅·탐지) 반응 프로브 스크립트 실행 → 앱 종료 가능성 있음">프로브 실행</button>
+          <span class="btn-group btn-group-end" role="group" aria-label="이벤트 목록 표시">
+            <button id="hk-pause" class="btn btn-ghost btn-sm" type="button" aria-pressed="false">일시정지</button>
+            <button id="hk-clear" class="btn btn-ghost btn-sm" type="button" title="화면의 이벤트 목록 비우기 (서버 버퍼·증적은 유지)">지우기</button>
+          </span>
+        </div>
+        <div id="hooks-chips" class="hooks-chips" aria-label="스크립트 목록 (클릭: 해당 스크립트 이벤트만 표시)"></div>
+        <div class="pane-scroll hooks-scroll">
+          <table id="hooks-table" class="pane-table hooks-table">
+            <colgroup>
+              <col class="pc-ts"><col class="pc-script"><col class="pc-kind"><col class="pc-api"><col class="pc-args"><col class="pc-tags"><col class="pc-items"><col class="pc-count"><col class="pc-action">
+            </colgroup>
+            <thead>
+              <tr><th scope="col">시각</th><th scope="col">스크립트</th><th scope="col">종류</th><th scope="col">API</th><th scope="col">인자</th><th scope="col">태그</th><th scope="col">항목</th><th scope="col">횟수</th><th scope="col"><span class="visually-hidden">동작</span></th></tr>
+            </thead>
+            <tbody id="hooks-events"></tbody>
+          </table>
+        </div>
+      </div>
+      <div id="flows-body" class="pane-body flows-body" role="tabpanel" aria-labelledby="tab-flows" hidden>
+        <div id="traffic-banner" class="traffic-banner" role="status" aria-live="polite" hidden>
+          <span id="traffic-banner-text"></span>
+        </div>
+        <div class="flows-session" aria-label="캡처 세션 제어 (CA 신뢰 단계별 세션: 시작·갱신·종료)">
+          <div class="fl-line">
+            <span id="fl-session-active" class="muted fl-session-active" role="status" aria-live="polite">활성 세션 없음</span>
+            <input id="fl-name" class="fl-name" type="text" placeholder="세션 이름 (비우면 단계 라벨)" aria-label="캡처 세션 이름 (비우면 CA 신뢰 단계 라벨: CA 미설치 단계, 사용자 저장소 단계, 시스템 저장소 단계)" autocomplete="off">
+          </div>
+          <div class="fl-line">
+            <div class="fl-fields">
+              <label class="inline-label">CA 신뢰
+                <select id="fl-ca-trust" aria-label="캡처 세션의 프록시 CA 신뢰 상태">
+                  <option value="unknown">미확인</option>
+                  <option value="none">미설치</option>
+                  <option value="user">사용자 저장소</option>
+                  <option value="system">시스템 저장소</option>
+                </select>
+              </label>
+              <label class="inline-label check-label"><input id="fl-tls-floor" type="checkbox"> TLS 하한 하향</label>
+              <input id="fl-tweak" class="fl-tweak" type="text" placeholder="기기 신뢰 변경 (쉼표 구분)" aria-label="기기 전역 신뢰 변경 표시 (예: trust-user-certs-module, 쉼표 구분)" autocomplete="off">
+              <input id="fl-note" class="fl-note" type="text" placeholder="비고" aria-label="캡처 세션 비고" autocomplete="off">
+              <label class="inline-label check-label" title="CA 신뢰 변경 시 다른 CA 신뢰 상태에서 수락된 플로우도 새 값으로 재지정 (같은 단계의 플로우일 때만, flows session update --retag 와 동일)"><input id="fl-retag" type="checkbox"> 재지정</label>
+            </div>
+            <span class="btn-group btn-group-end" role="group" aria-label="캡처 세션 시작·갱신·종료">
+              <button id="fl-session-start" class="btn btn-sm" type="button" title="이름·비고와 선택한 CA 신뢰·TLS 하한 하향·신뢰 변경 값으로 캡처 세션 시작 (활성 세션은 교체, 이름을 비우면 CA 신뢰 단계 라벨)">세션 시작</button>
+              <button id="fl-session-update" class="btn btn-ghost btn-sm" type="button" title="활성 세션의 이름·비고·CA 신뢰·TLS 하한 하향·신뢰 변경 값 갱신 (재지정 선택 시 다른 신뢰 상태의 플로우도 새 CA 신뢰 값으로)">세션 갱신</button>
+              <button id="fl-session-stop" class="btn btn-ghost btn-sm" type="button" title="활성 세션 종료 → flow.* 최종 평가 (flow-end)">세션 종료</button>
+            </span>
+          </div>
+        </div>
+        <div class="flows-toolbar" aria-label="플로우 필터">
+          <div class="fl-fields">
+            <input id="fl-host" class="fl-host" type="search" placeholder="호스트" aria-label="호스트 필터 (부분 일치)" autocomplete="off">
+            <select id="fl-kind" aria-label="종류 필터">
+              <option value="">전체 종류</option>
+              <option value="http">HTTP</option>
+              <option value="websocket">WebSocket</option>
+              <option value="tls_failed">TLS 실패</option>
+              <option value="tls_ok">TLS 협상</option>
+              <option value="tcp">TCP</option>
+            </select>
+            <select id="fl-attr" aria-label="귀속 필터">
+              <option value="">전체 귀속</option>
+              <option value="exact">확정 이상</option>
+              <option value="strong">높음 이상</option>
+              <option value="probable">중간 이상</option>
+            </select>
+            <select id="fl-session" class="fl-filter" aria-label="세션 필터"><option value="">전체 세션</option></select>
+            <select id="fl-tag" class="fl-filter" aria-label="플래그 필터"><option value="">전체 플래그</option></select>
+            <span id="fl-count" class="muted fl-count">0 / 0 플로우</span>
+          </div>
+          <span class="btn-group btn-group-end" role="group" aria-label="플로우 목록 표시">
+            <button id="fl-hosts" class="btn btn-ghost btn-sm" type="button" aria-pressed="false" title="호스트별 집계 (분류·건수·복호화·핸드셰이크 실패·평문·민감)">호스트 목록</button>
+            <button id="fl-pause" class="btn btn-ghost btn-sm" type="button" aria-pressed="false">일시정지</button>
+          </span>
+        </div>
+        <div id="flows-split" class="flows-split">
+          <div class="pane-scroll flows-scroll">
+            <table id="flows-table" class="pane-table flows-table">
+              <colgroup>
+                <col class="pc-ts"><col class="pc-kind"><col class="pc-method"><col class="pc-host"><col class="pc-path"><col class="pc-status"><col class="pc-tls"><col class="pc-attr"><col class="pc-flags">
+              </colgroup>
+              <thead>
+                <tr><th scope="col">시각</th><th scope="col">종류</th><th scope="col">메서드</th><th scope="col">호스트</th><th scope="col">경로</th><th scope="col">상태</th><th scope="col">TLS</th><th scope="col">귀속</th><th scope="col">플래그</th></tr>
+              </thead>
+              <tbody id="flows-rows"></tbody>
+            </table>
+            <div class="flows-foot"><button id="fl-more" class="btn btn-ghost btn-sm" type="button" hidden>더 보기</button></div>
+            <table id="flows-hosts" class="pane-table hosts-table" hidden>
+              <colgroup>
+                <col class="pc-host-wide"><col class="pc-class"><col class="pc-num"><col class="pc-num"><col class="pc-num-wide"><col class="pc-num"><col class="pc-num"><col class="pc-when"><col class="pc-when">
+              </colgroup>
+              <thead>
+                <tr><th scope="col">호스트</th><th scope="col">분류</th><th scope="col">건수</th><th scope="col">복호화</th><th scope="col">핸드셰이크 실패</th><th scope="col">평문</th><th scope="col">민감</th><th scope="col">최초</th><th scope="col">최근</th></tr>
+              </thead>
+              <tbody id="flows-hosts-rows"></tbody>
+            </table>
+          </div>
+          <div id="flow-detail" class="flow-detail" role="region" aria-label="플로우 상세" hidden></div>
+        </div>
+      </div>
+    </section>
+
+    <aside id="detail" class="card detail" hidden aria-labelledby="detail-title">
+      <header class="detail-head">
+        <div class="detail-id-row">
+          <span id="detail-id" class="mono detail-id"></span>
+          <span id="detail-status" class="detail-status"></span>
+          <span id="detail-lock" class="lock" hidden title="수동 판정으로 고정됨 (자동 점검이 덮어쓰지 않음)">고정</span>
+          <span class="toolbar-spacer"></span>
+          <button id="btn-close-detail" class="btn btn-ghost btn-sm" type="button" aria-label="상세 패널 닫기">닫기</button>
+        </div>
+        <h2 id="detail-title" class="detail-title"></h2>
+        <div id="detail-tags" class="detail-tags"></div>
+      </header>
+      <div class="detail-body">
+        <section class="detail-section">
+          <h3>표준 매핑</h3>
+          <dl id="standards" class="standards"></dl>
+        </section>
+        <section class="detail-section">
+          <h3>입력 경로</h3>
+          <dl id="inputs" class="standards inputs" title="증적의 상대 경로 기준이 되는 정적 분석 입력 (xraygun.yaml target)"></dl>
+        </section>
+        <section class="detail-section">
+          <h3>설명</h3>
+          <p id="description" class="description"></p>
+        </section>
+        <section class="detail-section">
+          <h3>점검 절차</h3>
+          <pre id="howto" class="howto"></pre>
+        </section>
+        <section class="detail-section">
+          <h3>자동 점검</h3>
+          <div id="checks-meta" class="checks-meta"></div>
+          <div id="checks" class="checks"></div>
+        </section>
+        <section class="detail-section">
+          <h3>증적</h3>
+          <pre id="evidence" class="evidence"></pre>
+          <div id="evidence-files" class="evidence-files" hidden aria-label="증적 파일"></div>
+        </section>
+        <section class="detail-section">
+          <h3>후킹 관찰</h3>
+          <div id="hook-observations" class="observations" title="항목에 연결된 후킹 스크립트의 이벤트 또는 항목을 지목한 이벤트 (최근 20건)"></div>
+        </section>
+        <section class="detail-section">
+          <h3>트래픽</h3>
+          <div id="flow-observations" class="observations" title="flow.* 결과가 근거로 삼은 플로우 (클릭: 트래픽 패널의 플로우 상세)"></div>
+        </section>
+        <section class="detail-section">
+          <h3>수동 지정 증적</h3>
+          <div id="pinned-evidence" class="pinned" title="점검자가 플로우·후킹 이벤트를 이 항목의 증적으로 지정한 목록 (자동 점검·초기화에도 유지)"></div>
+        </section>
+        <section class="detail-section">
+          <h3>비고</h3>
+          <textarea id="note" class="note" rows="3" placeholder="판정 근거, 재현 절차, 참고 사항" aria-label="비고"></textarea>
+          <div id="auto-summary" class="auto-summary muted" hidden title="점검자 비고와 별도로 자동 점검이 기록한 최근 집계 요약"></div>
+          <div class="actions">
+            <button id="btn-note-save" class="btn btn-sm" type="button">비고 저장</button>
+            <span id="note-state" class="muted"></span>
+          </div>
+        </section>
+        <section class="detail-section">
+          <h3>판정</h3>
+          <div class="verdicts">
+            <button class="btn verdict st-pass" data-status="pass" type="button">양호</button>
+            <button class="btn verdict st-fail" data-status="fail" type="button">취약</button>
+            <button class="btn verdict st-review" data-status="review" type="button">확인필요</button>
+            <button class="btn verdict st-na" data-status="na" type="button">해당없음</button>
+            <button class="btn verdict st-pending" data-status="pending" type="button" title="수동 판정 해제 후 미점검으로 되돌림 (결과·증적 초기화)">초기화</button>
+            <button id="btn-rerun" class="btn btn-primary" type="button" title="자동 점검 즉시 재실행">재점검</button>
+          </div>
+          <div id="detail-msg" class="detail-msg" role="status" aria-live="polite"></div>
+          <div id="detail-meta" class="muted detail-meta"></div>
+        </section>
+        <section class="detail-section">
+          <h3>이력</h3>
+          <ol id="history" class="history"></ol>
+        </section>
+      </div>
+    </aside>
+  </section>
+</main>
+<dialog id="pin-dialog" class="pin-dialog" aria-labelledby="pin-title">
+  <form method="dialog" class="pin-form">
+    <h2 id="pin-title">증적 지정</h2>
+    <p id="pin-target" class="mono muted pin-target"></p>
+    <p id="pin-items" class="muted pin-items"></p>
+    <label class="pin-label">항목
+      <select id="pin-item" aria-label="증적을 지정할 항목"></select>
+    </label>
+    <label class="pin-label">비고
+      <input id="pin-note" type="text" maxlength="200" placeholder="선택: 지정 사유·관찰 맥락" aria-label="비고">
+    </label>
+    <div class="actions pin-actions">
+      <span id="pin-msg" class="muted"></span>
+      <span class="toolbar-spacer"></span>
+      <button id="pin-cancel" class="btn" type="button">취소</button>
+      <button id="pin-submit" class="btn btn-primary" type="button">지정</button>
+    </div>
+  </form>
+</dialog>
+<script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,1371 @@
+{
+  "version": 1,
+  "generator": "f2work/tools/make_cases.py",
+  "cases": [
+    {
+      "name": "login_form_full",
+      "description": "폼 로그인 (full 마스킹): Bearer JWT·쿠키·Set-Cookie·토큰 쿼리·폼 비밀번호·JSON 토큰",
+      "settings": {
+        "mask_mode": "full",
+        "body_limit": 262144,
+        "mask_headers": true,
+        "session": "auto"
+      },
+      "secrets": [
+        "hunter2",
+        "c2lnbmF0dXJlLXZhbHVlLTAxMjM0NTY3ODk",
+        "opaque-session-token-value-0001",
+        "rt_8f3b2c1d9e7a6b5c4d3e2f1a0b9c8d7e",
+        "s3cr3t-cookie-value",
+        "set-cookie-secret-0123456789",
+        "query-access-token-abc"
+      ],
+      "capture": {
+        "flow_id": "00000000-0000-4000-8000-000000000001",
+        "message_id": 1,
+        "burp_version": "Burp Suite Professional 2025.12",
+        "listener": "127.0.0.1:8080",
+        "client_ip": "127.0.0.1",
+        "secure": true,
+        "host": "api.example.test",
+        "port": 443,
+        "server_ip": "203.0.113.10",
+        "times_ms": {
+          "request_received": 1763450001100,
+          "request_sent": 1763450001150,
+          "response_received": 1763450001300,
+          "response_sent": 1763450001320
+        },
+        "notes": "",
+        "request": {
+          "method": "POST",
+          "path": "/v1/login?lang=ko&access_token=query-access-token-abc&dup=1&dup=2",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Host",
+              "api.example.test"
+            ],
+            [
+              "Authorization",
+              "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJzdWIiOiJ1c2VyLTEiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MTcwMDAwNzIwMCwiYXVkIjpbImFwcCIsIndlYiJdfQ.c2lnbmF0dXJlLXZhbHVlLTAxMjM0NTY3ODk"
+            ],
+            [
+              "Cookie",
+              "sid=s3cr3t-cookie-value; theme=dark"
+            ],
+            [
+              "Content-Type",
+              "application/x-www-form-urlencoded"
+            ],
+            [
+              "User-Agent",
+              "ExampleApp/3.2.1 (Android 14; Pixel 7)"
+            ],
+            [
+              "Content-Length",
+              "38"
+            ]
+          ],
+          "body": {
+            "text": "user=alice&password=hunter2&remember=1"
+          }
+        },
+        "response": {
+          "status": 200,
+          "reason": "OK",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Content-Type",
+              "application/json; charset=utf-8"
+            ],
+            [
+              "Set-Cookie",
+              "session=set-cookie-secret-0123456789; Path=/; HttpOnly; Secure; SameSite=Lax"
+            ],
+            [
+              "Cache-Control",
+              "no-store"
+            ],
+            [
+              "Content-Length",
+              "139"
+            ]
+          ],
+          "body": {
+            "text": "{\"ok\": true, \"token\": \"opaque-session-token-value-0001\", \"refresh_token\": \"rt_8f3b2c1d9e7a6b5c4d3e2f1a0b9c8d7e\", \"user\": {\"name\": \"alice\"}}"
+          }
+        }
+      }
+    },
+    {
+      "name": "login_json_partial",
+      "description": "JSON 로그인 (partial 마스킹): 서명만 가림, JWT 파생 정보, 긴 경로 구간, Referer 토큰, 자격증명 이름 헤더",
+      "settings": {
+        "mask_mode": "partial",
+        "body_limit": 262144,
+        "mask_headers": true,
+        "session": "auto"
+      },
+      "secrets": [
+        "pa55w0rd!",
+        "aWQtdG9rZW4tc2lnbmF0dXJlLTk4NzY1NDMyMTA",
+        "c2lnbmF0dXJlLXZhbHVlLTAxMjM0NTY3ODk",
+        "x-session-key-secret",
+        "referer-token-value",
+        "a1B2c3D4e5F6g7H8i9J0kLmN"
+      ],
+      "capture": {
+        "flow_id": "00000000-0000-4000-8000-000000000002",
+        "message_id": 2,
+        "burp_version": "Burp Suite Professional 2025.12",
+        "listener": "127.0.0.1:8080",
+        "client_ip": "127.0.0.1",
+        "secure": true,
+        "host": "api.example.test",
+        "port": 443,
+        "server_ip": "203.0.113.10",
+        "times_ms": {
+          "request_received": 1763450002100,
+          "request_sent": 1763450002150,
+          "response_received": 1763450002300,
+          "response_sent": 1763450002320
+        },
+        "notes": "",
+        "request": {
+          "method": "POST",
+          "path": "/v2/users/a1B2c3D4e5F6g7H8i9J0kLmN/session?jwt=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InJvdGF0aW5nLTIifQ.eyJzdWIiOiJ1c2VyLTIiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MTcwMDA4NjQwMCwibmJmIjoxNjk5OTk5OTkwLCJhdWQiOiJtb2JpbGUifQ.aWQtdG9rZW4tc2lnbmF0dXJlLTk4NzY1NDMyMTA&next=%2Fhome",
+          "http_version": "HTTP/2",
+          "headers": [
+            [
+              "host",
+              "api.example.test"
+            ],
+            [
+              "content-type",
+              "application/json"
+            ],
+            [
+              "x-session-key",
+              "x-session-key-secret"
+            ],
+            [
+              "referer",
+              "https://app.example.test/start?token=referer-token-value#frag"
+            ],
+            [
+              "x-trace",
+              "trace eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJndWVzdCJ9. end"
+            ]
+          ],
+          "body": {
+            "text": "{\"username\": \"bob\", \"password\": \"pa55w0rd!\", \"pin\": 1234, \"otp\": null, \"id_token\": \"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InJvdGF0aW5nLTIifQ.eyJzdWIiOiJ1c2VyLTIiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MTcwMDA4NjQwMCwibmJmIjoxNjk5OTk5OTkwLCJhdWQiOiJtb2JpbGUifQ.aWQtdG9rZW4tc2lnbmF0dXJlLTk4NzY1NDMyMTA\", \"note\": \"eyJnot.a-jwt\"}"
+          }
+        },
+        "response": {
+          "status": 201,
+          "reason": "Created",
+          "http_version": "HTTP/2",
+          "headers": [
+            [
+              "content-type",
+              "application/json"
+            ],
+            [
+              "x-jwt",
+              "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJzdWIiOiJ1c2VyLTEiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MTcwMDAwNzIwMCwiYXVkIjpbImFwcCIsIndlYiJdfQ.c2lnbmF0dXJlLXZhbHVlLTAxMjM0NTY3ODk"
+            ]
+          ],
+          "body": {
+            "text": "{\"access_token\": \"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJzdWIiOiJ1c2VyLTEiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MTcwMDAwNzIwMCwiYXVkIjpbImFwcCIsIndlYiJdfQ.c2lnbmF0dXJlLXZhbHVlLTAxMjM0NTY3ODk\", \"expires_in\": 3600, \"profile\": {\"email\": \"bob@example.test\"}}"
+          }
+        }
+      }
+    },
+    {
+      "name": "gzip_json_response",
+      "description": "gzip 응답 해제 후 JSON 키 마스킹 (Content-Length 는 압축 크기)",
+      "settings": {
+        "mask_mode": "full",
+        "body_limit": 262144,
+        "mask_headers": true,
+        "session": "auto"
+      },
+      "secrets": [
+        "item-secret-0001",
+        "gzip-body-token-9999"
+      ],
+      "capture": {
+        "flow_id": "00000000-0000-4000-8000-000000000003",
+        "message_id": 3,
+        "burp_version": "Burp Suite Professional 2025.12",
+        "listener": "127.0.0.1:8080",
+        "client_ip": "127.0.0.1",
+        "secure": true,
+        "host": "api.example.test",
+        "port": 443,
+        "server_ip": "203.0.113.10",
+        "times_ms": {
+          "request_received": 1763450003100,
+          "request_sent": 1763450003150,
+          "response_received": 1763450003300,
+          "response_sent": 1763450003320
+        },
+        "notes": "",
+        "request": {
+          "method": "GET",
+          "path": "/v1/items?page=2",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Host",
+              "api.example.test"
+            ],
+            [
+              "Accept-Encoding",
+              "gzip"
+            ]
+          ],
+          "body": null
+        },
+        "response": {
+          "status": 200,
+          "reason": "OK",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Content-Type",
+              "application/json"
+            ],
+            [
+              "Content-Encoding",
+              "gzip"
+            ],
+            [
+              "Vary",
+              "Accept-Encoding"
+            ]
+          ],
+          "body": {
+            "b64": "H4sIAAAAAAAA/33UTW7CMBiE4atEXmOJmeEvXKXqpiWqoqqAIBuKuHtd2sVkM95Yzveu/Mi5l3Eavq5l373cy3ho+3LRlevwfhmmdnhO69+xLtsqj0X3HyKFsJAppIVKoSxcpXBl4TqFaws3KdxYuE3h1sJdCncW9ins/cITDWY0yQZug4QDx0HSgesg8cB5kHzgPkhAcCAkIbgQEhGcCMkIbsRkRDdiMuLs/SQjuhGTEd2IyYhuxGREN2IyohsxGdGNmIzoRkxGdCMlI7mRkpHcSMlIs59cMpIbKRnJjZSM5EZKRnIjJSO5kZKR3EjJSM3otc2n0+dw/B1/fI/n+nY63OrzU+3bKo8fRnQFprIGAAA="
+          }
+        }
+      }
+    },
+    {
+      "name": "gzip_truncated",
+      "description": "압축 해제 상한(본문 상한 + 4 KiB) 도달: size 미상, truncated, sha256 은 전송 바이트 해시",
+      "settings": {
+        "mask_mode": "full",
+        "body_limit": 64,
+        "mask_headers": true,
+        "session": "auto"
+      },
+      "secrets": [
+        "never-seen-secret"
+      ],
+      "capture": {
+        "flow_id": "00000000-0000-4000-8000-000000000004",
+        "message_id": 4,
+        "burp_version": "Burp Suite Professional 2025.12",
+        "listener": "127.0.0.1:8080",
+        "client_ip": "127.0.0.1",
+        "secure": true,
+        "host": "api.example.test",
+        "port": 443,
+        "server_ip": "203.0.113.10",
+        "times_ms": {
+          "request_received": 1763450004100,
+          "request_sent": 1763450004150,
+          "response_received": 1763450004300,
+          "response_sent": 1763450004320
+        },
+        "notes": "",
+        "request": {
+          "method": "GET",
+          "path": "/v1/logs",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Host",
+              "api.example.test"
+            ]
+          ],
+          "body": null
+        },
+        "response": {
+          "status": 200,
+          "reason": "OK",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Content-Type",
+              "application/json"
+            ],
+            [
+              "Content-Encoding",
+              "gzip"
+            ]
+          ],
+          "body": {
+            "b64": "H4sIAAAAAAAA/+3cwQ2CUBQAwVbIO2sDdIPwQA0B8z+BA7F3tQovc9lMFXvGvE7RNtHd+iHH6f54EhERERERERERERERERERERERERERERERERERERERERERERERERHRPxWXJl5drcdaht8vbsk9y7VmLt/0Jbd4fwBlOgyYTE4AAA=="
+          }
+        }
+      }
+    },
+    {
+      "name": "chunked_text",
+      "description": "Transfer-Encoding: chunked 원문 해제 후 JSON 마스킹 (한글 UTF-8)",
+      "settings": {
+        "mask_mode": "full",
+        "body_limit": 262144,
+        "mask_headers": true,
+        "session": "auto"
+      },
+      "secrets": [
+        "chunked-session-secret"
+      ],
+      "capture": {
+        "flow_id": "00000000-0000-4000-8000-000000000005",
+        "message_id": 5,
+        "burp_version": "Burp Suite Professional 2025.12",
+        "listener": "127.0.0.1:8080",
+        "client_ip": "127.0.0.1",
+        "secure": true,
+        "host": "api.example.test",
+        "port": 443,
+        "server_ip": "203.0.113.10",
+        "times_ms": {
+          "request_received": 1763450005100,
+          "request_sent": 1763450005150,
+          "response_received": 1763450005300,
+          "response_sent": 1763450005320
+        },
+        "notes": "",
+        "request": {
+          "method": "GET",
+          "path": "/v1/hello",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Host",
+              "api.example.test"
+            ]
+          ],
+          "body": null
+        },
+        "response": {
+          "status": 200,
+          "reason": "OK",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Content-Type",
+              "application/json; charset=utf-8"
+            ],
+            [
+              "Transfer-Encoding",
+              "chunked"
+            ]
+          ],
+          "body": {
+            "b64": "MTENCnsic2Vzc2lvbiI6ICJjaHVuDQoxMQ0Ka2VkLXNlc3Npb24tc2VjcmUNCjExDQp0IiwgIm1lc3NhZ2UiOiAi7A0KMTENCpWI64WV7ZWY7IS47JqUIOuwDQpmDQqY6rCR7Iq164uI64ukIn0NCjANCg0K"
+          }
+        }
+      }
+    },
+    {
+      "name": "brotli_json",
+      "description": "Content-Encoding: br 해제 (jar 에 포함한 org.brotli:dec)",
+      "settings": {
+        "mask_mode": "full",
+        "body_limit": 262144,
+        "mask_headers": true,
+        "session": "auto"
+      },
+      "secrets": [
+        "brotli-refresh-secret"
+      ],
+      "capture": {
+        "flow_id": "00000000-0000-4000-8000-000000000006",
+        "message_id": 6,
+        "burp_version": "Burp Suite Professional 2025.12",
+        "listener": "127.0.0.1:8080",
+        "client_ip": "127.0.0.1",
+        "secure": true,
+        "host": "api.example.test",
+        "port": 443,
+        "server_ip": "203.0.113.10",
+        "times_ms": {
+          "request_received": 1763450006100,
+          "request_sent": 1763450006150,
+          "response_received": 1763450006300,
+          "response_sent": 1763450006320
+        },
+        "notes": "",
+        "request": {
+          "method": "GET",
+          "path": "/v1/br",
+          "http_version": "HTTP/2",
+          "headers": [
+            [
+              "host",
+              "api.example.test"
+            ],
+            [
+              "accept-encoding",
+              "br, gzip"
+            ]
+          ],
+          "body": null
+        },
+        "response": {
+          "status": 200,
+          "reason": "",
+          "http_version": "HTTP/2",
+          "headers": [
+            [
+              "content-type",
+              "application/json"
+            ],
+            [
+              "content-encoding",
+              "br"
+            ]
+          ],
+          "body": {
+            "b64": "G1UAMJwHdiw3oqN5NwsjVDqI21I9yz6UpyoiHgyCIBybGGLT4gStStoA8YCLH0eMFif9qwEH2IAjDLeWcoieYO0+DI+151CQnkNCLCzT2CmhkmHl++IC",
+            "parity_plain_b64": "eyJyZWZyZXNoX3Rva2VuIjogImJyb3RsaS1yZWZyZXNoLXNlY3JldCIsICJpdGVtcyI6IFsiYSIsICJiIl0sICJub3RpY2UiOiAiYnIg7ZW07KCcIn0="
+          }
+        }
+      }
+    },
+    {
+      "name": "binary_png",
+      "description": "이미지 응답: base64 전송, 본문 상한 16바이트 truncated",
+      "settings": {
+        "mask_mode": "full",
+        "body_limit": 16,
+        "mask_headers": true,
+        "session": "auto"
+      },
+      "secrets": [],
+      "capture": {
+        "flow_id": "00000000-0000-4000-8000-000000000007",
+        "message_id": 7,
+        "burp_version": "Burp Suite Professional 2025.12",
+        "listener": "127.0.0.1:8080",
+        "client_ip": "127.0.0.1",
+        "secure": true,
+        "host": "cdn.example.test",
+        "port": 443,
+        "server_ip": "203.0.113.20",
+        "times_ms": {
+          "request_received": 1763450007100,
+          "request_sent": 1763450007150,
+          "response_received": 1763450007300,
+          "response_sent": 1763450007320
+        },
+        "notes": "",
+        "request": {
+          "method": "GET",
+          "path": "/img/logo.png",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Host",
+              "cdn.example.test"
+            ]
+          ],
+          "body": null
+        },
+        "response": {
+          "status": 200,
+          "reason": "OK",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Content-Type",
+              "image/png"
+            ]
+          ],
+          "body": {
+            "b64": "iVBORw0KGgoAAAANSUhEUgABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8="
+          }
+        }
+      }
+    },
+    {
+      "name": "http_cleartext_ipv6",
+      "description": "평문 HTTP, IPv6 대상(괄호 URL), 절대 형식 요청 대상 → 원점 형식, IPv6 루프백 기기",
+      "settings": {
+        "mask_mode": "full",
+        "body_limit": 262144,
+        "mask_headers": true,
+        "session": "auto"
+      },
+      "secrets": [
+        "plain-password-123",
+        "redirect-sid-77"
+      ],
+      "capture": {
+        "flow_id": "00000000-0000-4000-8000-000000000008",
+        "message_id": 8,
+        "burp_version": "Burp Suite Professional 2025.12",
+        "listener": "[::1]:8080",
+        "client_ip": "::1",
+        "secure": false,
+        "host": "2001:db8::10",
+        "port": 8080,
+        "server_ip": "2001:db8::10",
+        "times_ms": {
+          "request_received": 1763450008100,
+          "request_sent": 1763450008150,
+          "response_received": 1763450008300,
+          "response_sent": 1763450008320
+        },
+        "notes": "",
+        "request": {
+          "method": "POST",
+          "path": "http://[2001:db8::10]:8080/plain/login?q=1",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Host",
+              "[2001:db8::10]:8080"
+            ],
+            [
+              "Content-Type",
+              "application/x-www-form-urlencoded"
+            ]
+          ],
+          "body": {
+            "text": "id=kim&password=plain-password-123"
+          }
+        },
+        "response": {
+          "status": 302,
+          "reason": "Found",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Location",
+              "/plain/home?sid=redirect-sid-77"
+            ],
+            [
+              "Content-Length",
+              "0"
+            ]
+          ],
+          "body": null
+        }
+      }
+    },
+    {
+      "name": "no_request_record",
+      "description": "요청 처리기 기록 없음(확장 로드 직후): 응답 반환 시각만, 기기 IP 미상, 대상 IP 미상, Burp 주석",
+      "settings": {
+        "mask_mode": "full",
+        "body_limit": 262144,
+        "mask_headers": true,
+        "session": "cap-burp"
+      },
+      "secrets": [],
+      "capture": {
+        "flow_id": "00000000-0000-4000-8000-000000000009",
+        "message_id": 9,
+        "burp_version": "Burp Suite Professional 2025.12",
+        "listener": "*:8080",
+        "client_ip": null,
+        "secure": true,
+        "host": "api.example.test",
+        "port": 443,
+        "server_ip": null,
+        "times_ms": {
+          "request_received": null,
+          "request_sent": null,
+          "response_received": null,
+          "response_sent": 1763450009999
+        },
+        "notes": "시험자 메모: 로그아웃 직후 요청",
+        "request": {
+          "method": "HEAD",
+          "path": "",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Host",
+              "api.example.test:443"
+            ]
+          ],
+          "body": null
+        },
+        "response": {
+          "status": 204,
+          "reason": "No Content",
+          "http_version": "HTTP/1.1",
+          "headers": [],
+          "body": null
+        }
+      }
+    },
+    {
+      "name": "public_key_query",
+      "description": "공개 API 키 형식(AIza…) 값의 토큰 키 → derived.public_key_params, 값은 마스킹",
+      "settings": {
+        "mask_mode": "full",
+        "body_limit": 262144,
+        "mask_headers": true,
+        "session": "auto"
+      },
+      "secrets": [
+        "AIzaSyD-EXAMPLE-public-key-0123456789ab",
+        "maps-session-abc123"
+      ],
+      "capture": {
+        "flow_id": "00000000-0000-4000-8000-000000000010",
+        "message_id": 10,
+        "burp_version": "Burp Suite Professional 2025.12",
+        "listener": "127.0.0.1:8080",
+        "client_ip": "127.0.0.1",
+        "secure": true,
+        "host": "maps.example.test",
+        "port": 443,
+        "server_ip": "203.0.113.10",
+        "times_ms": {
+          "request_received": 1763450010100,
+          "request_sent": 1763450010150,
+          "response_received": 1763450010300,
+          "response_sent": 1763450010320
+        },
+        "notes": "",
+        "request": {
+          "method": "GET",
+          "path": "/maps/api/geocode/json?address=Seoul&key=AIzaSyD-EXAMPLE-public-key-0123456789ab&session=maps-session-abc123",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Host",
+              "maps.example.test"
+            ]
+          ],
+          "body": null
+        },
+        "response": {
+          "status": 200,
+          "reason": "OK",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Content-Type",
+              "application/json"
+            ]
+          ],
+          "body": {
+            "text": "{\"status\":\"OK\",\"results\":[]}"
+          }
+        }
+      }
+    },
+    {
+      "name": "unicode_bodies",
+      "description": "euc-kr 폼(한글 키), 보조 평면 문자 비밀값 길이(코드 포인트), 이스케이프 문자열·카드 번호 키",
+      "settings": {
+        "mask_mode": "full",
+        "body_limit": 262144,
+        "mask_headers": true,
+        "session": "auto"
+      },
+      "secrets": [
+        "비밀𠮷값",
+        "4111-1111-1111-1111",
+        "비밀값"
+      ],
+      "capture": {
+        "flow_id": "00000000-0000-4000-8000-000000000011",
+        "message_id": 11,
+        "burp_version": "Burp Suite Professional 2025.12",
+        "listener": "127.0.0.1:8080",
+        "client_ip": "127.0.0.1",
+        "secure": true,
+        "host": "api.example.test",
+        "port": 443,
+        "server_ip": "203.0.113.10",
+        "times_ms": {
+          "request_received": 1763450011100,
+          "request_sent": 1763450011150,
+          "response_received": 1763450011300,
+          "response_sent": 1763450011320
+        },
+        "notes": "",
+        "request": {
+          "method": "POST",
+          "path": "/v1/kr",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Host",
+              "api.example.test"
+            ],
+            [
+              "Content-Type",
+              "application/x-www-form-urlencoded; charset=euc-kr"
+            ]
+          ],
+          "body": {
+            "b64": "vsbAzLXwPcirsea1vya68bnQufjIoz268bnQsKo="
+          }
+        },
+        "response": {
+          "status": 200,
+          "reason": "OK",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Content-Type",
+              "application/json; charset=utf-8"
+            ]
+          ],
+          "body": {
+            "text": "{\"password\": \"비밀𠮷값\", \"pin_code\": \"12\\\"34\", \"memo\": \"\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\\\\u00e9\", \"card_number\": \"4111-1111-1111-1111\"}"
+          }
+        }
+      }
+    },
+    {
+      "name": "multipart_and_xml",
+      "description": "multipart 비밀번호 부분, XML 네임스페이스 token 요소",
+      "settings": {
+        "mask_mode": "full",
+        "body_limit": 262144,
+        "mask_headers": true,
+        "session": "auto"
+      },
+      "secrets": [
+        "multipart-pass-1",
+        "xml-token-secret-55"
+      ],
+      "capture": {
+        "flow_id": "00000000-0000-4000-8000-000000000012",
+        "message_id": 12,
+        "burp_version": "Burp Suite Professional 2025.12",
+        "listener": "127.0.0.1:8080",
+        "client_ip": "127.0.0.1",
+        "secure": true,
+        "host": "api.example.test",
+        "port": 443,
+        "server_ip": "203.0.113.10",
+        "times_ms": {
+          "request_received": 1763450012100,
+          "request_sent": 1763450012150,
+          "response_received": 1763450012300,
+          "response_sent": 1763450012320
+        },
+        "notes": "",
+        "request": {
+          "method": "POST",
+          "path": "/v1/upload",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Host",
+              "api.example.test"
+            ],
+            [
+              "Content-Type",
+              "multipart/form-data; boundary=b0undary"
+            ]
+          ],
+          "body": {
+            "text": "--b0undary\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nmultipart-pass-1\r\n--b0undary\r\nContent-Disposition: form-data; name=\"profile\"; filename=\"me.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b0undary\r\nContent-Disposition: form-data; name=\"email\"\r\n\r\nuser@example.test\r\n--b0undary--\r\n"
+          }
+        },
+        "response": {
+          "status": 200,
+          "reason": "OK",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Content-Type",
+              "application/xml"
+            ]
+          ],
+          "body": {
+            "text": "<?xml version=\"1.0\"?><auth><user>alice</user><ns:token type=\"bearer\">xml-token-secret-55</ns:token><password></password></auth>"
+          }
+        }
+      }
+    },
+    {
+      "name": "utf16_no_bom",
+      "description": "charset=utf-16, BOM 없음 → 리틀 엔디언 해석 (Python utf-16 과 같음), NUL 포함이지만 텍스트",
+      "settings": {
+        "mask_mode": "full",
+        "body_limit": 262144,
+        "mask_headers": true,
+        "session": "auto"
+      },
+      "secrets": [
+        "utf16-secret-value"
+      ],
+      "capture": {
+        "flow_id": "00000000-0000-4000-8000-000000000013",
+        "message_id": 13,
+        "burp_version": "Burp Suite Professional 2025.12",
+        "listener": "127.0.0.1:8080",
+        "client_ip": "127.0.0.1",
+        "secure": true,
+        "host": "api.example.test",
+        "port": 443,
+        "server_ip": "203.0.113.10",
+        "times_ms": {
+          "request_received": 1763450013100,
+          "request_sent": 1763450013150,
+          "response_received": 1763450013300,
+          "response_sent": 1763450013320
+        },
+        "notes": "",
+        "request": {
+          "method": "GET",
+          "path": "/v1/u16",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Host",
+              "api.example.test"
+            ]
+          ],
+          "body": null
+        },
+        "response": {
+          "status": 200,
+          "reason": "OK",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Content-Type",
+              "text/plain; charset=utf-16"
+            ]
+          ],
+          "body": {
+            "b64": "ewAiAHMAZQBjAHIAZQB0ACIAOgAgACIAdQB0AGYAMQA2AC0AcwBlAGMAcgBlAHQALQB2AGEAbAB1AGUAIgAsACAAIgBtAHMAZwAiADoAIAAiAACsmLDksiIAfQA="
+          }
+        }
+      }
+    },
+    {
+      "name": "large_identity",
+      "description": "5 MiB 텍스트 본문: 전체 SHA-256, 앞부분만 보관, 본문 상한 1024 truncated",
+      "settings": {
+        "mask_mode": "full",
+        "body_limit": 1024,
+        "mask_headers": true,
+        "session": "auto"
+      },
+      "secrets": [],
+      "capture": {
+        "flow_id": "00000000-0000-4000-8000-000000000014",
+        "message_id": 14,
+        "burp_version": "Burp Suite Professional 2025.12",
+        "listener": "127.0.0.1:8080",
+        "client_ip": "127.0.0.1",
+        "secure": true,
+        "host": "api.example.test",
+        "port": 443,
+        "server_ip": "203.0.113.10",
+        "times_ms": {
+          "request_received": 1763450014100,
+          "request_sent": 1763450014150,
+          "response_received": 1763450014300,
+          "response_sent": 1763450014320
+        },
+        "notes": "",
+        "request": {
+          "method": "GET",
+          "path": "/v1/dump",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Host",
+              "api.example.test"
+            ]
+          ],
+          "body": null
+        },
+        "response": {
+          "status": 200,
+          "reason": "OK",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Content-Type",
+              "text/plain"
+            ]
+          ],
+          "body": {
+            "repeat": {
+              "text": "xraygun-",
+              "count": 750000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "deflate_raw",
+      "description": "Content-Encoding: deflate 의 raw 스트림 (zlib 래퍼 실패 후 raw 재시도)",
+      "settings": {
+        "mask_mode": "full",
+        "body_limit": 262144,
+        "mask_headers": true,
+        "session": "auto"
+      },
+      "secrets": [
+        "deflate-api-key-secret"
+      ],
+      "capture": {
+        "flow_id": "00000000-0000-4000-8000-000000000015",
+        "message_id": 15,
+        "burp_version": "Burp Suite Professional 2025.12",
+        "listener": "127.0.0.1:8080",
+        "client_ip": "127.0.0.1",
+        "secure": true,
+        "host": "api.example.test",
+        "port": 443,
+        "server_ip": "203.0.113.10",
+        "times_ms": {
+          "request_received": 1763450015100,
+          "request_sent": 1763450015150,
+          "response_received": 1763450015300,
+          "response_sent": 1763450015320
+        },
+        "notes": "",
+        "request": {
+          "method": "GET",
+          "path": "/v1/deflate",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Host",
+              "api.example.test"
+            ]
+          ],
+          "body": null
+        },
+        "response": {
+          "status": 200,
+          "reason": "OK",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Content-Type",
+              "application/json"
+            ],
+            [
+              "Content-Encoding",
+              "deflate"
+            ]
+          ],
+          "body": {
+            "b64": "q1ZKLMiMz06tVLJSUEpJTctJLEnVBQrpAoV0i1OTi1JLlHQUlPKzgfIlRaWptQA="
+          }
+        }
+      }
+    },
+    {
+      "name": "undecodable_bodies",
+      "description": "손상 gzip(CRC 불일치) 요청 본문과 zstd 응답 본문: 해제하지 않음(decoded=false)",
+      "settings": {
+        "mask_mode": "full",
+        "body_limit": 262144,
+        "mask_headers": true,
+        "session": "auto"
+      },
+      "secrets": [],
+      "capture": {
+        "flow_id": "00000000-0000-4000-8000-000000000016",
+        "message_id": 16,
+        "burp_version": "Burp Suite Professional 2025.12",
+        "listener": "127.0.0.1:8080",
+        "client_ip": "127.0.0.1",
+        "secure": true,
+        "host": "api.example.test",
+        "port": 443,
+        "server_ip": "203.0.113.10",
+        "times_ms": {
+          "request_received": 1763450016100,
+          "request_sent": 1763450016150,
+          "response_received": 1763450016300,
+          "response_sent": 1763450016320
+        },
+        "notes": "",
+        "request": {
+          "method": "POST",
+          "path": "/v1/blob",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Host",
+              "api.example.test"
+            ],
+            [
+              "Content-Type",
+              "text/plain"
+            ],
+            [
+              "Content-Encoding",
+              "gzip"
+            ]
+          ],
+          "body": {
+            "b64": "H4sIAAAAAAAA/0vOLyoqLShJTVEoSKzMyU9MAQAAAAAAAAAAAA=="
+          }
+        },
+        "response": {
+          "status": 200,
+          "reason": "OK",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Content-Type",
+              "application/json"
+            ],
+            [
+              "Content-Encoding",
+              "zstd"
+            ]
+          ],
+          "body": {
+            "b64": "KLUv/SQAsQAAaGVsbG8BAAA="
+          }
+        }
+      }
+    },
+    {
+      "name": "headers_unmasked",
+      "description": "xraygun_mask_headers=false: 헤더 원문 전송(서버 수집 단계에서 마스킹), 본문·URL 은 마스킹",
+      "settings": {
+        "mask_mode": "full",
+        "body_limit": 262144,
+        "mask_headers": false,
+        "session": "auto"
+      },
+      "secrets": [
+        "body-password-xyz",
+        "url-token-xyz"
+      ],
+      "capture": {
+        "flow_id": "00000000-0000-4000-8000-000000000017",
+        "message_id": 17,
+        "burp_version": "Burp Suite Professional 2025.12",
+        "listener": "127.0.0.1:8080",
+        "client_ip": "127.0.0.1",
+        "secure": true,
+        "host": "api.example.test",
+        "port": 443,
+        "server_ip": "203.0.113.10",
+        "times_ms": {
+          "request_received": 1763450017100,
+          "request_sent": 1763450017150,
+          "response_received": 1763450017300,
+          "response_sent": 1763450017320
+        },
+        "notes": "",
+        "request": {
+          "method": "POST",
+          "path": "/v1/raw?token=url-token-xyz",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Host",
+              "api.example.test"
+            ],
+            [
+              "Authorization",
+              "Basic YWxpY2U6aHVudGVyMg=="
+            ],
+            [
+              "Content-Type",
+              "application/json"
+            ]
+          ],
+          "body": {
+            "text": "{\"password\":\"body-password-xyz\"}"
+          }
+        },
+        "response": {
+          "status": 401,
+          "reason": "Unauthorized",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "WWW-Authenticate",
+              "Bearer realm=\"api\""
+            ]
+          ],
+          "body": {
+            "text": "denied"
+          }
+        }
+      }
+    },
+    {
+      "name": "euc_kr_json_response",
+      "description": "EUC-KR JSON 응답 (charset=EUC-KR): 한국어 키 계좌번호·비밀번호 값 마스킹, 조합 순서열까지 Python euc_kr 와 같은 해석",
+      "settings": {
+        "mask_mode": "full",
+        "body_limit": 262144,
+        "mask_headers": true,
+        "session": "auto"
+      },
+      "secrets": [
+        "110-123-456789",
+        "q1w2e3r4"
+      ],
+      "capture": {
+        "flow_id": "00000000-0000-4000-8000-000000000018",
+        "message_id": 18,
+        "burp_version": "Burp Suite Professional 2025.12",
+        "listener": "127.0.0.1:8080",
+        "client_ip": "127.0.0.1",
+        "secure": true,
+        "host": "legacy.example.test",
+        "port": 443,
+        "server_ip": "203.0.113.10",
+        "times_ms": {
+          "request_received": 1763450018100,
+          "request_sent": 1763450018150,
+          "response_received": 1763450018300,
+          "response_sent": 1763450018320
+        },
+        "notes": "",
+        "request": {
+          "method": "GET",
+          "path": "/my/account",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Host",
+              "legacy.example.test"
+            ]
+          ],
+          "body": null
+        },
+        "response": {
+          "status": 200,
+          "reason": "OK",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Content-Type",
+              "application/json; charset=EUC-KR"
+            ],
+            [
+              "Content-Length",
+              "85"
+            ]
+          ],
+          "body": {
+            "b64": "eyK8urjtIjoiyKux5rW/IiwisOjBwrn4yKMiOiIxMTAtMTIzLTQ1Njc4OSIsIrrxudC5+MijIjoicTF3MmUzcjQiLCK+yLO7IjoipNSkoaS/pNQifQ=="
+          }
+        }
+      }
+    },
+    {
+      "name": "cp949_form_request",
+      "description": "charset=ks_c_5601-1987 폼 요청 (Python 은 euc_kr 로 해석, cp949 전용 문자는 대체 문자)·cp949 HTML 응답: 계좌·비밀번호 값 마스킹",
+      "settings": {
+        "mask_mode": "full",
+        "body_limit": 262144,
+        "mask_headers": true,
+        "session": "auto"
+      },
+      "secrets": [
+        "110-123-456789",
+        "pw-cp949-secret"
+      ],
+      "capture": {
+        "flow_id": "00000000-0000-4000-8000-000000000019",
+        "message_id": 19,
+        "burp_version": "Burp Suite Professional 2025.12",
+        "listener": "127.0.0.1:8080",
+        "client_ip": "127.0.0.1",
+        "secure": true,
+        "host": "legacy.example.test",
+        "port": 443,
+        "server_ip": "203.0.113.10",
+        "times_ms": {
+          "request_received": 1763450019100,
+          "request_sent": 1763450019150,
+          "response_received": 1763450019300,
+          "response_sent": 1763450019320
+        },
+        "notes": "",
+        "request": {
+          "method": "POST",
+          "path": "/legacy/login",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Host",
+              "legacy.example.test"
+            ],
+            [
+              "Content-Type",
+              "application/x-www-form-urlencoded; charset=ks_c_5601-1987"
+            ],
+            [
+              "Content-Length",
+              "66"
+            ]
+          ],
+          "body": {
+            "b64": "vLq47T3Iq7Hmtb8msOjBwj0xMTAtMTIzLTQ1Njc4OSa68bnQufjIoz1wdy1jcDk0OS1zZWNyZXQmurC47T2MY7nm"
+          }
+        },
+        "response": {
+          "status": 200,
+          "reason": "OK",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Content-Type",
+              "text/html; charset=cp949"
+            ],
+            [
+              "Content-Length",
+              "50"
+            ]
+          ],
+          "body": {
+            "b64": "PGh0bWw+PGJvZHk+jGO55rCix88gyK+/tSwgsOjBwiDIrsDOPC9ib2R5PjwvaHRtbD4="
+          }
+        }
+      }
+    },
+    {
+      "name": "utf16le_latin1_bodies",
+      "description": "charset=utf-16-le JSON 응답·charset=latin-1 폼 요청: Python 코덱 이름 해석(utf_16_le·latin_1)과 같은 결과, 비밀번호·토큰 값 마스킹",
+      "settings": {
+        "mask_mode": "full",
+        "body_limit": 262144,
+        "mask_headers": true,
+        "session": "auto"
+      },
+      "secrets": [
+        "hunter2-utf16",
+        "tok-utf16-abc-123",
+        "secret-latin1-value"
+      ],
+      "capture": {
+        "flow_id": "00000000-0000-4000-8000-000000000020",
+        "message_id": 20,
+        "burp_version": "Burp Suite Professional 2025.12",
+        "listener": "127.0.0.1:8080",
+        "client_ip": "127.0.0.1",
+        "secure": true,
+        "host": "api.example.test",
+        "port": 443,
+        "server_ip": "203.0.113.10",
+        "times_ms": {
+          "request_received": 1763450020100,
+          "request_sent": 1763450020150,
+          "response_received": 1763450020300,
+          "response_sent": 1763450020320
+        },
+        "notes": "",
+        "request": {
+          "method": "POST",
+          "path": "/v1/profile",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Host",
+              "api.example.test"
+            ],
+            [
+              "Content-Type",
+              "application/x-www-form-urlencoded; charset=latin-1"
+            ]
+          ],
+          "body": {
+            "b64": "bm9tPVJlbullJnBhc3N3b3JkPXNlY3JldC1sYXRpbjEtdmFsdWU="
+          }
+        },
+        "response": {
+          "status": 200,
+          "reason": "OK",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Content-Type",
+              "application/json; charset=utf-16-le"
+            ]
+          ],
+          "body": {
+            "b64": "ewAiAHAAYQBzAHMAdwBvAHIAZAAiADoAIgBoAHUAbgB0AGUAcgAyAC0AdQB0AGYAMQA2ACIALAAiAHQAbwBrAGUAbgAiADoAIgB0AG8AawAtAHUAdABmADEANgAtAGEAYgBjAC0AMQAyADMAIgAsACIAbQBzAGcAIgA6ACIAAKyYsCIAfQA="
+          }
+        }
+      }
+    },
+    {
+      "name": "utf8_surrogate_bytes",
+      "description": "UTF-8 서로게이트 인코딩 바이트(ED A0 80)·쿼리 %ED%A0%80: Python 처럼 바이트마다 대체 문자, 가린 값 길이 동일",
+      "settings": {
+        "mask_mode": "full",
+        "body_limit": 262144,
+        "mask_headers": true,
+        "session": "auto"
+      },
+      "secrets": [
+        "tok-sur-0001",
+        "pw-surrogate-0001"
+      ],
+      "capture": {
+        "flow_id": "00000000-0000-4000-8000-000000000021",
+        "message_id": 21,
+        "burp_version": "Burp Suite Professional 2025.12",
+        "listener": "127.0.0.1:8080",
+        "client_ip": "127.0.0.1",
+        "secure": true,
+        "host": "api.example.test",
+        "port": 443,
+        "server_ip": "203.0.113.10",
+        "times_ms": {
+          "request_received": 1763450021100,
+          "request_sent": 1763450021150,
+          "response_received": 1763450021300,
+          "response_sent": 1763450021320
+        },
+        "notes": "",
+        "request": {
+          "method": "GET",
+          "path": "/v1/s?token=%ED%A0%80tok-sur-0001&q=%E2%82",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Host",
+              "api.example.test"
+            ]
+          ],
+          "body": null
+        },
+        "response": {
+          "status": 200,
+          "reason": "OK",
+          "http_version": "HTTP/1.1",
+          "headers": [
+            [
+              "Content-Type",
+              "application/json"
+            ]
+          ],
+          "body": {
+            "b64": "eyJub3RlIjoieO2ggHkiLCJwYXNzd29yZCI6InB3LXN1cnJvZ2F0ZS0wMDAxIiwiYmFkIjoi8J8ifQ=="
+          }
+        }
+      }
+    }
+  ]
+}

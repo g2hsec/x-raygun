@@ -1,0 +1,122 @@
+{
+  "schema": "xraygun.flow/1",
+  "event": "response",
+  "session": "auto",
+  "source": {
+    "tool": "burp",
+    "version": "Burp Suite Professional 2025.12"
+  },
+  "flow_id": "00000000-0000-4000-8000-000000000007",
+  "flow_type": "http",
+  "live": true,
+  "is_replay": null,
+  "marked": "",
+  "comment": "",
+  "metadata": {
+    "burp_message_id": "7",
+    "burp_listener": "127.0.0.1:8080"
+  },
+  "timestamp_created": 1763450007.1,
+  "client": {
+    "id": null,
+    "peername": [
+      "127.0.0.1",
+      null
+    ],
+    "sockname": [
+      "127.0.0.1",
+      8080
+    ],
+    "transport": "tcp",
+    "tls": true,
+    "tls_established": true,
+    "tls_version": null,
+    "cipher": null,
+    "sni": null,
+    "alpn": null,
+    "timestamp_start": null,
+    "timestamp_tls_setup": null,
+    "timestamp_end": null,
+    "error": null,
+    "port": null
+  },
+  "server": {
+    "id": null,
+    "peername": [
+      "203.0.113.20",
+      443
+    ],
+    "sockname": null,
+    "transport": "tcp",
+    "tls": true,
+    "tls_established": true,
+    "tls_version": null,
+    "cipher": null,
+    "sni": null,
+    "alpn": null,
+    "timestamp_start": null,
+    "timestamp_tls_setup": null,
+    "timestamp_end": null,
+    "error": null,
+    "address": [
+      "cdn.example.test",
+      443
+    ]
+  },
+  "request": {
+    "method": "GET",
+    "scheme": "https",
+    "host": "cdn.example.test",
+    "pretty_host": "cdn.example.test",
+    "host_header": "cdn.example.test",
+    "port": 443,
+    "path": "/img/logo.png",
+    "url": "https://cdn.example.test/img/logo.png",
+    "pretty_url": "https://cdn.example.test/img/logo.png",
+    "http_version": "HTTP/1.1",
+    "headers": [
+      [
+        "Host",
+        "cdn.example.test"
+      ]
+    ],
+    "query": [],
+    "timestamp_start": 1763450007.1,
+    "timestamp_end": 1763450007.15,
+    "body": {
+      "present": false,
+      "streamed": false,
+      "size": 0
+    }
+  },
+  "response": {
+    "status_code": 200,
+    "reason": "OK",
+    "http_version": "HTTP/1.1",
+    "headers": [
+      [
+        "Content-Type",
+        "image/png"
+      ]
+    ],
+    "timestamp_start": 1763450007.3,
+    "timestamp_end": 1763450007.32,
+    "body": {
+      "present": true,
+      "size": 80,
+      "decoded": true,
+      "sha256": "30f2ca196f0d6cee2ae687f76e545e342e0e569dee74865f0d4d5a58ada8d006",
+      "content_type": "image/png",
+      "truncated": true,
+      "encoding": "base64",
+      "text": "iVBORw0KGgoAAAANSUhEUg=="
+    }
+  },
+  "error": null,
+  "websocket": null,
+  "derived": {
+    "mask_mode": "full",
+    "jwt": [],
+    "token_params": []
+  }
+}

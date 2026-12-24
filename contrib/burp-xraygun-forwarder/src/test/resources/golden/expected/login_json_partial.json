@@ -1,0 +1,219 @@
+{
+  "schema": "xraygun.flow/1",
+  "event": "response",
+  "session": "auto",
+  "source": {
+    "tool": "burp",
+    "version": "Burp Suite Professional 2025.12"
+  },
+  "flow_id": "00000000-0000-4000-8000-000000000002",
+  "flow_type": "http",
+  "live": true,
+  "is_replay": null,
+  "marked": "",
+  "comment": "",
+  "metadata": {
+    "burp_message_id": "2",
+    "burp_listener": "127.0.0.1:8080"
+  },
+  "timestamp_created": 1763450002.1,
+  "client": {
+    "id": null,
+    "peername": [
+      "127.0.0.1",
+      null
+    ],
+    "sockname": [
+      "127.0.0.1",
+      8080
+    ],
+    "transport": "tcp",
+    "tls": true,
+    "tls_established": true,
+    "tls_version": null,
+    "cipher": null,
+    "sni": null,
+    "alpn": null,
+    "timestamp_start": null,
+    "timestamp_tls_setup": null,
+    "timestamp_end": null,
+    "error": null,
+    "port": null
+  },
+  "server": {
+    "id": null,
+    "peername": [
+      "203.0.113.10",
+      443
+    ],
+    "sockname": null,
+    "transport": "tcp",
+    "tls": true,
+    "tls_established": true,
+    "tls_version": null,
+    "cipher": null,
+    "sni": null,
+    "alpn": null,
+    "timestamp_start": null,
+    "timestamp_tls_setup": null,
+    "timestamp_end": null,
+    "error": null,
+    "address": [
+      "api.example.test",
+      443
+    ]
+  },
+  "request": {
+    "method": "POST",
+    "scheme": "https",
+    "host": "api.example.test",
+    "pretty_host": "api.example.test",
+    "host_header": "api.example.test",
+    "port": 443,
+    "path": "/v2/users/<masked:24>/session?jwt=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InJvdGF0aW5nLTIifQ.eyJzdWIiOiJ1c2VyLTIiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MTcwMDA4NjQwMCwibmJmIjoxNjk5OTk5OTkwLCJhdWQiOiJtb2JpbGUifQ.<masked:39>&next=%2Fhome",
+    "url": "https://api.example.test/v2/users/<masked:24>/session?jwt=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InJvdGF0aW5nLTIifQ.eyJzdWIiOiJ1c2VyLTIiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MTcwMDA4NjQwMCwibmJmIjoxNjk5OTk5OTkwLCJhdWQiOiJtb2JpbGUifQ.<masked:39>&next=%2Fhome",
+    "pretty_url": "https://api.example.test/v2/users/<masked:24>/session?jwt=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InJvdGF0aW5nLTIifQ.eyJzdWIiOiJ1c2VyLTIiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MTcwMDA4NjQwMCwibmJmIjoxNjk5OTk5OTkwLCJhdWQiOiJtb2JpbGUifQ.<masked:39>&next=%2Fhome",
+    "http_version": "HTTP/2",
+    "headers": [
+      [
+        "host",
+        "api.example.test"
+      ],
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "x-session-key",
+        "<masked:20>"
+      ],
+      [
+        "referer",
+        "https://app.example.test/start?token=<masked:19>#frag"
+      ],
+      [
+        "x-trace",
+        "trace eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJndWVzdCJ9. end"
+      ]
+    ],
+    "query": [
+      [
+        "jwt",
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InJvdGF0aW5nLTIifQ.eyJzdWIiOiJ1c2VyLTIiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MTcwMDA4NjQwMCwibmJmIjoxNjk5OTk5OTkwLCJhdWQiOiJtb2JpbGUifQ.<masked:39>"
+      ],
+      [
+        "next",
+        "/home"
+      ]
+    ],
+    "timestamp_start": 1763450002.1,
+    "timestamp_end": 1763450002.15,
+    "body": {
+      "present": true,
+      "size": 323,
+      "decoded": true,
+      "sha256": "aec46728766859c035f5811a6256dde901da6fee85ba8c188242f088f0d8d14d",
+      "content_type": "application/json",
+      "truncated": false,
+      "encoding": "utf-8",
+      "text": "{\"username\": \"bob\", \"password\": \"<masked:9>\", \"pin\": \"<masked:4>\", \"otp\": null, \"id_token\": \"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InJvdGF0aW5nLTIifQ.eyJzdWIiOiJ1c2VyLTIiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MTcwMDA4NjQwMCwibmJmIjoxNjk5OTk5OTkwLCJhdWQiOiJtb2JpbGUifQ.<masked:39>\", \"note\": \"eyJnot.a-jwt\"}"
+    }
+  },
+  "response": {
+    "status_code": 201,
+    "reason": "Created",
+    "http_version": "HTTP/2",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "x-jwt",
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJzdWIiOiJ1c2VyLTEiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MTcwMDAwNzIwMCwiYXVkIjpbImFwcCIsIndlYiJdfQ.<masked:35>"
+      ]
+    ],
+    "timestamp_start": 1763450002.3,
+    "timestamp_end": 1763450002.32,
+    "body": {
+      "present": true,
+      "size": 264,
+      "decoded": true,
+      "sha256": "dfdd749a133a9f32669c565fc3578691e96353a7ea2aae594a423849afd09318",
+      "content_type": "application/json",
+      "truncated": false,
+      "encoding": "utf-8",
+      "text": "{\"access_token\": \"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJzdWIiOiJ1c2VyLTEiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MTcwMDAwNzIwMCwiYXVkIjpbImFwcCIsIndlYiJdfQ.<masked:35>\", \"expires_in\": 3600, \"profile\": {\"email\": \"bob@example.test\"}}"
+    }
+  },
+  "error": null,
+  "websocket": null,
+  "derived": {
+    "mask_mode": "partial",
+    "jwt": [
+      {
+        "where": "header:x-trace",
+        "alg": "none",
+        "typ": "JWT",
+        "kid": null,
+        "exp": null,
+        "iat": null,
+        "nbf": null,
+        "aud": null,
+        "age_hours": null,
+        "signed": false
+      },
+      {
+        "where": "query",
+        "alg": "HS256",
+        "typ": "JWT",
+        "kid": "rotating-2",
+        "exp": 1700086400.0,
+        "iat": 1700000000.0,
+        "nbf": 1699999990.0,
+        "aud": "mobile",
+        "age_hours": 24.0,
+        "signed": true
+      },
+      {
+        "where": "request_body",
+        "alg": "HS256",
+        "typ": "JWT",
+        "kid": "rotating-2",
+        "exp": 1700086400.0,
+        "iat": 1700000000.0,
+        "nbf": 1699999990.0,
+        "aud": "mobile",
+        "age_hours": 24.0,
+        "signed": true
+      },
+      {
+        "where": "header:x-jwt",
+        "alg": "HS256",
+        "typ": "JWT",
+        "kid": "k1",
+        "exp": 1700007200.0,
+        "iat": 1700000000.0,
+        "nbf": null,
+        "aud": "app,web",
+        "age_hours": 2.0,
+        "signed": true
+      },
+      {
+        "where": "response_body",
+        "alg": "HS256",
+        "typ": "JWT",
+        "kid": "k1",
+        "exp": 1700007200.0,
+        "iat": 1700000000.0,
+        "nbf": null,
+        "aud": "app,web",
+        "age_hours": 2.0,
+        "signed": true
+      }
+    ],
+    "token_params": [
+      "jwt"
+    ]
+  }
+}

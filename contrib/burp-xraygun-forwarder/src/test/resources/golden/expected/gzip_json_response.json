@@ -1,0 +1,139 @@
+{
+  "schema": "xraygun.flow/1",
+  "event": "response",
+  "session": "auto",
+  "source": {
+    "tool": "burp",
+    "version": "Burp Suite Professional 2025.12"
+  },
+  "flow_id": "00000000-0000-4000-8000-000000000003",
+  "flow_type": "http",
+  "live": true,
+  "is_replay": null,
+  "marked": "",
+  "comment": "",
+  "metadata": {
+    "burp_message_id": "3",
+    "burp_listener": "127.0.0.1:8080"
+  },
+  "timestamp_created": 1763450003.1,
+  "client": {
+    "id": null,
+    "peername": [
+      "127.0.0.1",
+      null
+    ],
+    "sockname": [
+      "127.0.0.1",
+      8080
+    ],
+    "transport": "tcp",
+    "tls": true,
+    "tls_established": true,
+    "tls_version": null,
+    "cipher": null,
+    "sni": null,
+    "alpn": null,
+    "timestamp_start": null,
+    "timestamp_tls_setup": null,
+    "timestamp_end": null,
+    "error": null,
+    "port": null
+  },
+  "server": {
+    "id": null,
+    "peername": [
+      "203.0.113.10",
+      443
+    ],
+    "sockname": null,
+    "transport": "tcp",
+    "tls": true,
+    "tls_established": true,
+    "tls_version": null,
+    "cipher": null,
+    "sni": null,
+    "alpn": null,
+    "timestamp_start": null,
+    "timestamp_tls_setup": null,
+    "timestamp_end": null,
+    "error": null,
+    "address": [
+      "api.example.test",
+      443
+    ]
+  },
+  "request": {
+    "method": "GET",
+    "scheme": "https",
+    "host": "api.example.test",
+    "pretty_host": "api.example.test",
+    "host_header": "api.example.test",
+    "port": 443,
+    "path": "/v1/items?page=2",
+    "url": "https://api.example.test/v1/items?page=2",
+    "pretty_url": "https://api.example.test/v1/items?page=2",
+    "http_version": "HTTP/1.1",
+    "headers": [
+      [
+        "Host",
+        "api.example.test"
+      ],
+      [
+        "Accept-Encoding",
+        "gzip"
+      ]
+    ],
+    "query": [
+      [
+        "page",
+        "2"
+      ]
+    ],
+    "timestamp_start": 1763450003.1,
+    "timestamp_end": 1763450003.15,
+    "body": {
+      "present": false,
+      "streamed": false,
+      "size": 0
+    }
+  },
+  "response": {
+    "status_code": 200,
+    "reason": "OK",
+    "http_version": "HTTP/1.1",
+    "headers": [
+      [
+        "Content-Type",
+        "application/json"
+      ],
+      [
+        "Content-Encoding",
+        "gzip"
+      ],
+      [
+        "Vary",
+        "Accept-Encoding"
+      ]
+    ],
+    "timestamp_start": 1763450003.3,
+    "timestamp_end": 1763450003.32,
+    "body": {
+      "present": true,
+      "size": 1714,
+      "decoded": true,
+      "sha256": "aea6a71fe6866f44aa1eadb06627b6c63dd59960dcf94a7e9e7714e31642ad38",
+      "content_type": "application/json",
+      "truncated": false,
+      "encoding": "utf-8",
+      "text": "{\"items\": [{\"id\": 0, \"secret\": \"<masked:16>\"}, {\"id\": 1, \"secret\": \"<masked:16>\"}, {\"id\": 2, \"secret\": \"<masked:16>\"}, {\"id\": 3, \"secret\": \"<masked:16>\"}, {\"id\": 4, \"secret\": \"<masked:16>\"}, {\"id\": 5, \"secret\": \"<masked:16>\"}, {\"id\": 6, \"secret\": \"<masked:16>\"}, {\"id\": 7, \"secret\": \"<masked:16>\"}, {\"id\": 8, \"secret\": \"<masked:16>\"}, {\"id\": 9, \"secret\": \"<masked:16>\"}, {\"id\": 10, \"secret\": \"<masked:16>\"}, {\"id\": 11, \"secret\": \"<masked:16>\"}, {\"id\": 12, \"secret\": \"<masked:16>\"}, {\"id\": 13, \"secret\": \"<masked:16>\"}, {\"id\": 14, \"secret\": \"<masked:16>\"}, {\"id\": 15, \"secret\": \"<masked:16>\"}, {\"id\": 16, \"secret\": \"<masked:16>\"}, {\"id\": 17, \"secret\": \"<masked:16>\"}, {\"id\": 18, \"secret\": \"<masked:16>\"}, {\"id\": 19, \"secret\": \"<masked:16>\"}, {\"id\": 20, \"secret\": \"<masked:16>\"}, {\"id\": 21, \"secret\": \"<masked:16>\"}, {\"id\": 22, \"secret\": \"<masked:16>\"}, {\"id\": 23, \"secret\": \"<masked:16>\"}, {\"id\": 24, \"secret\": \"<masked:16>\"}, {\"id\": 25, \"secret\": \"<masked:16>\"}, {\"id\": 26, \"secret\": \"<masked:16>\"}, {\"id\": 27, \"secret\": \"<masked:16>\"}, {\"id\": 28, \"secret\": \"<masked:16>\"}, {\"id\": 29, \"secret\": \"<masked:16>\"}, {\"id\": 30, \"secret\": \"<masked:16>\"}, {\"id\": 31, \"secret\": \"<masked:16>\"}, {\"id\": 32, \"secret\": \"<masked:16>\"}, {\"id\": 33, \"secret\": \"<masked:16>\"}, {\"id\": 34, \"secret\": \"<masked:16>\"}, {\"id\": 35, \"secret\": \"<masked:16>\"}, {\"id\": 36, \"secret\": \"<masked:16>\"}, {\"id\": 37, \"secret\": \"<masked:16>\"}, {\"id\": 38, \"secret\": \"<masked:16>\"}, {\"id\": 39, \"secret\": \"<masked:16>\"}], \"token\": \"<masked:20>\"}"
+    }
+  },
+  "error": null,
+  "websocket": null,
+  "derived": {
+    "mask_mode": "full",
+    "jwt": [],
+    "token_params": []
+  }
+}

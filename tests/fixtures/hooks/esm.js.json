@@ -1,0 +1,1 @@
+{"name": "esm_bundle", "mode": "custom", "platforms": "android", "items": ["STORAGE-01"], "autorun": true, "description": "ESM 번들 사이드카 예제"}

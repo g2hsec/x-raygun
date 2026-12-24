@@ -1,0 +1,74 @@
+// xraygun Burp 전송 확장 빌드: Java 21, Montoya API 는 Burp 가 실행 시 제공 (compileOnly), Brotli 해제기는 jar 에 포함
+plugins {
+    id 'java'
+}
+
+group = 'com.xraygun'
+version = '0.1.0'
+
+// 빌드 산출물 위치 지정 (원본 트리를 더럽히지 않는 시험 실행용): gradle -Pxraygun.buildDir=<경로> …
+if (project.hasProperty('xraygun.buildDir')) {
+    layout.buildDirectory = file(project.property('xraygun.buildDir'))
+}
+
+def montoyaVersion = '2025.12'
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    compileOnly "net.portswigger.burp.extensions:montoya-api:${montoyaVersion}"
+    implementation 'org.brotli:dec:0.1.2'
+
+    testImplementation "net.portswigger.burp.extensions:montoya-api:${montoyaVersion}"
+    testImplementation platform('org.junit:junit-bom:5.11.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 21
+    options.encoding = 'UTF-8'
+    options.compilerArgs += ['-Xlint:all', '-Xlint:-serial', '-Werror']
+}
+
+tasks.withType(Javadoc).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+jar {
+    archiveBaseName = 'xraygun-burp-forwarder'
+    // Brotli 해제기(org.brotli:dec, MIT)를 jar 안에 포함: Burp 는 확장 jar 하나만 불러온다
+    from {
+        configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) }
+    } {
+        exclude 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA', 'META-INF/MANIFEST.MF', 'META-INF/maven/**'
+    }
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    manifest {
+        attributes(
+            'Implementation-Title': 'xraygun Burp forwarder',
+            'Implementation-Version': project.version,
+            'Main-Class': 'com.xraygun.burp.core.Selftest'
+        )
+    }
+}
+
+test {
+    useJUnitPlatform()
+    // 골든 JSON 갱신: gradle test -Dxraygun.updateGolden=true (src/test/resources/golden/expected 를 다시 씀)
+    systemProperty 'xraygun.goldenDir', file('src/test/resources/golden').absolutePath
+    systemProperty 'xraygun.updateGolden', System.getProperty('xraygun.updateGolden', 'false')
+    systemProperty 'xraygun.actualDir', layout.buildDirectory.dir('golden-actual').get().asFile.absolutePath
+    // 실서버 전송 시험 (tests/test_contrib_burp.py 가 지정): -Pxraygun.sinkUrl=… -Pxraygun.sinkToken=…
+    systemProperty 'xraygun.sinkUrl', (project.findProperty('xraygun.sinkUrl') ?: '')
+    systemProperty 'xraygun.sinkToken', (project.findProperty('xraygun.sinkToken') ?: '')
+    systemProperty 'java.awt.headless', 'true'
+    testLogging {
+        events 'failed', 'skipped'
+        exceptionFormat = 'full'
+        showStandardStreams = false
+    }
+    outputs.upToDateWhen { false }
+}

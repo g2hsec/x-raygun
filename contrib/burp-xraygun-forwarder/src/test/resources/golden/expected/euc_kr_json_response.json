@@ -1,0 +1,126 @@
+{
+  "schema": "xraygun.flow/1",
+  "event": "response",
+  "session": "auto",
+  "source": {
+    "tool": "burp",
+    "version": "Burp Suite Professional 2025.12"
+  },
+  "flow_id": "00000000-0000-4000-8000-000000000018",
+  "flow_type": "http",
+  "live": true,
+  "is_replay": null,
+  "marked": "",
+  "comment": "",
+  "metadata": {
+    "burp_message_id": "18",
+    "burp_listener": "127.0.0.1:8080"
+  },
+  "timestamp_created": 1763450018.1,
+  "client": {
+    "id": null,
+    "peername": [
+      "127.0.0.1",
+      null
+    ],
+    "sockname": [
+      "127.0.0.1",
+      8080
+    ],
+    "transport": "tcp",
+    "tls": true,
+    "tls_established": true,
+    "tls_version": null,
+    "cipher": null,
+    "sni": null,
+    "alpn": null,
+    "timestamp_start": null,
+    "timestamp_tls_setup": null,
+    "timestamp_end": null,
+    "error": null,
+    "port": null
+  },
+  "server": {
+    "id": null,
+    "peername": [
+      "203.0.113.10",
+      443
+    ],
+    "sockname": null,
+    "transport": "tcp",
+    "tls": true,
+    "tls_established": true,
+    "tls_version": null,
+    "cipher": null,
+    "sni": null,
+    "alpn": null,
+    "timestamp_start": null,
+    "timestamp_tls_setup": null,
+    "timestamp_end": null,
+    "error": null,
+    "address": [
+      "legacy.example.test",
+      443
+    ]
+  },
+  "request": {
+    "method": "GET",
+    "scheme": "https",
+    "host": "legacy.example.test",
+    "pretty_host": "legacy.example.test",
+    "host_header": "legacy.example.test",
+    "port": 443,
+    "path": "/my/account",
+    "url": "https://legacy.example.test/my/account",
+    "pretty_url": "https://legacy.example.test/my/account",
+    "http_version": "HTTP/1.1",
+    "headers": [
+      [
+        "Host",
+        "legacy.example.test"
+      ]
+    ],
+    "query": [],
+    "timestamp_start": 1763450018.1,
+    "timestamp_end": 1763450018.15,
+    "body": {
+      "present": false,
+      "streamed": false,
+      "size": 0
+    }
+  },
+  "response": {
+    "status_code": 200,
+    "reason": "OK",
+    "http_version": "HTTP/1.1",
+    "headers": [
+      [
+        "Content-Type",
+        "application/json; charset=EUC-KR"
+      ],
+      [
+        "Content-Length",
+        "85"
+      ]
+    ],
+    "timestamp_start": 1763450018.3,
+    "timestamp_end": 1763450018.32,
+    "body": {
+      "present": true,
+      "size": 85,
+      "decoded": true,
+      "sha256": "78f76018f14c6b48db86d3d3cb80333184fcbab9fbf991c558bcd1c1f1fae3a9",
+      "content_type": "application/json; charset=EUC-KR",
+      "truncated": false,
+      "encoding": "utf-8",
+      "text": "{\"성명\":\"홍길동\",\"계좌번호\":\"<masked:14>\",\"비밀번호\":\"<masked:8>\",\"안내\":\"가\"}"
+    }
+  },
+  "error": null,
+  "websocket": null,
+  "derived": {
+    "mask_mode": "full",
+    "jwt": [],
+    "token_params": []
+  }
+}

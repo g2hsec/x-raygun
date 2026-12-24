@@ -1,0 +1,135 @@
+{
+  "schema": "xraygun.flow/1",
+  "event": "response",
+  "session": "auto",
+  "source": {
+    "tool": "burp",
+    "version": "Burp Suite Professional 2025.12"
+  },
+  "flow_id": "00000000-0000-4000-8000-000000000008",
+  "flow_type": "http",
+  "live": true,
+  "is_replay": null,
+  "marked": "",
+  "comment": "",
+  "metadata": {
+    "burp_message_id": "8",
+    "burp_listener": "[::1]:8080"
+  },
+  "timestamp_created": 1763450008.1,
+  "client": {
+    "id": null,
+    "peername": [
+      "::1",
+      null
+    ],
+    "sockname": [
+      "::1",
+      8080
+    ],
+    "transport": "tcp",
+    "tls": false,
+    "tls_established": false,
+    "tls_version": null,
+    "cipher": null,
+    "sni": null,
+    "alpn": null,
+    "timestamp_start": null,
+    "timestamp_tls_setup": null,
+    "timestamp_end": null,
+    "error": null,
+    "port": null
+  },
+  "server": {
+    "id": null,
+    "peername": [
+      "2001:db8::10",
+      8080
+    ],
+    "sockname": null,
+    "transport": "tcp",
+    "tls": false,
+    "tls_established": false,
+    "tls_version": null,
+    "cipher": null,
+    "sni": null,
+    "alpn": null,
+    "timestamp_start": null,
+    "timestamp_tls_setup": null,
+    "timestamp_end": null,
+    "error": null,
+    "address": [
+      "2001:db8::10",
+      8080
+    ]
+  },
+  "request": {
+    "method": "POST",
+    "scheme": "http",
+    "host": "2001:db8::10",
+    "pretty_host": "2001:db8::10",
+    "host_header": "[2001:db8::10]:8080",
+    "port": 8080,
+    "path": "/plain/login?q=1",
+    "url": "http://[2001:db8::10]:8080/plain/login?q=1",
+    "pretty_url": "http://[2001:db8::10]:8080/plain/login?q=1",
+    "http_version": "HTTP/1.1",
+    "headers": [
+      [
+        "Host",
+        "[2001:db8::10]:8080"
+      ],
+      [
+        "Content-Type",
+        "application/x-www-form-urlencoded"
+      ]
+    ],
+    "query": [
+      [
+        "q",
+        "1"
+      ]
+    ],
+    "timestamp_start": 1763450008.1,
+    "timestamp_end": 1763450008.15,
+    "body": {
+      "present": true,
+      "size": 34,
+      "decoded": true,
+      "sha256": "817f634ecd86db0536d96adf984f30160ef54c20481d9918e04dec18b11c3b34",
+      "content_type": "application/x-www-form-urlencoded",
+      "truncated": false,
+      "encoding": "utf-8",
+      "text": "id=kim&password=<masked:18>"
+    }
+  },
+  "response": {
+    "status_code": 302,
+    "reason": "Found",
+    "http_version": "HTTP/1.1",
+    "headers": [
+      [
+        "Location",
+        "/plain/home?sid=<masked:15>"
+      ],
+      [
+        "Content-Length",
+        "0"
+      ]
+    ],
+    "timestamp_start": 1763450008.3,
+    "timestamp_end": 1763450008.32,
+    "body": {
+      "present": false,
+      "streamed": false,
+      "size": 0
+    }
+  },
+  "error": null,
+  "websocket": null,
+  "derived": {
+    "mask_mode": "full",
+    "jwt": [],
+    "token_params": []
+  }
+}

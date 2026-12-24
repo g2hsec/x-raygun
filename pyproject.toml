@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xraygun"
+version = "0.1.0"
+description = "앱 취약점 진단 체크리스트 실시간 모니터링 도구 (CLI TUI + 웹 대시보드)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "pyyaml>=6.0.2",
+  "fastapi>=0.110",
+  "uvicorn[standard]>=0.29",
+  "textual>=0.80",
+  "httpx>=0.27",
+  "websockets>=12",
+]
+
+[project.optional-dependencies]
+apk = ["androguard>=4.1"]
+hooks = ["frida>=17.26,<18"]
+# mitmproxy 12 는 Python 3.12 이상 전용 (Requires-Python >=3.12): 3.10/3.11 에서는 extra 가 비고 .mitm 직접 가져오기 대신
+# 별도 환경(pipx, Python 3.12 이상)의 mitmdump -nr 재생을 쓴다
+traffic = ["mitmproxy>=12,<13; python_version >= '3.12'"]
+# 테스트 스위트의 하한: starlette TestClient 의 client= 인자(0.45)와 IPv6 Host 해석(1.7) → starlette 1.7 이상 (fastapi 0.133 이상이 허용).
+# 제품 자체는 선언 하한(fastapi 0.110 / starlette 0.36)에서 동작한다
+dev = ["pytest", "pytest-asyncio", "starlette>=1.7"]
+
+[project.scripts]
+xraygun = "xraygun.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["xraygun*"]
+
+[tool.setuptools.package-data]
+xraygun = ["web/*", "checklists/*.yaml", "demo/**/*", "standards/*.json", "hooks/builtin/*.js", "hooks/bridges/*", "hooks/templates/*.js"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

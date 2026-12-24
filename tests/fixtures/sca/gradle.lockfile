@@ -1,0 +1,10 @@
+# This is a Gradle generated file for dependency locking.
+# Manual edits can break the build and are not advised.
+# This file is expected to be part of source control.
+androidx.appcompat:appcompat:1.6.1=debugRuntimeClasspath,releaseRuntimeClasspath
+androidx.core:core:1.9.0=debugRuntimeClasspath,releaseRuntimeClasspath
+com.squareup.okhttp3:okhttp:3.12.0=debugRuntimeClasspath,releaseRuntimeClasspath
+com.squareup.okio:okio:1.15.0=debugRuntimeClasspath,releaseRuntimeClasspath
+com.google.code.gson:gson:2.8.5=debugRuntimeClasspath,releaseRuntimeClasspath
+org.bouncycastle:bcprov-jdk15on:1.60=releaseRuntimeClasspath
+empty=

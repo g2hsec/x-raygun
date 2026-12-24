@@ -1,0 +1,3 @@
+id,host,method,path,length,port,raw,is_tls,query,file_extension,source,alteration,edited,parent_id,created_at,response_id,response_status_code,response_raw,response_length,response_alteration,response_edited,response_parent_id,response_created_at
+21,api.example.test,GET,/v1/me,90,443,R0VUIC92MS9tZT90b2tlbj1odW50ZXIyIEhUVFAvMS4xDQpIb3N0OiBhcGkuZXhhbXBsZS50ZXN0DQpDb29raWU6IHNpZD1odW50ZXIyDQoNCg==,true,token=hunter2,,intercept,none,false,,1794538801000,41,200,SFRUUC8xLjEgMjAwIE9LDQpDb250ZW50LVR5cGU6IGFwcGxpY2F0aW9uL2pzb24NCg0KeyJuYW1lIjogImFsaWNlIiwgIm90cCI6ICJodW50ZXIyIn0=,40,none,false,,1794538801200
+20,api.example.test,GET,/v1/ping,50,443,R0VUIC92MS9waW5nIEhUVFAvMS4xDQpIb3N0OiBhcGkuZXhhbXBsZS50ZXN0DQoNCg==,true,,,replay,none,false,,1794538800000,,,,,,,,

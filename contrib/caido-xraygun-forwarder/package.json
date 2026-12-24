@@ -1,0 +1,13 @@
+{
+  "name": "caido-xraygun-forwarder",
+  "version": "0.1.0",
+  "description": "xraygun Caido backend plugin: forwards intercepted request/response pairs as xraygun.flow/1 events",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "engines": {
+    "node": ">=20.6"
+  }
+}

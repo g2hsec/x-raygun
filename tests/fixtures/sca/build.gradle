@@ -1,0 +1,27 @@
+// SCA 파서 픽스처: 명시적 버전 선언과 제외 대상(변수·동적 버전·테스트 의존성)이 섞인 모듈 빌드 스크립트
+plugins {
+    id 'com.android.application'
+}
+
+ext {
+    retrofitVersion = '2.9.0'
+}
+
+android {
+    namespace 'com.example.fixture'
+    compileSdk 34
+}
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.6.1'
+    implementation "com.squareup.okhttp3:okhttp:3.12.0"
+    api 'com.google.code.gson:gson:2.8.5'
+    compileOnly 'org.bouncycastle:bcprov-jdk15on:1.60'
+    implementation group: 'com.facebook.android', name: 'facebook-android-sdk', version: '5.15.3'
+    implementation "com.squareup.retrofit2:retrofit:$retrofitVersion"
+    implementation 'com.github.bumptech.glide:glide:4.+'
+    testImplementation 'junit:junit:4.13.2'
+    androidTestImplementation 'androidx.test.ext:junit:1.1.5'
+    implementation project(':core')
+    implementation fileTree(dir: 'libs', include: ['*.jar'])
+}

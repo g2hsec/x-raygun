@@ -1,0 +1,18 @@
+{
+  "id": "xraygun-forwarder",
+  "name": "xraygun forwarder",
+  "version": "0.1.0",
+  "description": "Caido 프록시 응답을 xraygun 수집 API(POST /api/flows, xraygun.flow/1)로 전달하는 백엔드 플러그인",
+  "author": {
+    "name": "xraygun"
+  },
+  "plugins": [
+    {
+      "id": "backend",
+      "kind": "backend",
+      "name": "backend",
+      "entrypoint": "backend/index.js",
+      "runtime": "javascript"
+    }
+  ]
+}
