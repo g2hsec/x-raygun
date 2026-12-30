@@ -8,7 +8,7 @@ This chapter is for people who want to change the code or add features. It cover
 git clone https://github.com/g2hsec/x-raygun.git
 cd x-raygun
 python -m venv .venv
-. .venv/bin/activate                  # Windows PowerShell: .venv\Scripts\Activate.ps1
+. .venv/bin/activate                  # Windows PowerShell: Set-ExecutionPolicy -Scope Process Bypass; .\.venv\Scripts\Activate.ps1
 pip install -e '.[apk,hooks,dev]'
 xraygun serve --demo android          # simulation without a device, http://127.0.0.1:8765
 ```

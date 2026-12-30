@@ -12,7 +12,7 @@ const ENTRYPOINT = "backend/index.js";
 
 // pycodecs.js(생성 자료)·core.js 의 export 키워드를 떼고 index.js 의 "./core.js" import 자리에 넣어 단일 ESM 파일로 묶는다
 // (caido:http 는 외부 모듈 유지, core.js 의 import 는 "./pycodecs.js" 하나만 허용)
-export function bundleBackend(coreText, indexText, dataText) {
+export function bundleBackend(coreText, indexText, dataText, noticeText) {
   const dataImport = /^import \{ PYCODECS \} from "\.\/pycodecs\.js";\r?\n/m;
   if (!dataImport.test(coreText)) throw new Error("core.js: ./pycodecs.js import 문 없음");
   const dataBody = String(dataText).replace(/^export (?=const PYCODECS = )/m, "");
@@ -20,6 +20,8 @@ export function bundleBackend(coreText, indexText, dataText) {
   const coreBody = coreText.replace(dataImport, "").replace(/^export (?=(?:async )?function |class |const |let )/gm, "");
   if (/^export\b/m.test(coreBody)) throw new Error("core.js: 묶을 수 없는 export 문");
   if (/^import\b/m.test(coreBody)) throw new Error("core.js: ./pycodecs.js 외 import 문 금지 (순수 모듈)");
+  const notice = String(noticeText).replace(/\r\n/g, "\n").trim();
+  if (!notice || notice.includes("*/")) throw new Error("THIRD_PARTY_NOTICES.txt: 주석으로 넣을 수 없는 내용");
   const coreImport = /^import \{[^}]*\} from "\.\/core\.js";\r?\n/m;
   if (!coreImport.test(indexText)) throw new Error("index.js: ./core.js import 문 없음");
   const body = indexText.replace(coreImport, "");
@@ -27,6 +29,7 @@ export function bundleBackend(coreText, indexText, dataText) {
   const rest = body.replace(/^import .*;\r?\n/gm, "");
   return [
     "// xraygun Caido 전달 플러그인 백엔드 묶음 (build.mjs 생성 파일, 원본: src/pycodecs.js + src/core.js + src/index.js)\n",
+    `/*\n${notice}\n*/\n`,
     imports.join(""),
     "\n",
     dataBody,
@@ -132,7 +135,7 @@ export function build(outDir) {
     throw new Error("버전 불일치: manifest.json·package.json·src/core.js FORWARDER_VERSION 을 같은 값으로");
   }
   const bundle = bundleBackend(coreText, fs.readFileSync(path.join(ROOT, "src", "index.js"), "utf8"),
-    fs.readFileSync(path.join(ROOT, "src", "pycodecs.js"), "utf8"));
+    fs.readFileSync(path.join(ROOT, "src", "pycodecs.js"), "utf8"), fs.readFileSync(path.join(ROOT, "THIRD_PARTY_NOTICES.txt"), "utf8"));
   const packageDir = path.join(outDir, "plugin_package");
   fs.rmSync(packageDir, { recursive: true, force: true });
   fs.mkdirSync(path.join(packageDir, "backend"), { recursive: true });

@@ -8,7 +8,7 @@
 git clone https://github.com/g2hsec/x-raygun.git
 cd x-raygun
 python -m venv .venv
-. .venv/bin/activate                  # Windows PowerShell: .venv\Scripts\Activate.ps1
+. .venv/bin/activate                  # Windows PowerShell: Set-ExecutionPolicy -Scope Process Bypass; .\.venv\Scripts\Activate.ps1
 pip install -e '.[apk,hooks,dev]'
 xraygun serve --demo android          # 기기 없이 시뮬레이션, http://127.0.0.1:8765
 ```

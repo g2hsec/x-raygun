@@ -6,13 +6,13 @@ A security testing tool for mobile apps (Android, iOS). x-raygun analyzes the ap
 
 ![Stores view](docs/screenshots/dashboard-stores.png)
 
-> Use it only on apps and devices you are authorized to test. The screens, reports, and evidence contain passwords and personal data in plain text.
+> Use it only on apps and devices you are authorized to test. The screens, reports, and evidence contain passwords and personal data in plain text. The dashboard has no login, so keep it on the default address `127.0.0.1`.
 
 The interface, reports, and checklist are in Korean.
 
 ## Features
 
-- **Stores**: shows values from 14 places on Android and 12 on iOS as database tables and keeps checking for changes. Includes SharedPreferences, DataStore, SQLite, Keychain, logs, WebView data, and external storage
+- **Stores**: shows values from 14 places on Android and 12 on iOS as database tables and keeps checking for changes. Includes SharedPreferences, DataStore, SQLite, Keychain, logs, WebView data, and external storage. For Keystore only key attributes are shown, and for encrypted databases only file information
 - **Vulnerabilities**: explains each problem, why it matters, the evidence found, and how to fix it
 - **Manual checklist**: lists the items the tool cannot judge with certainty, with instructions
 - **Hooks**: records the app's function calls with 59 built-in Frida scripts. Your own scripts in `hooks/` are applied automatically
@@ -38,7 +38,7 @@ Python 3.10 or later is required.
 git clone https://github.com/g2hsec/x-raygun.git
 cd x-raygun
 python3 -m venv .venv             # Windows: py -m venv .venv
-. .venv/bin/activate              # Windows PowerShell: .\.venv\Scripts\Activate.ps1
+. .venv/bin/activate              # Windows PowerShell: Set-ExecutionPolicy -Scope Process Bypass; .\.venv\Scripts\Activate.ps1
 pip install -e '.[apk,hooks]'
 xraygun --version
 ```

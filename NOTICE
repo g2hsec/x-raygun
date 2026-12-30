@@ -24,14 +24,24 @@ the same licence, CC BY-SA 4.0. OWASP does not endorse this project.
 
   xraygun/standards/
   xraygun/checklists/
-  xraygun/knowledge/
+  xraygun/knowledge/*.yaml
+  xraygun/knowledge/items/
   docs/standards/
   docs/CHECKLIST.md
 
 The Apache License does not apply to these files.
 
+Some scripts in xraygun/hooks/builtin contain lists of paths and package names adapted from the MASTG pages named
+in their comments. These lists are also under CC BY-SA 4.0.
+
 Third-party code
 
   xraygun/hooks/bridges/    Frida bridge bundles of frida-tools (LGPL-2.0-or-later WITH WxWindows-exception-3.1),
-                            with ieee754 (BSD-3-Clause) and buffer (MIT). See COPYING and THIRD_PARTY_NOTICES.txt there.
-  contrib/burp-xraygun-forwarder    The built jar includes the Brotli decoder (MIT). See META-INF/LICENSE-brotli.txt in the jar.
+                            with ieee754 (BSD-3-Clause), base64-js (MIT) and buffer (MIT). See COPYING and
+                            THIRD_PARTY_NOTICES.txt there. xraygun/hooks/bridges.py contains short excerpts of java.js
+                            and changes to them, under the same licence.
+  contrib/caido-xraygun-forwarder    Parts of the Python standard library (PSF License Version 2) and of puff (zlib License),
+                            translated to JavaScript. See THIRD_PARTY_NOTICES.txt there.
+  contrib/burp-xraygun-forwarder    Parts of the Python standard library (PSF License Version 2), translated to Java. The built jar
+                            includes the Brotli decoder (MIT). See LICENSE-python.txt and LICENSE-brotli.txt in
+                            src/main/resources/META-INF, which are also in the jar.

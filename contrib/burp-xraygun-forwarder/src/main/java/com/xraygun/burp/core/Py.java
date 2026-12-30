@@ -18,6 +18,9 @@ import java.util.regex.Pattern;
  *
  * <p>대상: str.isspace/strip/lower/partition/split, 코드 포인트 기준 len·슬라이스, urllib.parse 의 unquote·unquote_plus·parse_qsl·
  * urlsplit·urlunsplit(IPv6 괄호 검사, NFKC netloc 검사 포함), ipaddress 의 IPv4·IPv6 문자열 판정, float repr, str() 표기.
+ *
+ * <p>urllib.parse 와 ipaddress 부분은 Python 표준 라이브러리를 Java 로 옮기고 줄인 것이다. Copyright (c) 2001-2024 Python Software
+ * Foundation; All Rights Reserved. 고지: META-INF/LICENSE-python.txt
  */
 public final class Py {
     private Py() {

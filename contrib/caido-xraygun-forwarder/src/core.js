@@ -6,6 +6,7 @@
 //   - Caido SDK Request/Response 접근자 → 애드온 스냅숏 구조 (snapshotFromCaido)
 //   - 배치 전송·재시도·연결 실패 보존 대기열 (Forwarder, 전송 함수는 주입)
 // 이 파일은 Caido·node 전용 API(TextDecoder, Buffer, zlib, crypto 등)를 쓰지 않는다: UTF-8·base64·SHA-256·inflate 를 직접 구현.
+// Python 표준 라이브러리(PSF License Version 2)와 puff(zlib License)를 고쳐 옮긴 부분이 있다. 고지: THIRD_PARTY_NOTICES.txt
 import { PYCODECS } from "./pycodecs.js";
 
 export const SCHEMA = "xraygun.flow/1";
@@ -513,6 +514,8 @@ function adler32(bytes) {
   return ((b * 65536) + a) >>> 0;
 }
 
+// 아래 해제기는 puff.c 2.3 을 JavaScript 로 옮기고 고친 것이다 (부분 출력, 중간에 끝난 입력 허용). 원본이 아니다.
+// Copyright (C) 2002-2013 Mark Adler, zlib License
 export class InflateError extends Error {}
 
 const NEED_INPUT = { reason: "need-input" };
@@ -1317,7 +1320,8 @@ export function maskJwtsInText(text, mode) {
   });
 }
 
-// ---------------------------------------------------------------------------- URL 도우미 (Python urllib.parse 이식)
+// ---------------------------------------------------------------------------- URL 도우미 (Python urllib.parse, ipaddress 이식)
+// Copyright (c) 2001-2024 Python Software Foundation; All Rights Reserved
 
 const ASCII_RUN_RX = /[\x00-\x7f]+/g;
 const HEX_PAIR_RX = /^[0-9A-Fa-f]{2}/;

@@ -494,6 +494,8 @@ def test_versions_and_coordinates_are_consistent():
     readme = (PROJECT / "README.md").read_text(encoding="utf-8")
     assert f"xraygun-burp-forwarder-{version}.jar" in readme and "실기기 미검증" in readme and "실제 Burp 미검증" in readme
     assert (PROJECT / "src" / "main" / "resources" / "META-INF" / "LICENSE-brotli.txt").is_file()
+    python = (PROJECT / "src" / "main" / "resources" / "META-INF" / "LICENSE-python.txt").read_text(encoding="utf-8")          # urllib.parse·ipaddress 를 옮긴 Py.java 의 고지
+    assert "PYTHON SOFTWARE FOUNDATION LICENSE VERSION 2" in python and "Changes" in python
 
 
 def test_core_package_has_no_montoya_imports_so_the_jar_selftest_runs_without_burp():
@@ -691,7 +693,7 @@ def test_jar_layout_and_java_jar_selftest(built):
         names = set(z.namelist())
         manifest = z.read("META-INF/MANIFEST.MF").decode("utf-8")
     assert {"com/xraygun/burp/XraygunForwarderExtension.class", "com/xraygun/burp/ProxyCapture.class", "com/xraygun/burp/core/Selftest.class",
-            "org/brotli/dec/BrotliInputStream.class", "META-INF/LICENSE-brotli.txt"} <= names
+            "org/brotli/dec/BrotliInputStream.class", "META-INF/LICENSE-brotli.txt", "META-INF/LICENSE-python.txt"} <= names
     assert not any(n.startswith("burp/api/montoya/") for n in names), "Montoya API 는 Burp 가 제공 (compileOnly)"
     assert "Main-Class: com.xraygun.burp.core.Selftest" in manifest and "Implementation-Version: 0.1.0" in manifest
     ok, bad, version = built["selftest"]["ok"], built["selftest"]["bad_token"], built["selftest"]["version"]

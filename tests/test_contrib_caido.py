@@ -301,6 +301,8 @@ def test_build_produces_a_deterministic_plugin_package(tmp_path):
         assert z.read("README.md") == (PLUGIN / "README.md").read_bytes()
         bundle = z.read("backend/index.js").decode("utf-8")
     assert re.findall(r"^import .*$", bundle, re.MULTILINE) == ['import * as caidoHttp from "caido:http";']
+    notice = (PLUGIN / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8").strip()          # Python 표준 라이브러리와 puff 의 고지는 배포 파일에도 남아야 함
+    assert notice in bundle and "PYTHON SOFTWARE FOUNDATION LICENSE VERSION 2" in notice and "Mark Adler" in notice
     assert "./core.js" not in bundle and "./pycodecs.js" not in bundle and "const PYCODECS = " in bundle and "export function init(sdk)" in bundle and not re.search(r"^export (?!function (init|activeBridge|caidoTransport)\b|async function caidoTransport\b)", bundle, re.MULTILINE)
     proc = subprocess.run([NODE, "--check", str(tmp_path / "a" / "plugin_package" / "backend" / "index.js")], capture_output=True, check=False)
     assert proc.returncode == 0, proc.stderr.decode()

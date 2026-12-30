@@ -207,3 +207,11 @@ Caido 런타임이 개발 환경에 없어 다음 항목은 운영자 Caido 에�
 
 확인 근거: Caido 개발자 문서(developer.caido.io)의 backend events·fetch·QuickJS 모듈 안내와 npm 공식 형식 선언 `@caido/sdk-backend` 0.59.1,
 `@caido/quickjs-types` 0.26.0, `@caido/plugin-manifest` 0.3.0, 빌드 배치 구조 `@caido-community/dev` 0.1.7. 문서에 없는 사항은 위 목록에 기록.
+
+## 10. 라이선스와 출처
+
+- 플러그인 코드: xraygun 과 같은 Apache License 2.0 (저장소의 `LICENSE`)
+- URL·IP 주소 해석과 charset 자료: Python 표준 라이브러리에서 옮김, PSF License Version 2
+- inflate 해제기: puff 2.3 을 옮기고 고침, zlib License
+
+고지 전문은 `THIRD_PARTY_NOTICES.txt` 에 있으며, 빌드한 `backend/index.js` 의 머리말에도 들어간다.

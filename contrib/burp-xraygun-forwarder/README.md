@@ -199,6 +199,8 @@ Burp 와 xraygun 이 다른 호스트면 Burp 호스트에서 `ssh -L 8765:127.0
 ## 12. 라이선스와 출처
 
 - 확장 코드: xraygun 과 같은 Apache License 2.0 (저장소의 `LICENSE`)
+- URL·IP 주소 해석과 charset 자료(`Py.java`, `PyCodecs.java`, `pycodecs.json`): Python 표준 라이브러리에서 옮김, PSF License Version 2 → jar 안
+  `META-INF/LICENSE-python.txt`
 - Brotli 해제기 `org.brotli:dec` 0.1.2: MIT License, Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors → jar 안
   `META-INF/LICENSE-brotli.txt`
 - Montoya API: PortSwigger 의 Burp Suite 라이선스 (컴파일 전용, jar 미포함)

@@ -6,11 +6,11 @@
 
 ![저장소 화면](docs/screenshots/dashboard-stores.png)
 
-> 점검 권한이 있는 앱과 기기에만 사용한다. 화면·보고서·증적에는 비밀번호와 개인정보가 원문으로 남는다.
+> 점검 권한이 있는 앱과 기기에만 사용한다. 화면·보고서·증적에는 비밀번호와 개인정보가 원문으로 남는다. 대시보드에는 로그인이 없으므로 기본 주소 `127.0.0.1` 로만 연다.
 
 ## 기능
 
-- **저장소**: SharedPreferences, DataStore, SQLite, Keychain, 로그, WebView, 외부 저장소 등 Android 14곳과 iOS 12곳의 값을 DB 표로 표시하고 바뀐 값을 계속 확인
+- **저장소**: SharedPreferences, DataStore, SQLite, Keychain, 로그, WebView, 외부 저장소 등 Android 14곳과 iOS 12곳의 값을 DB 표로 표시하고 바뀐 값을 계속 확인. Keystore 는 키의 속성만, 암호화된 DB 는 파일 정보만 표시
 - **취약점**: 항목마다 무슨 문제인지, 왜 위험한지, 찾은 근거, 고치는 방법을 설명
 - **수동 점검표**: 도구가 확실하게 판정할 수 없는 항목을 확인 방법과 함께 따로 모음
 - **후킹**: 내장 Frida 스크립트 59개로 앱의 함수 호출을 기록. 직접 만든 스크립트는 `hooks/` 에 넣으면 자동 적용
@@ -36,7 +36,7 @@ Python 3.10 이상이 필요하다.
 git clone https://github.com/g2hsec/x-raygun.git
 cd x-raygun
 python3 -m venv .venv             # Windows: py -m venv .venv
-. .venv/bin/activate              # Windows PowerShell: .\.venv\Scripts\Activate.ps1
+. .venv/bin/activate              # Windows PowerShell: Set-ExecutionPolicy -Scope Process Bypass; .\.venv\Scripts\Activate.ps1
 pip install -e '.[apk,hooks]'
 xraygun --version
 ```

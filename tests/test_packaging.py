@@ -121,8 +121,9 @@ def test_bridges_directory_ships_the_three_bundles_with_licence_and_manifest():
     assert {k: v["sha256"] for k, v in manifest["files"].items()} == BRIDGE_SHA256
     licence = found["COPYING"].read_text(encoding="utf-8")
     assert "wxWindows Library Licence" in licence and "GNU Library General Public Licence" in licence
-    notices = found["THIRD_PARTY_NOTICES.txt"].read_text(encoding="utf-8")          # java.js 에 함께 묶인 두 라이브러리의 고지
+    notices = found["THIRD_PARTY_NOTICES.txt"].read_text(encoding="utf-8")          # java.js 에 함께 묶인 세 라이브러리의 고지
     assert "Copyright 2008 Fair Oaks Labs, Inc." in notices and "Copyright (c) Feross Aboukhadijeh" in notices
+    assert "Length must be a multiple of 4" in found["java.js"].read_text(encoding="utf-8") and "Copyright (c) 2014 Jameson Little" in notices
 
 
 def test_templates_directory_ships_every_hooks_new_template():
@@ -259,8 +260,8 @@ def test_license_files_are_declared_and_the_documents_name_the_same_license():
     assert "Apache License" in text[:120] and "END OF TERMS AND CONDITIONS" in text
     notice = (ROOT / "NOTICE").read_text(encoding="utf-8")
     assert "Apache License, Version 2.0" in notice and "CC BY-SA 4.0" in notice
-    listed = [line.strip() for line in notice.splitlines() if line.startswith("  ") and line.strip().startswith(("xraygun/", "docs/", "contrib/"))]
-    assert listed and all((ROOT / line.split()[0]).exists() for line in listed)
+    listed = [line.strip() for line in notice.splitlines() if line.startswith("  ") and not line.startswith("   ") and line.strip().startswith(("xraygun/", "docs/", "contrib/"))]
+    assert len(listed) == 9 and all(list(ROOT.glob(line.split()[0])) for line in listed)
     for name in ("README.md", "README.en.md", "docs/guide/ko/security.md", "docs/guide/en/security.md", "CONTRIBUTING.md"):
         assert "Apache License 2.0" in (ROOT / name).read_text(encoding="utf-8"), name
 

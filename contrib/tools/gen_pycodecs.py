@@ -522,6 +522,7 @@ def self_check(data: dict) -> list[str]:
 
 JS_HEADER = """// 생성 파일 (직접 수정 금지): python contrib/tools/gen_pycodecs.py
 // Python {python} codecs 기준 charset 해석 자료 (별칭·1바이트 표·KS X 1001 표·EUC-KR 조합 순서열), core.js 의 decodeText 가 사용
+// Copyright (c) 2001-2024 Python Software Foundation; All Rights Reserved. 고지: THIRD_PARTY_NOTICES.txt
 """
 
 
