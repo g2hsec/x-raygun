@@ -1,4 +1,7 @@
-"""수집 시점 마스킹 (DESIGN §6.4, derive-then-mask).
+"""수집 시점 파생·마스킹 (DESIGN §6.4, derive-then-mask).
+
+저장값의 형태는 traffic.mask_mode 가 정한다. off(기본)는 원문 저장: 태그·토큰 키·마커 라벨·민감 패턴·JWT 정보는 아래 full 규칙으로 가린
+사본에서 판정하고, 헤더·URL·본문·오류 문구·WebSocket 표본과 sensitive_hits 발췌에는 원문을 쓴다. full·partial 은 아래 규칙으로 가린 값을 저장한다.
 
 - 헤더: MASKED_HEADERS 와 sensitive_name() 이 strong 으로 보는 이름 → 스킴 유지, 비밀값 <masked:N>; set-cookie 는 속성(Secure/HttpOnly/
   SameSite 등)을 남기고 값만 가린다. 자격증명 헤더의 입력 마커(Basic 자격증명 base64 해제 포함)는 마스킹 전에 판정한다. 그 밖의 헤더 값은
@@ -11,9 +14,9 @@
 - JWT(JWS·JWE): 헤더·클레임이 JSON 으로 해석되는 토큰은 어디에 있든 full 은 전체 <masked:N>, partial 은 헤더·클레임 길이 비례 마스킹 +
   서명 <masked:N> (서명 원문은 저장하지 않음), 헤더·클레임에 입력 마커가 있으면 토큰 전체 <marker:k>.
 - 바이너리 본문은 텍스트로 저장하지 않고(<binary N bytes>) scan_binary 가 켜져 있으면 출력 가능 구간만 검사해 '(binary 추출)' 접미사로 기록.
-- JWT 정보(alg/exp/iat/aud/kid, 수명)는 마스킹 전에 추출하며 partial 모드에서만 claims_text(OIDC 개인정보 클레임·마커·민감 패턴
-  마스킹 후)를 남긴다. 오류 문구(error.msg)도 URL·JWT·마커·민감 패턴 마스킹 후 저장한다.
-마스킹되지 않은 원문은 Flow 에 들어가지 않는다.
+- JWT 정보(alg/exp/iat/aud/kid, 수명)는 마스킹 전에 추출하며 claims_text 는 partial 모드(OIDC 개인정보 클레임·마커·민감 패턴 마스킹
+  후)와 off 모드(원문)에서만 남긴다. 오류 문구(error.msg)도 URL·JWT·마커·민감 패턴 마스킹 후 저장한다.
+full·partial 에서는 마스킹되지 않은 원문이 Flow 에 들어가지 않는다.
 """
 from __future__ import annotations
 
@@ -26,11 +29,12 @@ import json
 import re
 import secrets
 from typing import Any, Iterable
-from urllib.parse import parse_qsl, quote, unquote, unquote_plus, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qsl, quote, unquote, unquote_plus, urlsplit, urlunsplit
 
-from ..checks.adb import SENSITIVE_PATTERNS, mask_match, mask_value, sensitive_name
+from .. import known
+from ..checks.adb import AFTER_TOKEN_START, SENSITIVE_PATTERNS, mask_json_lists, mask_match, mask_value, sensitive_name
 from ..models import TEXT_CONTROL_CHARS_RX, escape_controls
-from .model import (BINARY_NOTE, CONFIG_PATH_PATTERN, LEGACY_TLS_VERSIONS, PIN_BYPASS_GLOBS, TOKEN_PARAM_PATTERN,
+from .model import (BINARY_NOTE, CONFIG_PATH_PATTERN, FORM_KEY_RX, JSON_KEY_RX, LEGACY_TLS_VERSIONS, MASK_MODES, PIN_BYPASS_GLOBS, TOKEN_PARAM_PATTERN,
                     UPDATE_RESPONSE_PATTERN, VERSION_FIELD_PATTERN, VERSION_PATH_PATTERN, WEBSOCKET_SAMPLE_LIMIT, Body, Flow, key_matches,
                     flow_id_for)
 
@@ -40,13 +44,15 @@ MASKED_HEADERS = frozenset({
 })
 TOKEN_PARAM_RX = re.compile(TOKEN_PARAM_PATTERN)
 # 토큰 키 자리에 오는 공개 API 키 형식: Google API 키(AIza + 35자), Mapbox 공개 토큰(pk.…), Stripe 공개 키(pk_live_/pk_test_).
-# 값은 그대로 마스킹하고 키 이름만 flow.extra.public_key_params 에 남겨 flow.session 이 세션 토큰과 구분한다 (SEM-07).
+# 값은 다른 토큰과 같이 다루고 키 이름만 flow.extra.public_key_params 에 남겨 flow.session 이 세션 토큰과 구분한다 (SEM-07).
 PUBLIC_API_KEY_RX = re.compile(r"^(AIza[0-9A-Za-z_-]{35}|pk\.[A-Za-z0-9._-]{20,}|pk_(?:live|test)_[A-Za-z0-9]{10,})$")
-SENSITIVE_JSON_KEY_RX = re.compile(r"(?i)(password|passwd|pwd|pin|otp|secret|token|authorization|card|cvv|ssn|rrn|jumin|주민|계좌|비밀번호)")
-JWT_RX = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*)?")
+SENSITIVE_JSON_KEY_RX = re.compile(r"(?i)(password|passwd|passphrase|pwd|pin|api[_-]?key|otp|secret|token|authorization|card|cvv|ssn|rrn|jumin|주민|계좌|비밀번호)")
+# 단어 중간의 시작은 512자까지만 본다 (checks/adb.py 의 JWT 패턴과 같은 이유: 상대가 정하는 본문에서 길이의 제곱 시간 방지)
+_JWT_HEAD = r"eyJ(?:" + AFTER_TOKEN_START + r"[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]{8,512})"
+JWT_RX = re.compile(_JWT_HEAD + r"\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*)?")
 # JWS 헤더.클레임[.서명 | .<masked:N>(애드온 partial 모드가 서명만 가린 형태)], JWE 보호 헤더.암호화 키.IV.암호문.태그
-_JWS_RX = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}(?:\.(?:<masked:(?P<sig_masked>\d+)>|(?P<sig>[A-Za-z0-9_-]*)))?")
-_JWE_RX = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
+_JWS_RX = re.compile(_JWT_HEAD + r"\.[A-Za-z0-9_-]{4,}(?:\.(?:<masked:(?P<sig_masked>\d+)>|(?P<sig>[A-Za-z0-9_-]*)))?")
+_JWE_RX = re.compile(_JWT_HEAD + r"\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
 # '=' 뒤(폼·쿼리 값 key=<base64>)도 토큰 시작으로 인정한다. 패딩 '=' 는 {0,2} 꼬리와 뒤쪽 경계가 처리한다.
 BASE64_TOKEN_RX = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{16,}={0,2}(?![A-Za-z0-9+/_=-])")
 # 값이 URL(절대 또는 상대 참조)인 헤더: 토큰 쿼리 키·마커·경로 구간을 URL 규칙으로 가린다
@@ -60,8 +66,9 @@ OIDC_PII_CLAIMS = frozenset({
 })
 LONG_PATH_SEGMENT_RX = re.compile(r"^[A-Za-z0-9_-]{20,}$")
 PLACEHOLDER_RX = re.compile(r"<(?:masked:\d+|marker:\d+(?: \([a-z0-9-]+\))?|binary \d+ bytes)>")
-# 자리표시자를 뺀 나머지가 '키 + 구분자 (+ 인증 스킴)' 뿐인 구간은 이미 마스킹된 것으로 본다 (예: password=<masked:7>)
-_ALREADY_MASKED_RX = re.compile(r"(?i)^[\s\"'{,]*[\w.\-가-힣]*[\s\"']*[:=]?\s*[\"']?\s*(?:(?:bearer|basic|token|digest)\s+)?[\"'}\s]*$")
+_KEY_WORD_RX = re.compile(r"[\w.\-]*")
+_SCHEME_WORD_RX = re.compile(r"(?i)(?:bearer|basic|token|digest)\s")
+_BLANKS_AND_QUOTES = " \t\r\n\f\v\u00a0\u3000\"'"
 # 브라우저 개발자 도구 HAR(프록시 경유 아님)는 복호화(decrypted) 근거가 아니다
 BROWSER_HAR_CREATORS: tuple[str, ...] = ("webinspector", "firefox", "chrome", "chromium", "edge", "safari", "brave", "opera")
 AUTH_SCHEMES = ("bearer", "basic", "digest", "token", "apikey", "negotiate", "ntlm", "hoba", "oauth", "mutual")
@@ -77,24 +84,36 @@ PII_JSON_KEY_RX = re.compile(r"(?i)^(name|first_?name|last_?name|full_?name|user
                              r"address|addr|birth|birthday|birth_?date|dob|gender|sex|ssn|rrn|card_?no|card_?number|account_?no|"
                              r"이름|전화|전화번호|주소|생년월일|성별)$")
 EXTRA_SENSITIVE_PATTERNS: list[dict[str, str]] = [
-    {"regex": r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "desc": "이메일"},
+    {"regex": r"(?:(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+|[A-Za-z0-9._%+-]{1,64})@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "desc": "이메일"},
     {"regex": r"(?<![\d.])\+\d{9,14}(?![\d.])", "desc": "국제 전화번호"},
     {"regex": r"(?i)(idfa|idfv|advertising_?id|advertisingidentifier|gaid|adid|android_?id|ssaid)[\"']?\s*[:=]\s*[\"']?[0-9A-Fa-f-]{8,}",
      "desc": "광고·기기 식별자"},
 ]
 FLOW_SENSITIVE_PATTERNS: list[dict[str, str]] = list(SENSITIVE_PATTERNS) + EXTRA_SENSITIVE_PATTERNS
+# 키 없이 값만으로 알아보는 패턴: JWT, 주민등록번호, 카드번호, 휴대폰번호, 이메일, 국제 전화번호
+_VALUE_PATTERNS = frozenset(p["regex"] for p in (*SENSITIVE_PATTERNS[3:], *EXTRA_SENSITIVE_PATTERNS[:2]))
 MIN_PRINTABLE_RUN = 6
 EXCERPT_LIMIT = 160
 MAX_HITS = 30
 MAX_BASE64_TOKENS = 400
 MAX_JWT = 10
 CLAIMS_TEXT_LIMIT = 512
+MAX_JSON_DEPTH = 50                        # 키 이름을 모을 때 따라가는 중첩 배열 깊이
 ERROR_MSG_LIMIT = 400                      # 저장 오류 문구 상한 (마스킹 후 자름)
 ERROR_SCAN_LIMIT = 4096                    # 오류 문구 마스킹 입력 상한
 _PRINTABLE_RUN_RX = re.compile(rb"(?:[\x20-\x7e]|[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}){%d,}" % MIN_PRINTABLE_RUN)
 _JSON_SCALAR_RX = re.compile(r'"(?P<key>(?:[^"\\]|\\.){1,64})"(?P<sep>\s*:\s*)(?P<val>"(?:[^"\\]|\\.)*"|-?\d[\d.eE+-]*|true|false|null)')
 _FORM_PAIR_RX = re.compile(r"(?P<key>[^&=\s]{1,64})=(?P<val>[^&\s]*)")
 _UNRESERVED = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+
+
+# off 모드의 판정 단계: 텍스트는 full 과 같게 가려 다음 단계에 넘기고 sensitive_hits 발췌만 원문으로 남긴다 (설정값 아님, 이 모듈 안에서만 사용)
+_JUDGE = "judge"
+
+
+def _judge_mode(mode: str) -> str:
+    """판정용 사본을 만드는 마스킹 수준: off 는 _JUDGE, 나머지는 그대로."""
+    return _JUDGE if mode == "off" else mode
 
 
 def masked(length: int) -> str:
@@ -106,6 +125,7 @@ def is_placeholder(value: str) -> bool:
 
 
 _FP_KEY = secrets.token_bytes(32)          # 프로세스 한정 키: 저장된 지문으로 짧은 비밀값을 역추정하지 못하게 한다
+FP_KEY_ID = hashlib.sha256(b"auth_fp key id" + _FP_KEY).hexdigest()[:8]      # 지문과 함께 저장하는 키 식별자: 같은 키의 지문끼리만 '다름' 을 말할 수 있다
 
 
 def fingerprint(value: str) -> str:
@@ -222,7 +242,11 @@ def _json_escaped_pattern(marker: str) -> str:
 
 @functools.lru_cache(maxsize=256)
 def _marker_regexes(marker: str) -> tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str]]:
-    return (re.compile(re.escape(marker), re.I), re.compile(_encoded_pattern(marker), re.I), re.compile(_json_escaped_pattern(marker), re.I))
+    before, after = known.marker_edges(marker)
+    return tuple(re.compile(before + form + after, re.I) for form in (re.escape(marker), _encoded_pattern(marker), _json_escaped_pattern(marker)))
+
+
+known.on_change(_marker_regexes.cache_clear)
 
 
 def _b64_decode_text(token: str) -> str | None:
@@ -311,6 +335,50 @@ def match_markers(text: str, markers: Iterable[str], *, content_type: str = "") 
     return hits
 
 
+def marker_set_id(markers: Iterable[str]) -> str | None:
+    """수집 때 대조한 마커 목록의 식별자 '<개수>:<해시 앞 16비트>' (flow.extra.marker_set). flow.sensitive 가 지금 설정과 같은 목록으로 이미 대조한
+    플로우인지 구분한다. 전화번호 같은 짧은 값을 저장된 해시로 역추정하지 못하도록 16비트만 남긴다. 마커가 없으면 None."""
+    values = sorted({str(m).strip().lower() for m in markers if str(m).strip()})
+    return f"{len(values)}:{hashlib.sha256(chr(10).join(values).encode('utf-8', 'replace')).hexdigest()[:4]}" if values else None
+
+
+def rescan_markers(flow: Any, markers: Iterable[str], *, request_text: str = "", response_text: str | None = None) -> tuple[list[tuple[str, str]], bool]:
+    """저장된 플로우를 수집 때와 같은 규칙으로 다시 대조 → ([(위치, 마커 라벨)], 요청 쪽 저장값이 모두 원문인지).
+
+    본문은 호출자가 전체 텍스트로 넘긴다. URL 은 userinfo·경로·쿼리·프래그먼트만 보고 호스트 이름(Host 헤더 포함)은 보지 않는다. 가려진 값
+    (<masked:N>)은 대조할 수 없으므로 두 번째 값이 False 다. 단, JWT 가 아닌 Bearer 토큰은 입력값을 담지 않는 난수로 보고 제외한다."""
+    marker_list = [str(m) for m in markers if str(m).strip()]
+    request, response = (getattr(flow, side, None) or {} for side in ("request", "response"))
+    found: list[tuple[str, str]] = []
+    texts: list[tuple[str, str, str]] = []                    # (위치, 텍스트, Content-Type)
+    url = str(request.get("url") or request.get("path") or "")
+    raw = "<masked:" not in url
+    try:
+        found += [("URL", label) for label in mask_url(url, marker_list, [], query=request.get("query") or None, mode="off")[1]["markers"]]
+    except ValueError:
+        raw = False
+    token_jwt = any(str(j.get("where")) == "authorization" for j in getattr(flow, "jwt", None) or [])
+    for side, message in (("요청", request), ("응답", response if response_text is not None else {})):
+        for name, value in message.get("headers") or []:
+            low = str(name).strip().lower()
+            if low in ("host", ":authority", "authority"):
+                continue
+            opaque = low == "authorization" and str(value).lower().startswith("bearer <masked:") and not token_jwt
+            raw = raw and (side == "응답" or opaque or "<masked:" not in str(value))
+            found += [(f"{side} 헤더 {name}", label) for label in _credential_markers(str(name), str(value), marker_list)]
+    raw = raw and "<masked:" not in request_text
+    texts.append(("요청 본문", request_text, str((request.get("body") or {}).get("content_type") or "")))
+    if response_text is not None:
+        texts.append(("응답 본문", response_text, str((response.get("body") or {}).get("content_type") or "")))
+    for sample in (getattr(flow, "websocket", None) or {}).get("samples") or []:
+        if sample.get("from_client") or response_text is not None:
+            raw = raw and not (sample.get("from_client") and "<masked:" in str(sample.get("text") or ""))
+            texts.append(("WebSocket 메시지", str(sample.get("text") or ""), ""))
+    for where, text, content_type in texts:
+        found += [(where, marker_label(k, encoding)) for k, encoding in match_markers(text, marker_list, content_type=content_type)]
+    return list(dict.fromkeys(found)), raw
+
+
 def marker_label(k: int, encoding: str | None) -> str:
     return f"marker:{k}" if encoding is None else f"marker:{k} ({encoding})"
 
@@ -321,10 +389,13 @@ def mask_jwts(text: str, mode: str = "full", markers: Iterable[str] = (), *, mar
     헤더(JWS 는 클레임까지)가 JSON 객체로 해석되는 토큰만 JWT 로 본다 (아니면 다른 규칙에 맡긴다). 헤더·클레임에 입력 마커가 있으면
     토큰 전체를 <marker:k> 로, 아니면 full 은 토큰 전체 <masked:N>, partial 은 헤더·클레임을 길이 비례 마스킹하고 서명을 <masked:N> 으로
     바꾼다 (서명 없는 토큰은 서명 자리 없음). 애드온 partial 모드의 '헤더.클레임.<masked:N>' 도 같은 규칙을 따른다. 서명 원문은 어느
-    모드에서도 남지 않는다. marker_only 이면 마커가 든 토큰만 바꾸고 나머지는 그대로 둔다 (마커 치환 단계용).
+    모드에서도 남지 않는다. marker_only 이면 마커가 든 토큰만 바꾸고 나머지는 그대로 둔다 (마커 치환 단계용). off 는 원문을 돌려주고
+    토큰 수와 마커 라벨만 full 과 같게 센다.
     """
     if not text or "eyJ" not in text:
         return text, 0, []
+    if mode == "off":
+        return (text, *mask_jwts(text, _JUDGE, markers, marker_only=marker_only)[1:])
     marker_list = [str(m) for m in markers if str(m).strip()]
     labels: list[str] = []
     count = 0
@@ -494,6 +565,15 @@ def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return merged
 
 
+def _only_key(chunk: str) -> bool:
+    """'키 + 구분자 (+ 여는 괄호, 인증 스킴)' 뿐이면 True: 뒤따르는 자리표시자가 값이므로 이미 마스킹된 구간이다 (예: password=<masked:7>).
+    공백을 받는 반복이 이어진 정규식은 긴 공백에서 세제곱 시간이 걸리므로 앞에서부터 한 번만 훑는다."""
+    rest = chunk.lstrip(_BLANKS_AND_QUOTES + "{,")
+    rest = rest[_KEY_WORD_RX.match(rest).end():].lstrip(_BLANKS_AND_QUOTES)
+    rest = (rest[1:] if rest.startswith((":", "=")) else rest).strip(_BLANKS_AND_QUOTES + "}[],")
+    return not rest or _SCHEME_WORD_RX.fullmatch(rest + " ") is not None
+
+
 def _mask_span(span: str, compiled: tuple[tuple[re.Pattern[str], str], ...] = ()) -> str:
     """민감 패턴 일치 구간 마스킹. 자리표시자(<masked:N>, <marker:k>)가 섞인 구간은 자리표시자를 유지하고, 자리표시자 앞의 '키 + 구분자'
     는 그대로 두며, 나머지 조각은 패턴을 다시 적용해 일치한 부분만 가린다 (탐욕적 일치가 뒤따르는 일반 필드까지 가리지 않게)."""
@@ -504,7 +584,7 @@ def _mask_span(span: str, compiled: tuple[tuple[re.Pattern[str], str], ...] = ()
     first = True
     for m in PLACEHOLDER_RX.finditer(span):
         chunk = span[pos:m.start()]
-        if first and _ALREADY_MASKED_RX.match(chunk):
+        if first and _only_key(chunk):
             pieces.append(chunk)
         else:
             pieces.append(_mask_matches(chunk, compiled))
@@ -532,20 +612,41 @@ def _mask_matches(text: str, compiled: tuple[tuple[re.Pattern[str], str], ...]) 
     return "".join(pieces)
 
 
+def _raw_lines(text: str, raw: str) -> list[str]:
+    """가린 사본 text 의 줄마다 발췌로 쓸 원문 줄. 줄바꿈이 든 값이 자리표시자 하나로 줄면 줄 수가 어긋나므로 첫 자리표시자 앞 글자가 같은
+    줄로 맞춘다. 사본의 줄이 더 많으면(퍼센트 인코딩을 푼 경로) 원문 전체를 쓴다."""
+    lines, source = text.splitlines(), raw.splitlines()
+    extra = len(source) - len(lines)
+    if extra <= 0:
+        return source if not extra else [raw] * len(lines)
+    starts: list[int] = []
+    shift = 0
+    for i, line in enumerate(lines):
+        head = PLACEHOLDER_RX.split(line, maxsplit=1)[0].rstrip('"')
+        while shift < extra and not source[i + shift].startswith(head):
+            shift += 1
+        starts.append(i + shift)
+    return [" ".join(source[s:e]) for s, e in zip(starts, starts[1:] + [len(source)])]
+
+
 def mask_sensitive(text: str, patterns: Iterable[dict[str, str]] | None = None, *, location: str = "",
-                   max_hits: int = MAX_HITS, mode: str = "full") -> tuple[str, list[str]]:
+                   max_hits: int = MAX_HITS, mode: str = "full", raw: str | None = None) -> tuple[str, list[str]]:
     """민감 패턴 일치 구간을 mask_match 로 가린다 → (마스킹 텍스트, ['[desc, …] 위치: 발췌', ...]). 줄 단위(adb.scan_sensitive 와 같은 규칙)이며
     한 줄(한 줄짜리 JSON 등)에서 일치한 패턴 이름을 모두 남긴다. JWT 는 일반 패턴보다 먼저 mask_jwts(mode) 로 토큰 전체(서명 포함)를
-    가리고 'JWT' 로 기록한다 (일반 JWT 패턴은 헤더.클레임만 덮어 서명이 남는다)."""
+    가리고 'JWT' 로 기록한다 (일반 JWT 패턴은 헤더.클레임만 덮어 서명이 남는다). off 는 원문 텍스트와 원문 발췌를 돌려준다. raw 는 판정
+    단계(_JUDGE)의 발췌에 쓸 원문이다 (text 는 앞 단계가 가린 사본)."""
     if not text:
         return text, []
+    if mode == "off":
+        return text, mask_sensitive(text, patterns, location=location, max_hits=max_hits, mode=_JUDGE)[1]
     compiled = _active_patterns(_compile_patterns(_pattern_spec(patterns)), text)
     jwt_possible = "eyJ" in text
     if not compiled and not jwt_possible:
         return text, []
     hits: list[str] = []
     out_lines: list[str] = []
-    for line in text.splitlines(keepends=True):
+    raw_lines: list[str] = []
+    for index, line in enumerate(text.splitlines(keepends=True)):
         spans: list[tuple[int, int]] = []
         labels: list[str] = []
         if jwt_possible and "eyJ" in line:
@@ -572,6 +673,9 @@ def mask_sensitive(text: str, patterns: Iterable[dict[str, str]] | None = None, 
         masked_line = "".join(pieces)
         out_lines.append(masked_line)
         if len(hits) < max_hits:
+            if mode == _JUDGE:
+                raw_lines = raw_lines or _raw_lines(text, text if raw is None else raw)
+                masked_line = raw_lines[index]
             excerpt = masked_line.strip()[:EXCERPT_LIMIT]
             hits.append(f"[{label}] {location}: {excerpt}" if location else f"[{label}] {excerpt}")
     return "".join(out_lines), hits
@@ -584,8 +688,9 @@ def _looks_like_form(text: str, content_type: str) -> bool:
     return "=" in sample and "{" not in sample and " " not in sample.strip() and "\n" not in sample.strip()
 
 
-def mask_json_keys(text: str, content_type: str = "") -> str:
-    """SENSITIVE_JSON_KEY_RX / TOKEN_PARAM_RX 키의 JSON 스칼라 값·폼 값을 <masked:N> 으로 바꾼다 (키는 유지)."""
+def mask_json_keys(text: str, content_type: str = "", patterns: Iterable[dict[str, str]] | None = None, labels: list[str] | None = None) -> str:
+    """SENSITIVE_JSON_KEY_RX / TOKEN_PARAM_RX 키의 JSON 스칼라·배열 값과 폼 값을 <masked:N> 으로 바꾼다 (키는 유지). 배열 원소가 patterns 의
+    개인정보·JWT 값이면 그 이름을 labels 에 더한다: 가린 뒤에는 mask_sensitive 가 알아볼 수 없어 flow.sensitive 의 근거가 사라진다."""
     if not text:
         return text
 
@@ -598,8 +703,19 @@ def mask_json_keys(text: str, content_type: str = "") -> str:
             return m.group(0)
         return f'"{key}"{m.group("sep")}"{masked(len(inner))}"'
 
+    def _list_value(value: str) -> str:
+        if is_placeholder(value):
+            return value
+        if labels is not None:
+            desc = "JWT" if _is_jwt_text(value) else next((d for rx, d in value_patterns if rx.fullmatch(value)), None)
+            if desc and desc not in labels:
+                labels.append(desc)
+        return masked(len(value))
+
     if "{" in text or "[" in text:
+        value_patterns = [(rx, desc) for rx, desc in _compile_patterns(_pattern_spec(patterns)) if rx.pattern in _VALUE_PATTERNS]
         text = _JSON_SCALAR_RX.sub(_json_repl, text)
+        text = mask_json_lists(text, lambda key: SENSITIVE_JSON_KEY_RX.search(key) or TOKEN_PARAM_RX.match(key), _list_value)
     if _looks_like_form(text, content_type):
         def _form_repl(m: re.Match[str]) -> str:
             key, val = m.group("key"), m.group("val")
@@ -613,10 +729,17 @@ def mask_json_keys(text: str, content_type: str = "") -> str:
 def mask_body_text(text: str, *, content_type: str = "", markers: Iterable[str] = (), patterns: Iterable[dict[str, str]] | None = None,
                    location: str = "본문", mode: str = "full") -> tuple[str, list[str], list[str]]:
     """본문 텍스트 마스킹 파이프라인: 마커(마커가 든 JWT 전체 포함) → JSON/폼 키 → JWT·민감 패턴 → (마스킹 텍스트, sensitive_hits,
-    marker 라벨). mode 는 JWT 마스킹 수준(full|partial)이다."""
+    marker 라벨). mode 는 JWT 마스킹 수준(full|partial) 또는 off(텍스트·발췌 원문, 적중·라벨은 full 과 같음)이다."""
+    if mode == "off":
+        return (text, *mask_body_text(text, content_type=content_type, markers=markers, patterns=patterns, location=location, mode=_JUDGE)[1:])
+    raw = text
     text, marker_hits = mask_markers(text, markers, content_type=content_type)
-    text = mask_json_keys(text, content_type)
-    text, sensitive_hits = mask_sensitive(text, patterns, location=location, mode=mode)
+    list_labels: list[str] = []
+    text = mask_json_keys(text, content_type, patterns, list_labels)
+    text, sensitive_hits = mask_sensitive(text, patterns, location=location, mode=mode, raw=raw)
+    if list_labels:
+        shown = raw if mode == _JUDGE else text
+        sensitive_hits.insert(0, f"[{', '.join(list_labels)}] {location}: {' '.join(shown.split())[:EXCERPT_LIMIT]}")
     return text, sensitive_hits, marker_hits
 
 
@@ -638,22 +761,33 @@ def encode_query(pairs: Iterable[Iterable[str]]) -> str:
                     for k, v in pairs)
 
 
+def _text_pairs(pairs: Iterable[Iterable[Any]]) -> list[list[str]]:
+    """(키, 값) 목록 → 문자열 쌍 목록 (형식이 어긋난 원소는 버리고 None 값은 빈 문자열)."""
+    out: list[list[str]] = []
+    for pair in pairs or []:
+        try:
+            out.append([str(pair[0]), "" if pair[1] is None else str(pair[1])])
+        except (TypeError, IndexError, KeyError):
+            continue
+    return out
+
+
 def mask_query_pairs(pairs: Iterable[Iterable[Any]], markers: Iterable[str] = (), patterns: Iterable[dict[str, str]] | None = None,
                      *, mode: str = "full", location: str = "URL 쿼리") -> tuple[list[list[str]], list[str], list[str], list[str]]:
     """쿼리 (키, 값) 목록 → (마스킹 목록, 토큰 키 목록, marker 라벨, sensitive_hits).
 
     토큰 키(TOKEN_PARAM_RX)·JWT 값은 <masked:N> 이며, 그 값에 입력 마커가 있으면 마스킹 전에 판정해 <marker:k> 로 남긴다 (값은 저장하지
-    않고 마커 전송 사실만 남김)."""
+    않고 마커 전송 사실만 남김). off 는 목록의 값을 원문으로 두고 나머지 결과는 full 과 같다."""
+    if mode == "off":
+        raw_pairs = _text_pairs(pairs)
+        return (raw_pairs, *mask_query_pairs(raw_pairs, markers, patterns, mode=_JUDGE, location=location)[1:])
     marker_list = [str(m) for m in markers if str(m).strip()]
     out: list[list[str]] = []
     token_keys: list[str] = []
     marker_hits: list[str] = []
     sensitive_hits: list[str] = []
-    for pair in pairs or []:
-        try:
-            key, value = str(pair[0]), "" if pair[1] is None else str(pair[1])
-        except (TypeError, IndexError, KeyError):
-            continue
+    for key, raw in _text_pairs(pairs):
+        value = raw
         if TOKEN_PARAM_RX.match(key) or JWT_RX.fullmatch(value):
             if key not in token_keys:
                 token_keys.append(key)
@@ -666,7 +800,7 @@ def mask_query_pairs(pairs: Iterable[Iterable[Any]], markers: Iterable[str] = ()
             continue
         value, mh = mask_markers(value, marker_list)
         marker_hits.extend(mh)
-        value, sh = mask_sensitive(value, patterns, location=location, mode=mode)
+        value, sh = mask_sensitive(value, patterns, location=location, mode=mode, raw=raw)
         sensitive_hits.extend(sh)
         out.append([key, value])
     return out, token_keys, _dedupe(marker_hits), sensitive_hits
@@ -697,18 +831,33 @@ def mask_path(path: str) -> str:
     return "/".join(out)
 
 
+def _split_observed_url(url: str) -> SplitResult:
+    """관찰한 요청 URL 분해. Host 헤더가 잘못돼(괄호 불일치 등) urlsplit 이 거부하는 URL 도 형식 검사 없이 나눈다 → 플로우를 버리지 않고 판정."""
+    try:
+        return urlsplit(url)
+    except ValueError:
+        rest, _hash, fragment = url.partition("#")
+        rest, _mark, query = rest.partition("?")
+        scheme, _sep, rest = rest.rpartition("://")
+        netloc, slash, path = rest.partition("/")
+        return SplitResult(scheme.lower(), netloc, slash + path, query, fragment)
+
+
 def mask_url(url: str, markers: Iterable[str] = (), patterns: Iterable[dict[str, str]] | None = None,
-             query: Iterable[Iterable[Any]] | None = None, *, mode: str = "full", location: str = "URL") -> tuple[str, dict[str, Any]]:
-    """URL 마스킹 → (마스킹 URL, {"path", "query", "token_params", "markers", "sensitive_hits"}). query 를 주면 URL 대신 그 목록을 쓴다.
+             query: Iterable[Iterable[Any]] | None = None, *, mode: str = "full", location: str = "URL",
+             parts: SplitResult | None = None) -> tuple[str, dict[str, Any]]:
+    """URL 마스킹 → (마스킹 URL, {"path", "query", "token_params", "markers", "sensitive_hits", "masked_url", "masked_path", "masked_query"}).
+    query 를 주면 URL 대신 그 목록을 쓴다. off 는 URL·path·query 와 발췌가 원문이고 masked_* 는 어느 모드에서나 가린 값이다 (태그·id 판정용).
 
     userinfo(user:pass@host)는 통째로 가리고(입력 마커가 있으면 <marker:k>) token_params 에 'userinfo' 로 남긴다. 경로는 마커·JWT·민감
     패턴·긴 base64url 구간을 가린다. 프래그먼트는 key=value 모양이면 쿼리와 같은 규칙(토큰 키 포함), 아니면 마커·민감 패턴으로 가린다.
-    해석할 수 없는 URL 은 ValueError (urlsplit).
+    해석할 수 없는 URL 은 ValueError (urlsplit). parts 는 이미 분해한 URL.
     """
     marker_list = [str(m) for m in markers if str(m).strip()]
-    parts = urlsplit(str(url))
-    pairs = list(query) if query is not None else parse_qsl(parts.query, keep_blank_values=True)
-    masked_pairs, token_keys, marker_hits, sensitive_hits = mask_query_pairs(pairs, marker_list, patterns, mode=mode,
+    level = _judge_mode(mode)
+    parts = parts or urlsplit(str(url))
+    pairs = _text_pairs(query if query is not None else parse_qsl(parts.query, keep_blank_values=True))
+    masked_pairs, token_keys, marker_hits, sensitive_hits = mask_query_pairs(pairs, marker_list, patterns, mode=level,
                                                                              location=f"{location} 쿼리")
     netloc = parts.netloc
     if "@" in netloc:
@@ -729,14 +878,14 @@ def mask_url(url: str, markers: Iterable[str] = (), patterns: Iterable[dict[str,
         marked, path_markers = mask_markers(decoded_path, marker_list)
         if path_markers:
             raw_path = marked
-        raw_path, path_hits = mask_sensitive(raw_path, patterns, location=f"{location} 경로", mode=mode)
+        raw_path, path_hits = mask_sensitive(raw_path, patterns, location=f"{location} 경로", mode=level, raw=parts.path)
         sensitive_hits = list(path_hits) + list(sensitive_hits)
     fragment = parts.fragment
     if fragment:
         decoded_fragment = unquote(fragment) if "%" in fragment else fragment
         if "=" in fragment:
             frag_pairs, frag_keys, frag_markers, frag_hits = mask_query_pairs(parse_qsl(fragment, keep_blank_values=True), marker_list, patterns,
-                                                                              mode=mode, location=f"{location} 프래그먼트")
+                                                                              mode=level, location=f"{location} 프래그먼트")
             token_keys += [k for k in frag_keys if k not in token_keys]
             marker_hits = _dedupe(list(marker_hits) + frag_markers)
             sensitive_hits = list(sensitive_hits) + frag_hits
@@ -746,15 +895,21 @@ def mask_url(url: str, markers: Iterable[str] = (), patterns: Iterable[dict[str,
             if frag_markers:
                 fragment = marked
                 marker_hits = _dedupe(list(marker_hits) + frag_markers)
-            fragment, frag_hits = mask_sensitive(fragment, patterns, location=f"{location} 프래그먼트", mode=mode)
+            fragment, frag_hits = mask_sensitive(fragment, patterns, location=f"{location} 프래그먼트", mode=level, raw=parts.fragment)
             sensitive_hits = list(sensitive_hits) + frag_hits
     marker_hits = _dedupe(list(path_markers) + list(marker_hits))
     path = mask_path(raw_path)
     masked_query = encode_query(masked_pairs)
     masked_url = urlunsplit((parts.scheme, netloc, path, masked_query, fragment))
     full_path = path + (f"?{masked_query}" if masked_query else "")
-    return masked_url, {"path": full_path, "query": masked_pairs, "token_params": token_keys, "markers": marker_hits,
-                        "sensitive_hits": sensitive_hits}
+    info = {"path": full_path, "query": masked_pairs, "token_params": token_keys, "markers": marker_hits, "sensitive_hits": sensitive_hits,
+            "masked_url": masked_url, "masked_path": full_path, "masked_query": masked_pairs}
+    if mode != "off":
+        return masked_url, info
+    raw_query = parts.query or encode_query(pairs)
+    info.update({"path": parts.path + (f"?{raw_query}" if raw_query else ""), "query": pairs})
+    raw_url = str(url) if parts.query or not raw_query else urlunsplit(parts._replace(query=raw_query))
+    return raw_url.translate({9: None, 10: None, 13: None}), info          # urlsplit 처럼 탭·줄바꿈만 제거
 
 
 def mask_urls_in_text(text: str, markers: Iterable[str] = (), patterns: Iterable[dict[str, str]] | None = None, *, mode: str = "full",
@@ -762,7 +917,9 @@ def mask_urls_in_text(text: str, markers: Iterable[str] = (), patterns: Iterable
     """텍스트 안의 절대 URL(scheme://…)마다 mask_url 적용 → (텍스트, {"token_params", "markers", "sensitive_hits"}).
 
     whole 이면(Location·Referer 처럼 값 자체가 URL 인 헤더) 절대 URL 이 없을 때 값 전체를 상대 참조(/path?query)로 보고 가린다.
-    해석할 수 없는 URL 은 통째로 <masked:N>."""
+    해석할 수 없는 URL 은 통째로 <masked:N>. off 는 텍스트를 원문으로 돌려준다."""
+    if mode == "off":
+        return text, mask_urls_in_text(text, markers, patterns, mode=_JUDGE, whole=whole, location=location)[1]
     info: dict[str, Any] = {"token_params": [], "markers": [], "sensitive_hits": []}
     if not text:
         return text, info
@@ -796,7 +953,7 @@ def _b64url_json(segment: str) -> dict[str, Any] | None:
     try:
         raw = base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
         value = json.loads(raw.decode("utf-8"))
-    except (binascii.Error, ValueError, UnicodeDecodeError):
+    except (binascii.Error, ValueError, UnicodeDecodeError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
 
@@ -843,7 +1000,8 @@ def extract_jwt_info(text: str, where: str, *, mode: str = "full", markers: Iter
                      patterns: Iterable[dict[str, str]] | None = None) -> list[dict[str, Any]]:
     """원문에서 JWT(eyJ…)를 찾아 {where, alg, typ, exp, iat, nbf, aud, age_hours, kid, claims_text, fp}. 값 자체는 담지 않는다.
 
-    partial 모드의 claims_text 는 iss·sub 와 개인정보 클레임(_mask_pii_claims) 값을 가린 뒤 마커·민감 패턴 마스킹을 거친다."""
+    partial 모드의 claims_text 는 iss·sub 와 개인정보 클레임(_mask_pii_claims) 값을 가린 뒤 마커·민감 패턴 마스킹을 거친다. off 모드의
+    claims_text 는 클레임 원문이다 (UTF-8 로 쓸 수 없는 고립 서로게이트만 ? 로 바꿈)."""
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     if not text:
@@ -883,6 +1041,9 @@ def extract_jwt_info(text: str, where: str, *, mode: str = "full", markers: Iter
             claims_text, _hits, _markers = mask_body_text(claims_text, content_type="application/json", markers=marker_list, patterns=patterns,
                                                           location="JWT claims", mode=mode)
             info["claims_text"] = claims_text[:CLAIMS_TEXT_LIMIT]
+        elif mode == "off":
+            claims_text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            info["claims_text"] = claims_text[:CLAIMS_TEXT_LIMIT].encode("utf-8", "replace").decode("utf-8")
         out.append(info)
         if len(out) >= MAX_JWT:
             break
@@ -926,7 +1087,7 @@ def _json_keys(text: str) -> list[str]:
                 keys.append(str(k))
                 if depth < 2:
                     walk(v, depth + 1)
-        elif isinstance(node, list):
+        elif isinstance(node, list) and depth < MAX_JSON_DEPTH:      # 깊은 중첩 배열이 재귀 한도를 넘겨 플로우 전체가 버려지지 않게
             for item in node[:20]:
                 walk(item, depth + 1)
 
@@ -937,7 +1098,8 @@ def _json_keys(text: str) -> list[str]:
 def process_body(body: Any, *, side: str, markers: Iterable[str] = (), patterns: Iterable[dict[str, str]] | None = None,
                  body_preview: int = 4096, body_limit: int = 262144, scan_binary: bool = True, mode: str = "full",
                  now: float | None = None) -> tuple[dict[str, Any], str | None, list[str], list[str], list[dict[str, Any]], list[str]]:
-    """수집기/파서의 본문 서술자 → (Body 사전, 마스킹 전체 본문(파일용) 또는 None, sensitive_hits, marker 라벨, jwt 정보, JSON 키 목록)."""
+    """수집기/파서의 본문 서술자 → (Body 사전, 저장할 전체 본문(파일용, off 는 원문·그 밖은 마스킹) 또는 None, sensitive_hits, marker 라벨,
+    jwt 정보, JSON 키 목록)."""
     b = body if isinstance(body, dict) else {}
     present = bool(b.get("present", False))
     streamed = bool(b.get("streamed", False))
@@ -967,9 +1129,10 @@ def process_body(body: Any, *, side: str, markers: Iterable[str] = (), patterns:
         if scan_binary and raw:
             for run in scan_binary_runs(raw, body_preview):
                 run_masked, mh = mask_markers(run, markers)
-                run_masked, sh = mask_sensitive(run_masked, patterns, location=location, mode=mode)
-                for label in mh:                          # 발췌는 마커·JWT·민감 패턴 마스킹이 모두 끝난 구간에서
-                    hits.append(f"[마커 {label}] {location}: {run_masked[:EXCERPT_LIMIT]} {BINARY_NOTE}")
+                run_masked, sh = mask_sensitive(run_masked, patterns, location=location, mode=_judge_mode(mode), raw=run)
+                shown = run if mode == "off" else run_masked
+                for label in mh:                          # 발췌는 마커·JWT·민감 패턴 마스킹이 모두 끝난 구간에서 (off 는 원문)
+                    hits.append(f"[마커 {label}] {location}: {shown[:EXCERPT_LIMIT]} {BINARY_NOTE}")
                 marker_hits.extend(mh)
                 hits.extend(f"{h} {BINARY_NOTE}" for h in sh)
                 if len(hits) >= MAX_HITS:
@@ -984,12 +1147,21 @@ def process_body(body: Any, *, side: str, markers: Iterable[str] = (), patterns:
     jwts = extract_jwt_info(text, location, mode=mode, markers=markers, now=now, patterns=patterns)
     limited = text[:body_limit]
     masked_full, sensitive_hits, marker_hits = mask_body_text(limited, content_type=content_type, markers=markers, patterns=patterns,
-                                                              location=location, mode=mode)
+                                                              location=location, mode=_judge_mode(mode))
+    judged_preview = masked_full[:body_preview]
+    if mode == "off":
+        masked_full = limited
     keys = _json_keys(limited) if "json" in content_type.lower() or limited.lstrip()[:1] in ("{", "[") else []
     preview = escape_controls(masked_full[:body_preview], TEXT_CONTROL_CHARS_RX)   # 미리보기는 표시용: 제어 문자는 표기로 (줄바꿈·탭·CR 유지)
-    return (Body(present=True, streamed=False, size=size, sha256=sha, content_type=content_type, encoding="utf-8",
-                 truncated=truncated or len(text) > body_limit, preview=preview, file=None).to_dict(),
-            masked_full, sensitive_hits, marker_hits, jwts, keys)
+    out = Body(present=True, streamed=False, size=size, sha256=sha, content_type=content_type, encoding="utf-8",
+               truncated=truncated or len(text) > body_limit, preview=preview, file=None).to_dict()
+    if mode == "off" and len(limited) > body_preview:   # 긴 토큰 때문에 full 미리보기에만 들어오는 키 이름 (flow.update 판정용)
+        key_rx = JSON_KEY_RX if limited.lstrip()[:1] in ("{", "[") else FORM_KEY_RX
+        seen = set(key_rx.findall(limited[:body_preview]))
+        hidden = _dedupe(k for k in key_rx.findall(judged_preview) if k not in seen)
+        if hidden:
+            out["preview_keys"] = hidden
+    return out, masked_full, sensitive_hits, marker_hits, jwts, keys
 
 
 # ---------------------------------------------------------------------------- 플로우 전체
@@ -1039,26 +1211,30 @@ def _mask_plain_headers(headers: list[list[str]], markers: Iterable[str], patter
     """헤더 목록 마스킹 → (헤더, sensitive_hits, marker 라벨, URL 토큰 키 '키(헤더)' 목록).
 
     자격증명 헤더는 원문에서 마커만 판정한 뒤 mask_header_value 로 가린다. 그 밖의 헤더 값은 URL(절대 URL, URL 헤더는 상대 참조 포함) →
-    마커 → JWT·민감 패턴 순으로 가린다. 마커 발췌는 모든 마스킹이 끝난 값으로 남긴다."""
+    마커 → JWT·민감 패턴 순으로 가린다. 마커 발췌는 모든 마스킹이 끝난 값으로 남긴다. off 는 헤더와 발췌가 원문이고 판정은 같다."""
+    level = _judge_mode(mode)
     marker_list = [str(m) for m in markers if str(m).strip()]
     out: list[list[str]] = []
     sensitive_hits: list[str] = []
     marker_hits: list[str] = []
     token_params: list[str] = []
-    for name, value in headers:
+    for name, raw in headers:
+        value = raw
         location = f"{side} 헤더 {name}"
         if header_needs_mask(name):
             labels = _credential_markers(name, value, marker_list)
-            masked_value = mask_header_value(name, value)
+            masked_value = value if mode == "off" else mask_header_value(name, value)
             out.append([name, masked_value])
             if labels:
                 marker_hits.extend(labels)
                 sensitive_hits.append(f"[마커 {', '.join(labels)}] {location}: {masked_value[:EXCERPT_LIMIT]}")
             continue
-        value, url_info = mask_urls_in_text(value, marker_list, patterns, mode=mode, whole=name.strip().lower() in URL_HEADERS,
+        value, url_info = mask_urls_in_text(value, marker_list, patterns, mode=level, whole=name.strip().lower() in URL_HEADERS,
                                             location=f"{location} URL")
         value, mh = mask_markers(value, marker_list)
-        value, sh = mask_sensitive(value, patterns, location=location, mode=mode)
+        value, sh = mask_sensitive(value, patterns, location=location, mode=level, raw=raw)
+        if mode == "off":
+            value = raw
         labels = _dedupe(list(url_info["markers"]) + mh)
         if labels:
             marker_hits.extend(labels)
@@ -1076,12 +1252,15 @@ def _mask_plain_headers(headers: list[list[str]], markers: Iterable[str], patter
 def mask_error_text(msg: Any, *, markers: Iterable[str] = (), patterns: Iterable[dict[str, str]] | None = None, mode: str = "full"
                     ) -> tuple[str, list[str], list[str]]:
     """오류 문구 마스킹 (mitmproxy 오류는 요청 줄·URL 원문을 담을 수 있다): URL → 마커 → JWT·민감 패턴 → (문구 ≤ 400자, sensitive_hits,
-    marker 라벨)."""
+    marker 라벨). off 는 문구와 발췌가 원문."""
     marker_list = [str(m) for m in markers if str(m).strip()]
-    text = str(msg if msg is not None else "")[:ERROR_SCAN_LIMIT]
-    text, url_info = mask_urls_in_text(text, marker_list, patterns, mode=mode, location="오류 메시지 URL")
+    level = _judge_mode(mode)
+    raw = text = str(msg if msg is not None else "")[:ERROR_SCAN_LIMIT]
+    text, url_info = mask_urls_in_text(text, marker_list, patterns, mode=level, location="오류 메시지 URL")
     text, mh = mask_markers(text, marker_list)
-    text, sh = mask_sensitive(text, patterns, location="오류 메시지", mode=mode)
+    text, sh = mask_sensitive(text, patterns, location="오류 메시지", mode=level, raw=raw)
+    if mode == "off":
+        text = raw
     labels = _dedupe(list(url_info["markers"]) + mh)
     hits = list(url_info["sensitive_hits"]) + sh
     if labels:
@@ -1091,24 +1270,26 @@ def mask_error_text(msg: Any, *, markers: Iterable[str] = (), patterns: Iterable
 
 def _jwt_identity(info: dict[str, Any]) -> tuple[Any, ...]:
     """같은 토큰인지 보는 키 (where 는 제외: 애드온과 서버가 위치 이름을 다르게 붙인다)."""
-    return (str(info.get("alg") or "").lower(), info.get("typ"), _number(info.get("exp")), _number(info.get("iat")), _number(info.get("nbf")),
-            info.get("aud"), info.get("kid"))
+    return (str(info.get("alg") or "").lower(), str(info.get("typ")), _number(info.get("exp")), _number(info.get("iat")), _number(info.get("nbf")),
+            str(info.get("aud") or "")[:120], str(info.get("kid")))             # 애드온은 aud 를 120자까지만 보낸다
 
 
-def _merge_derived(derived: Any, jwts: list[dict[str, Any]], tag: Any, has_request: bool) -> None:
+def _merge_derived(derived: Any, jwts: list[dict[str, Any]], tag: Any, has_request: bool, *, mode: str = "full") -> None:
     """애드온의 derived 블록(전송 전 마스킹으로 저장 원문에서 사라진 JWT·토큰 쿼리 키)을 파생 정보에 합친다.
 
     full 모드는 JWT 를 <masked:N> 으로 보내므로 서버가 다시 추출할 수 없고, 토큰 쿼리 키가 아닌 이름 아래의 JWT 값도 가려진다.
     서버가 이미 찾은 토큰(partial 모드의 header.claims.<masked:N>)과는 alg/typ/exp/iat/nbf/aud/kid 로 중복을 걸러 두 번 세지 않는다.
+    off 는 서버가 원문에서 모든 토큰을 다시 찾는다: 송신 쪽이 None 으로 보내는 문자열 시각("exp": "1700003600")은 빼고 비교한다.
     """
     if not isinstance(derived, dict):
         return
     known = {_jwt_identity(j) for j in jwts}
+    found = list(known) if mode == "off" else []
     for entry in derived.get("jwt") or []:
         if not isinstance(entry, dict) or len(jwts) >= MAX_JWT:
             continue
         key = _jwt_identity(entry)
-        if key in known:
+        if key in known or any(k[:2] + k[5:] == key[:2] + key[5:] and all(a in (None, b) for a, b in zip(key[2:5], k[2:5])) for k in found):
             continue
         known.add(key)
         exp, iat = _number(entry.get("exp")), _number(entry.get("iat"))
@@ -1123,7 +1304,7 @@ def _merge_derived(derived: Any, jwts: list[dict[str, Any]], tag: Any, has_reque
 
 
 def _note_public_key(key: str, value: str, out: list[str]) -> None:
-    """토큰 키(TOKEN_PARAM_RX)의 값이 공개 API 키 형식이면 키 이름을 out 에 기록한다 (값 자체는 저장하지 않는다)."""
+    """토큰 키(TOKEN_PARAM_RX)의 값이 공개 API 키 형식이면 키 이름을 out 에 기록한다 (값은 싣지 않는다)."""
     if TOKEN_PARAM_RX.match(key) and PUBLIC_API_KEY_RX.match(value.strip()) and key not in out:
         out.append(key)
 
@@ -1131,10 +1312,12 @@ def _note_public_key(key: str, value: str, out: list[str]) -> None:
 def derive_and_mask(flow_dict: dict[str, Any], *, mode: str = "full", markers: Iterable[str] = (), body_preview: int = 4096,
                     body_limit: int = 262144, scan_binary: bool = True, patterns: Iterable[dict[str, str]] | None = None,
                     now: float | None = None) -> Flow:
-    """정규화 플로우 사전(마스킹 전) → Flow. 파생 정보(JWT, 토큰 키, 태그)를 먼저 계산하고 저장값을 마스킹한다.
+    """정규화 플로우 사전(마스킹 전) → Flow. 파생 정보(JWT, 토큰 키, 태그)를 먼저 계산하고 저장값을 마스킹한다 (off 는 원문 저장, 파생 정보·
+    태그·마커 라벨·플로우 id 는 full 과 같음).
 
-    마스킹 전체 본문은 flow.full_bodies['request'|'response'] 에 담겨 저장소가 파일로 쓴 뒤 비운다. host_class/attribution/ca_trust/
-    bypass_active 는 서비스가 채운다.
+    전체 본문은 flow.full_bodies['request'|'response'] 에 담겨 저장소가 파일로 쓴 뒤 비운다. host_class/attribution/ca_trust/
+    bypass_active 는 서비스가 채운다. 저장값의 자리표시자를 찾지 않고도 판정할 수 있게 가린 값이 든 쿼리 키는 extra.url_secret_params,
+    URL 의 마커 라벨은 extra.url_markers 에 남긴다.
     """
     fd = dict(flow_dict)
     kind = str(fd.get("kind") or "http")
@@ -1169,6 +1352,9 @@ def derive_and_mask(flow_dict: dict[str, Any], *, mode: str = "full", markers: I
     version_request = False
     header_tokens: list[str] = []
     public_keys: list[str] = []
+    url_secrets: list[str] = []
+    url_markers: list[str] = []
+    judged_path = judged_url = ""                  # 태그·id 판정용 가린 경로·URL (저장값이 원문이어도 같은 결과)
     if isinstance(req_raw, dict):
         headers_raw = [[str(p[0]), "" if p[1] is None else str(p[1])] for p in (req_raw.get("headers") or []) if isinstance(p, (list, tuple)) and len(p) >= 2]
         auth_fp: str | None = None
@@ -1198,6 +1384,7 @@ def derive_and_mask(flow_dict: dict[str, Any], *, mode: str = "full", markers: I
         if not url and host:
             port_text = f":{port}" if port and port not in (80, 443) else ""
             url = f"{scheme or 'http'}://{host}{port_text}{req_raw.get('path') or '/'}"
+        url_parts = _split_observed_url(url)
         query_source = req_raw.get("query")
         for pair in query_source or []:
             if isinstance(pair, (list, tuple)) and len(pair) >= 2 and pair[1]:
@@ -1206,12 +1393,15 @@ def derive_and_mask(flow_dict: dict[str, Any], *, mode: str = "full", markers: I
                     version_request = True
                 _note_public_key(str(pair[0]), str(pair[1]), public_keys)
         if query_source is None:
-            for key, value in parse_qsl(urlsplit(url).query, keep_blank_values=True):
+            for key, value in parse_qsl(url_parts.query, keep_blank_values=True):
                 jwts.extend(extract_jwt_info(value, "query", mode=mode, markers=marker_list, now=now, patterns=patterns))
                 if key_matches(VERSION_FIELD_RX, key):
                     version_request = True
                 _note_public_key(key, value, public_keys)
-        masked_url, info = mask_url(url, marker_list, patterns, query=query_source if query_source is not None else None, mode=mode)
+        stored_url, info = mask_url(url, marker_list, patterns, query=query_source, mode=mode, parts=url_parts)
+        judged_path, judged_url = info["masked_path"] or "/", info["masked_url"]
+        url_secrets = _dedupe(k for k, v in info["masked_query"] if v.startswith(("<masked:", "<marker:")))
+        url_markers = list(info["markers"])
         if info["token_params"]:
             tag("token_in_url")
         if info["markers"]:
@@ -1232,9 +1422,9 @@ def derive_and_mask(flow_dict: dict[str, Any], *, mode: str = "full", markers: I
         request = {
             "method": str(req_raw.get("method") or "GET").upper(), "scheme": scheme, "host": host,
             "port": int(port) if isinstance(port, (int, float)) and not isinstance(port, bool) else (443 if scheme in ("https", "wss") else 80),
-            "path": info["path"] or "/", "query": info["query"], "url": masked_url,
+            "path": info["path"] or "/", "query": info["query"], "url": stored_url,
             "http_version": str(req_raw.get("http_version") or ""), "headers": masked_headers, "body": body_dict,
-            "auth_fp": auth_fp,
+            "auth_fp": auth_fp, "auth_fp_key": FP_KEY_ID if auth_fp else None,
         }
         browser_har = bool((source.get("extra") or {}).get("browser"))
         if kind == "http" and scheme == "http":
@@ -1290,7 +1480,7 @@ def derive_and_mask(flow_dict: dict[str, Any], *, mode: str = "full", markers: I
                 tag("plaintext_json")
         cache_control = " ".join(_header_get(headers_raw, "cache-control")).lower()
         authenticated = request is not None and (request.get("auth_fp") is not None or bool(_header_get(headers_raw, "set-cookie"))
-                                                 or LOGIN_PATH_RX.search(request.get("path") or "") is not None)
+                                                 or LOGIN_PATH_RX.search(judged_path) is not None)
         if authenticated and status is not None and 200 <= status < 300 and "json" in content_type and "no-store" not in cache_control:
             tag("no_store_missing")
         response = {"status": status, "reason": str(resp_raw.get("reason") or ""), "http_version": str(resp_raw.get("http_version") or ""),
@@ -1309,6 +1499,7 @@ def derive_and_mask(flow_dict: dict[str, Any], *, mode: str = "full", markers: I
     websocket: dict[str, Any] | None = None
     if isinstance(websocket_raw, dict):
         samples: list[dict[str, Any]] = []
+        unread = 0                                # 앱이 보낸 메시지 중 끝까지 대조하지 못한 것: 바이너리 프레임, 수집기·상한에서 잘린 텍스트
         for sample in (websocket_raw.get("samples") or [])[:WEBSOCKET_SAMPLE_LIMIT]:
             if not isinstance(sample, dict):
                 continue
@@ -1316,15 +1507,19 @@ def derive_and_mask(flow_dict: dict[str, Any], *, mode: str = "full", markers: I
             size = sample.get("size")
             if sample.get("encoding") == "base64" or text is None:
                 shown = f"<binary {size if size is not None else 0} bytes>"
+                unread += 1 if sample.get("from_client") else 0
             else:
-                shown, sh, mh = mask_body_text(str(text)[:body_preview], markers=marker_list, patterns=patterns, location="WebSocket 메시지",
-                                               mode=mode)
-                shown = escape_controls(shown, TEXT_CONTROL_CHARS_RX)   # 표본은 표시용: 제어 문자는 표기로
+                # 메시지 전체를 대조한 뒤 표본만 미리보기 길이로 자른다 (앞부분만 대조하면 뒤쪽 마커를 놓친다)
+                shown, sh, mh = mask_body_text(str(text)[:body_limit], markers=marker_list, patterns=patterns, location="WebSocket 메시지", mode=mode)
+                shown = escape_controls(shown[:body_preview], TEXT_CONTROL_CHARS_RX)   # 표본은 표시용: 제어 문자는 표기로
+                unread += 1 if sample.get("from_client") and (sample.get("truncated") or len(str(text)) > body_limit) else 0
                 sensitive_hits.extend(sh)
                 marker_hits.extend(mh)
             samples.append({"from_client": bool(sample.get("from_client")), "text": shown, "size": size})
         websocket = {"messages": int(websocket_raw.get("messages") or 0), "from_client": websocket_raw.get("from_client"),
                      "close_code": websocket_raw.get("close_code"), "samples": samples}
+        if unread:
+            websocket["unread"] = unread
         if kind == "websocket" and request is not None and "decrypted" not in tags and "ws_cleartext" not in tags:
             if request.get("scheme") in ("ws", "http"):
                 tag("ws_cleartext")
@@ -1345,7 +1540,7 @@ def derive_and_mask(flow_dict: dict[str, Any], *, mode: str = "full", markers: I
     host_for_ip = str(server.get("host") or client.get("sni") or "")
     if request is None and host_for_ip and _is_ip_literal(host_for_ip):
         tag("ip_literal")
-    _merge_derived(fd.get("derived"), jwts, tag, request is not None)
+    _merge_derived(fd.get("derived"), jwts, tag, request is not None, mode=mode)
     derived_raw = fd.get("derived") if isinstance(fd.get("derived"), dict) else {}
     for key in derived_raw.get("public_key_params") or []:        # 애드온이 전송 전 마스킹한 값의 공개 키 판정
         if str(key) and str(key) not in public_keys:
@@ -1359,7 +1554,7 @@ def derive_and_mask(flow_dict: dict[str, Any], *, mode: str = "full", markers: I
         if any(j.get("exp") is None for j in jwts):
             tag("jwt_no_exp")
     if request is not None:
-        path = str(request.get("path") or "")
+        path = judged_path
         lookup = request.get("host") == "itunes.apple.com" and path.startswith("/lookup")
         # 버전 확인 통신: 응답에 업데이트 필드가 있고(요청 버전 필드 또는 버전·설정 경로 동반) 또는 iTunes lookup. 요청 쪽 버전 필드만으로는
         # 태그하지 않는다 (분석용 appVersion/build 는 대부분의 API 본문에 실린다, RT-07): 요청 전용 후보는 flow.update 가 확인필요로 적는다
@@ -1377,7 +1572,7 @@ def derive_and_mask(flow_dict: dict[str, Any], *, mode: str = "full", markers: I
         dedupe_key = fd.get("dedupe_key")
         if not dedupe_key:
             if request is not None:
-                dedupe_key = "|".join([kind, request["method"], request["url"], str(int(ts * 1000)), str(req_sha or ""),
+                dedupe_key = "|".join([kind, request["method"], judged_url, str(int(ts * 1000)), str(req_sha or ""),
                                        str((response or {}).get("status") or "")])
             else:
                 dedupe_key = "|".join([kind, host_for_ip, str(server.get("port") or ""), str(int(ts))])
@@ -1388,7 +1583,7 @@ def derive_and_mask(flow_dict: dict[str, Any], *, mode: str = "full", markers: I
                 host_class=str(fd.get("host_class") or "unknown"), first_party_source=str(fd.get("first_party_source") or "none"),
                 tags=tags, jwt=jwts[:MAX_JWT], sensitive_hits=sensitive_hits[:MAX_HITS], markers=marker_hits,
                 ca_trust=str(fd.get("ca_trust") or "unknown"), bypass_active=[str(b) for b in (fd.get("bypass_active") or [])],
-                count=int(fd.get("count") or 1), mask_mode="partial" if mode == "partial" else "full",
+                count=int(fd.get("count") or 1), mask_mode=mode if mode in MASK_MODES else "full",
                 extra=dict(fd.get("extra") or {}))
     if kind == "tcp" and not flow.extra:
         flow.extra = {k: v for k, v in (source.get("extra") or {}).items() if k in ("messages", "bytes_client", "bytes_server", "payload_tls")}
@@ -1396,6 +1591,12 @@ def derive_and_mask(flow_dict: dict[str, Any], *, mode: str = "full", markers: I
         flow.extra["header_token_params"] = header_tokens[:20]
     if public_keys and request is not None:
         flow.extra["public_key_params"] = public_keys[:20]
+    if url_secrets:
+        flow.extra["url_secret_params"] = url_secrets
+    if url_markers:
+        flow.extra["url_markers"] = url_markers
+    if marker_list and request is not None:
+        flow.extra["marker_set"] = marker_set_id(marker_list)
     flow.full_bodies.update(full_bodies)
     flow.update_kind = fd.get("update_kind") or None
     return flow
@@ -1404,7 +1605,7 @@ def derive_and_mask(flow_dict: dict[str, Any], *, mode: str = "full", markers: I
 __all__ = ["BROWSER_HAR_CREATORS", "MASKED_HEADERS", "TOKEN_PARAM_RX", "PUBLIC_API_KEY_RX", "SENSITIVE_JSON_KEY_RX", "JWT_RX", "WEAK_CIPHER_RX", "COOKIE_NAME_RX", "LOGIN_PATH_RX",
            "VERSION_FIELD_RX", "VERSION_RESPONSE_RX", "VERSION_PATH_RX", "CONFIG_PATH_RX", "PII_JSON_KEY_RX", "EXTRA_SENSITIVE_PATTERNS", "FLOW_SENSITIVE_PATTERNS",
            "PIN_BYPASS_GLOBS", "BINARY_NOTE", "masked", "is_placeholder", "fingerprint", "header_needs_mask", "mask_header_value",
-           "mask_headers", "parse_cookie_attrs", "match_markers", "marker_label", "mask_markers", "mask_sensitive", "mask_json_keys",
+           "mask_headers", "parse_cookie_attrs", "match_markers", "marker_label", "marker_set_id", "rescan_markers", "mask_markers", "mask_sensitive", "mask_json_keys",
            "mask_body_text", "encode_query", "mask_query_pairs", "mask_path", "mask_url", "extract_jwt_info", "scan_binary_runs",
            "is_binary_content_type", "process_body", "derive_and_mask", "mask_jwts", "mask_urls_in_text", "mask_error_text", "URL_HEADERS",
            "OIDC_PII_CLAIMS"]

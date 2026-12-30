@@ -937,7 +937,8 @@ HOOKS_README = """# hooks/ 저장 후킹 스크립트 디렉터리
 
 프리루드 제공 `xr.*` 헬퍼로 송신: `xr.evidence(api, args, extra)`, `xr.finding(status, summary)`,
 `xr.verdict(item, status, summary)`, `xr.log(level, msg)`, `xr.file(name, mime, buf)`, `xr.progress(phase, extra)`.
-관측(observe) 스크립트는 finding/verdict 송신 불가. 호스트가 모든 문자열 재마스킹 (이미 가린 `<masked:N>` 자리표시자는 유지).
+관측(observe) 스크립트는 finding/verdict 송신 불가. 값 표시는 `traffic.mask_mode` 기준: `off`(기본)는 원문 유지,
+`partial`·`full` 은 호스트가 모든 문자열 재마스킹 (이미 가린 `<masked:N>` 자리표시자는 유지). 민감 여부 판단은 `xr.looksSensitive(s)` 사용.
 
 ## 검증과 적용
 

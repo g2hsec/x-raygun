@@ -213,17 +213,18 @@ def test_generated_codec_data_is_current_for_this_python(capsys):
 
 
 def test_docs_codec_counts_match_the_generated_data():
-    """P13 verify-r1 check 11: README·docs/SPEC.md 의 charset 자료 수치(1바이트 표 코덱 수, 해석 예외·미이식 코덱 수, 별칭·표 수)가 생성 자료와 같다."""
+    """P13 verify-r1 check 11: docs/SPEC.md·확장 README 의 charset 자료 수치(1바이트 표 코덱 수, 해석 예외·미이식 코덱 수, 별칭·표 수)가 생성 자료와 같다."""
     kinds: dict[str, int] = {}
     for row in DATA["codecs"].values():
         kinds[row[1]] = kinds.get(row[1], 0) + 1
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    readme = "".join(p.read_text(encoding="utf-8") for p in sorted(ROOT.glob("contrib/*/README.md")))
+    guide = (ROOT / "docs" / "guide" / "ko" / "development.md").read_text(encoding="utf-8")
     spec = (ROOT / "docs" / "SPEC.md").read_text(encoding="utf-8")
     assert set(re.findall(r"1바이트 표 코덱 (\d+)종", readme + spec)) == {str(kinds["table"])}
     assert set(re.findall(r"해석 예외 코덱 (\d+)종", spec)) == {str(kinds["fallback"])}
     assert set(re.findall(r"미이식 코덱 (\d+)종", spec)) == {str(kinds["unported"])}
     assert f"별칭 {len(DATA['aliases'])}개·1바이트 표 {len(DATA['tables'])}개" in spec
-    assert "contrib/tools/gen_pycodecs.py" in readme and "tests/test_contrib_pycodecs.py" in readme and "tests/test_contrib_pycodecs.py" in spec
+    assert "contrib/tools/gen_pycodecs.py" in guide and "tests/test_contrib_pycodecs.py" in readme and "tests/test_contrib_pycodecs.py" in spec
 
 
 def test_both_forwarders_ship_the_same_ascii_codec_data():

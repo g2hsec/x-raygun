@@ -1,0 +1,693 @@
+# 암호 항목의 취약점 설명 (체크리스트 02_crypto.yaml 과 같은 ID)
+# title_fail 은 해당 항목이 취약으로 판정되는 모든 경우에 맞는 문구여야 함. ios 블록은 같은 키를 iOS 화면에서 바꿔 쓰는 값.
+
+CRYPTO-01:
+  title_fail: 안전하지 않은 암호화 방식을 사용함
+  title_review: 암호화 알고리즘과 방식 확인 필요
+  risk: 암호화해 둔 값이 키 없이도 드러날 수 있음
+  what: >-
+    DES나 RC4 같은 옛 알고리즘, 같은 내용을 같은 암호문으로 만드는 ECB 방식, 패딩 없는 RSA로 데이터를 암호화하는 취약점
+  why: >-
+    옛 알고리즘은 키가 짧거나 깨는 방법이 공개되어 있음. ECB는 같은 블록이 늘 같은 결과가 되어 내용의 규칙이 드러남. Cipher.getInstance에 "AES"라고만 적으면 안드로이드는 ECB를 고름.
+  attack:
+    - 저장 파일이나 통신에서 암호문 확보
+    - DES는 가능한 키를 모두 대입하고, ECB는 반복되는 블록을 비교해 내용 추정
+    - 카드번호나 비밀번호 같은 원래 값 복구
+  impact: 암호화로 가려 둔 저장 값과 통신 내용 노출
+  fix:
+    - 대칭 암호화는 AES/GCM/NoPadding으로 변경
+    - RSA 암호화는 OAEP 패딩으로 변경
+    - 기존 암호문은 앱을 업데이트할 때 새 방식으로 다시 암호화하고 옛 코드 삭제
+  retest: >-
+    새 앱의 암호화 기능을 실행해 후킹 기록에 AES는 GCM, RSA는 OAEP로 나오고, 같은 값을 두 번 암호화한 결과가 서로 다른지 확인
+  basis: 암호화를 했는데도 원문을 지키지 못하므로 높음
+  ease: 2
+  cwe: [CWE-327]
+  code:
+    android:
+      lang: java
+      bad: |-
+        Cipher c = Cipher.getInstance("DES/ECB/PKCS5Padding");
+        c.init(Cipher.ENCRYPT_MODE, key);
+        byte[] enc = c.doFinal(plain);
+      good: |-
+        Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+        c.init(Cipher.ENCRYPT_MODE, key);
+        byte[] iv = c.getIV();   // 암호문과 함께 저장
+        byte[] enc = c.doFinal(plain);
+    ios:
+      lang: swift
+      bad: |-
+        let status = CCCrypt(CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmDES),
+                             CCOptions(kCCOptionPKCS7Padding | kCCOptionECBMode),
+                             key, kCCKeySizeDES, nil,
+                             plain, plain.count, &out, out.count, &outLen)
+      good: |-
+        import CryptoKit
+        // combined: nonce, 암호문, 변조 검사 값이 한 덩어리
+        let stored = try AES.GCM.seal(plain, using: key).combined
+  ios:
+    why: >-
+      옛 알고리즘은 키가 짧거나 깨는 방법이 공개되어 있음. CCCrypt에 kCCOptionECBMode를 주면 같은 블록이 늘 같은 결과가 되어 내용의 규칙이 드러남.
+    fix:
+      - 대칭 암호화는 CryptoKit의 AES.GCM이나 ChaChaPoly로 변경
+      - RSA 암호화는 rsaEncryptionOAEPSHA256으로 변경
+      - 기존 암호문은 앱을 업데이트할 때 새 방식으로 다시 암호화하고 옛 코드 삭제
+    retest: >-
+      새 앱의 암호화 기능을 실행해 CCCrypt 후킹 기록에 DES와 ECB가 없고, 같은 값을 두 번 암호화한 결과가 서로 다른지 확인
+
+CRYPTO-02:
+  title_fail: 암호화 키나 초기화 벡터가 고정되거나 드러남
+  title_review: 키와 초기화 벡터를 만드는 방법 확인 필요
+  risk: 키를 찾거나 암호문끼리 비교해 원래 내용을 알아낼 수 있음
+  what: >-
+    암호화 키나 초기화 벡터(IV)를 코드에 적어 두거나, 같은 초기화 벡터를 되풀이해 쓰거나, 키를 로그에 찍는 취약점
+  why: >-
+    키는 비밀이어야 하고 초기화 벡터는 암호화할 때마다 달라야 함. 코드에 적힌 키는 앱을 뜯어 본 사람 모두가 알게 되고, 초기화 벡터가 반복되면 같은 내용이 같은 암호문으로 나옴. GCM에서는 변조 검사까지 무너짐.
+  attack:
+    - APK를 jadx로 열어 키와 초기화 벡터 상수를 찾거나, 로그에 찍힌 키 확보
+    - 저장 파일, 백업, 통신에서 암호문 확보
+    - 찾은 키로 복호화하거나, 초기화 벡터가 같은 암호문끼리 비교해 내용 추정
+  impact: 같은 키를 쓰는 모든 설치본의 암호화 데이터 노출
+  fix:
+    - 키는 AndroidKeyStore에서 기기마다 새로 생성
+    - 초기화 벡터는 직접 정하지 않고 Cipher.getIV()로 받은 값을 암호문 앞에 붙여 저장
+    - 서버와 주고받는 값은 로그인 뒤 서버와 교환한 세션 키로 암호화
+    - 키와 초기화 벡터를 출력하는 로그 삭제
+  retest: >-
+    새 APK에 키 상수가 없고, 같은 값을 여러 번 암호화했을 때 후킹 기록의 초기화 벡터가 매번 다르며, 로그에 키가 나오지 않는지 확인
+  basis: 앱 파일 하나를 분석한 결과가 모든 사용자에게 통하므로 높음
+  ease: 2
+  cwe: [CWE-321, CWE-329, CWE-323, CWE-532]
+  code:
+    android:
+      lang: java
+      bad: |-
+        SecretKeySpec key = new SecretKeySpec("0123456789abcdef".getBytes(), "AES");
+        c.init(Cipher.ENCRYPT_MODE, key, new IvParameterSpec(new byte[16]));
+      good: |-
+        // keystoreKey: AndroidKeyStore에서 만든 키
+        c.init(Cipher.ENCRYPT_MODE, keystoreKey);
+        out.write(c.getIV());
+        out.write(c.doFinal(plain));
+    ios:
+      lang: swift
+      bad: |-
+        let key = SymmetricKey(data: Data("0123456789abcdef".utf8))
+        let nonce = try AES.GCM.Nonce(data: Data(count: 12))
+        let box = try AES.GCM.seal(plain, using: key, nonce: nonce)
+      good: |-
+        let key = SymmetricKey(size: .bits256)   // 처음 한 번 만들어 Keychain에 보관
+        let box = try AES.GCM.seal(plain, using: key)   // nonce는 매번 자동 생성
+  ios:
+    attack:
+      - 앱 실행 파일의 문자열과 코드에서 키와 초기화 벡터를 찾거나, 로그에 찍힌 키 확보
+      - 저장 파일, 백업, 통신에서 암호문 확보
+      - 찾은 키로 복호화하거나, 초기화 벡터가 같은 암호문끼리 비교해 내용 추정
+    fix:
+      - 키는 기기에서 SymmetricKey(size:)로 새로 만들어 Keychain에 보관
+      - 초기화 벡터는 직접 정하지 않고 AES.GCM.seal이 만든 nonce 사용. CCCrypt를 쓰면 SecRandomCopyBytes로 매번 생성
+      - 서버와 주고받는 값은 로그인 뒤 서버와 교환한 세션 키로 암호화
+      - 키와 초기화 벡터를 출력하는 로그 삭제
+    retest: >-
+      새 앱의 실행 파일에 키 문자열이 없고, 같은 값을 여러 번 암호화했을 때 후킹 기록의 초기화 벡터가 매번 다르며, 로그에 키가 나오지 않는지 확인
+
+CRYPTO-03:
+  title_fail: 한 키를 여러 용도로 쓰거나 암호 모듈을 지정함
+  title_review: 키 용도와 암호 모듈 지정 확인 필요
+  risk: 한 기능의 틈이 같은 키를 쓰는 다른 기능까지 번짐
+  what: >-
+    키 하나로 암호화와 서명을 모두 처리하거나, 암호 함수를 부를 때 "BC"처럼 암호 모듈(Provider) 이름을 직접 적는 약점
+  why: >-
+    키를 함께 쓰면 서명 기능을 속여 암호문을 풀게 하는 식으로 한쪽의 틈이 다른 쪽에 영향을 줌. 모듈을 직접 적으면 시스템 기본 모듈이 받는 보안 업데이트에서 빠질 수 있음. targetSdk가 28 이상인 앱은 "BC"를 적은 호출에서 오류가 나기도 함.
+  attack:
+    - 같은 RSA 키로 서명과 복호화를 모두 하는 기능 파악
+    - 가로챈 암호문을 서명할 값처럼 꾸며 앱이나 서버에 전달
+    - 돌아온 결과를 이용해 암호문의 원문을 알아내거나 가짜 서명 생성
+  impact: 키 하나에 의존하던 암호화와 서명이 함께 무너짐
+  fix:
+    - 암호화용 키와 서명용 키를 따로 만들고 각각 한 가지 용도만 지정
+    - getInstance에서 모듈 이름을 빼고, Keystore 키를 쓸 때만 "AndroidKeyStore" 지정
+    - 앱에 넣은 BouncyCastle이 꼭 필요하면 최신 버전으로 유지
+  retest: >-
+    암호화와 서명 기능을 모두 실행한 뒤 후킹 기록에서 키 이름마다 용도가 하나이고 모듈 이름을 지정한 호출이 없는지 확인
+  basis: 두 용도의 결과를 모두 다룰 수 있어야 성립하는 공격이라서 중간
+  ease: 3
+  cwe: []
+  code:
+    android:
+      lang: java
+      bad: |-
+        new KeyGenParameterSpec.Builder("app_key",
+                KeyProperties.PURPOSE_DECRYPT | KeyProperties.PURPOSE_SIGN)
+      good: |-
+        KeyGenParameterSpec sign = new KeyGenParameterSpec.Builder(
+                "sign_key", KeyProperties.PURPOSE_SIGN)
+                .setDigests(KeyProperties.DIGEST_SHA256)
+                .setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PSS)
+                .build();
+        KeyGenParameterSpec decrypt = new KeyGenParameterSpec.Builder(
+                "decrypt_key", KeyProperties.PURPOSE_DECRYPT)
+                .setDigests(KeyProperties.DIGEST_SHA256)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_RSA_OAEP)
+                .build();
+    ios:
+      lang: swift
+      bad: |-
+        let plain = SecKeyCreateDecryptedData(key, .rsaEncryptionOAEPSHA256, enc, nil)
+        let sig = SecKeyCreateSignature(key, .rsaSignatureMessagePSSSHA256, msg, nil)
+      good: |-
+        let signKey = P256.Signing.PrivateKey()        // 서명 전용
+        let agreeKey = P256.KeyAgreement.PrivateKey()  // 암호화용 키 교환 전용
+  ios:
+    title_fail: 키 하나를 여러 용도에 함께 사용함
+    title_review: 키마다 용도가 나뉘어 있는지 확인 필요
+    what: >-
+      같은 SecKey로 암호화와 서명을 모두 처리하는 약점
+    why: >-
+      키를 함께 쓰면 서명 기능을 속여 암호문을 풀게 하는 식으로 한쪽의 틈이 다른 쪽에 영향을 줌. 키를 바꿔야 할 때도 두 기능을 한꺼번에 멈춰야 함.
+    fix:
+      - 암호화용 키와 서명용 키를 따로 생성
+      - CryptoKit을 쓰면 P256.Signing과 P256.KeyAgreement처럼 용도별 타입 사용
+      - SecKey를 유지하면 kSecAttrCanSign과 kSecAttrCanDecrypt 가운데 하나만 true로 지정
+    retest: >-
+      암호화와 서명 기능을 모두 실행한 뒤 후킹 기록에서 키마다 용도가 하나인지 확인
+
+CRYPTO-04:
+  title_fail: 약한 해시를 보안 용도로 사용함
+  title_review: MD5와 SHA-1의 사용처 확인 필요
+  risk: 해시로 바꿔 둔 비밀번호의 원래 값을 알아낼 수 있음
+  what: >-
+    비밀번호, 서명 대상, 파일 확인처럼 보안이 필요한 곳에 MD5나 SHA-1 해시를 쓰는 약점. 캐시 이름처럼 보안과 무관한 용도는 해당하지 않음.
+  why: >-
+    두 해시는 서로 다른 내용으로 같은 결과를 만드는 방법이 공개되어 있음. 계산도 매우 빨라 비밀번호 후보를 짧은 시간에 대량으로 대입할 수 있음.
+  attack:
+    - 저장 파일이나 통신에서 해시값 확보
+    - 공개된 해시 목록과 대입 도구로 원래 값 검색
+    - 알아낸 비밀번호로 로그인. 파일 확인에 쓰였다면 해시값이 같은 두 파일을 미리 만들어 검사를 통과한 뒤 바꿔치기
+  impact: 비밀번호 복구와 위조된 데이터 통과
+  fix:
+    - 비밀번호 확인은 서버로 옮기고 Argon2id나 bcrypt로 저장
+    - 앱 안에서 확인해야 하는 PIN은 솔트(사용자마다 다른 임의의 값)를 넣은 PBKDF2WithHmacSHA256 사용
+    - 파일 확인과 서명에는 SHA-256 이상 사용
+  retest: >-
+    MD5와 SHA-1을 부르는 코드를 모두 찾아 넘기는 값이 비밀번호, PIN, 서명 대상이 아닌지 확인
+  basis: 해시값을 먼저 손에 넣어야 하므로 중간
+  ease: 2
+  cwe: [CWE-328]
+  code:
+    android:
+      lang: java
+      bad: |-
+        byte[] h = MessageDigest.getInstance("MD5").digest(pinBytes);
+      good: |-
+        byte[] salt = new byte[16];
+        new SecureRandom().nextBytes(salt);
+        PBEKeySpec spec = new PBEKeySpec(pin, salt, 600_000, 256);   // pin은 char[]
+        byte[] h = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")   // 안드로이드 8 이상
+                .generateSecret(spec).getEncoded();
+    ios:
+      lang: swift
+      bad: |-
+        let digest = Insecure.MD5.hash(data: fileData)
+      good: |-
+        let digest = SHA256.hash(data: fileData)
+  ios:
+    fix:
+      - 비밀번호 확인은 서버로 옮기고 Argon2id나 bcrypt로 저장
+      - 앱 안에서 확인해야 하는 PIN은 솔트(사용자마다 다른 임의의 값)를 넣은 CCKeyDerivationPBKDF와 SHA-256 사용
+      - 파일 확인과 서명에는 CryptoKit의 SHA256 이상 사용
+
+CRYPTO-05:
+  title_fail: 암호화한 값의 변조를 막지 못함
+  title_review: 암호문의 변조 검사 여부 확인 필요
+  risk: 암호문을 바꿔치기해도 앱이 정상 값으로 받아들임
+  what: >-
+    암호화만 하고 내용이 바뀌었는지는 검사하지 않거나, 검사 방법이 약해 바뀐 값을 걸러내지 못하는 약점
+  why: >-
+    CBC나 CTR 방식은 내용을 가릴 뿐 바뀐 사실을 알려 주지 않음. CRC처럼 누구나 계산할 수 있는 검사 값은 공격자도 새로 계산해 붙일 수 있음. 복호화한 뒤에 검사하면 오류 반응의 차이가 원문을 알아내는 단서가 되기도 함.
+  attack:
+    - 저장 파일이나 통신에서 암호문 확보
+    - 암호문의 일부 바이트를 바꿔 다시 넣음
+    - 앱이나 서버가 오류 없이 복호화해 바뀐 금액이나 권한 값을 사용
+  impact: 금액, 계좌, 권한 같은 값이 들키지 않고 변경됨
+  fix:
+    - 변조 검사가 포함된 AES/GCM/NoPadding으로 변경
+    - CBC를 유지해야 하면 별도 키로 초기화 벡터와 암호문 전체의 HmacSHA256을 계산해 뒤에 붙임
+    - 복호화하기 전에 MessageDigest.isEqual로 비교하고, 다르면 값을 버림
+  retest: >-
+    저장된 암호문의 한 바이트를 바꾼 뒤 앱을 실행해 오류로 처리하고 그 값을 쓰지 않는지 확인
+  basis: 암호문을 고쳐 넣을 수 있는 위치가 먼저 필요해서 중간
+  ease: 3
+  cwe: [CWE-353, CWE-354]
+  code:
+    android:
+      lang: java
+      bad: |-
+        Cipher c = Cipher.getInstance("AES/CBC/PKCS5Padding");
+        c.init(Cipher.DECRYPT_MODE, key, new IvParameterSpec(iv));
+        byte[] plain = c.doFinal(enc);
+      good: |-
+        Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+        c.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, iv));
+        byte[] plain = c.doFinal(enc);   // 바뀐 암호문이면 AEADBadTagException
+    ios:
+      lang: swift
+      bad: |-
+        let status = CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
+                             CCOptions(kCCOptionPKCS7Padding), key, key.count, iv,
+                             enc, enc.count, &out, out.count, &outLen)
+      good: |-
+        let box = try AES.GCM.SealedBox(combined: stored)
+        let plain = try AES.GCM.open(box, using: key)   // 바뀐 암호문이면 오류 발생
+  ios:
+    fix:
+      - 변조 검사가 포함된 CryptoKit의 AES.GCM이나 ChaChaPoly로 변경
+      - CCCrypt의 CBC를 유지해야 하면 별도 키로 초기화 벡터와 암호문 전체의 HMAC-SHA256을 계산해 뒤에 붙임
+      - 복호화하기 전에 HMAC.isValidAuthenticationCode로 비교하고, 다르면 값을 버림
+
+CRYPTO-06:
+  title_fail: 약한 전자서명 방식을 사용함
+  title_review: 전자서명 방식과 키 길이 확인 필요
+  risk: 다른 사람이 앱이나 서버의 서명을 흉내 낼 수 있음
+  what: >-
+    서명을 만들 때 MD5나 SHA-1, 2048비트보다 짧은 RSA 키처럼 지금은 안전하지 않은 방식을 쓰는 약점
+  why: >-
+    서명은 내용이 바뀌지 않았고 보낸 사람이 맞다는 증거임. 해시가 약하면 같은 서명이 맞는 다른 내용을 만들 수 있고, 키가 짧으면 계산으로 개인 키를 알아낼 수 있음.
+  attack:
+    - 서명된 메시지와 공개 키 수집
+    - 짧은 RSA 키는 계산으로 개인 키를 구하고, 약한 해시는 해시값이 같은 메시지 두 개를 만들어 그중 하나에 정상 서명을 받음
+    - 내용이 다른 메시지에 그 서명을 붙여 전송
+    - 받는 쪽이 정상 요청으로 처리
+  impact: 거래나 설정 내용을 위조한 요청이 정상으로 처리됨
+  fix:
+    - 서명 방식은 SHA256withECDSA(P-256)나 RSA-PSS(2048비트 이상)로 변경
+    - 서버도 새 방식만 받아들이고, 옛 방식은 이전 기간을 정해 종료
+    - JWT를 만들 때 alg none을 쓰지 않음
+  retest: >-
+    서명이 붙는 기능을 실행해 후킹 기록의 서명 방식이 SHA-256 이상이고, 옛 방식으로 서명한 요청을 서버가 거부하는지 확인
+  basis: 위조하려면 계산 자원과 서명된 값이 있어야 하므로 중간
+  ease: 3
+  cwe: [CWE-327, CWE-326]
+  code:
+    android:
+      lang: java
+      bad: |-
+        Signature s = Signature.getInstance("SHA1withRSA");
+      good: |-
+        Signature s = Signature.getInstance("SHA256withECDSA");
+        s.initSign(privateKey);   // AndroidKeyStore의 P-256 키
+        s.update(payload);
+        byte[] sig = s.sign();
+    ios:
+      lang: swift
+      bad: |-
+        let sig = SecKeyCreateSignature(key, .rsaSignatureMessagePKCS1v15SHA1, payload, nil)
+      good: |-
+        let sig = SecKeyCreateSignature(key, .ecdsaSignatureMessageX962SHA256, payload, &error)
+  ios:
+    fix:
+      - 서명 방식은 ecdsaSignatureMessageX962SHA256이나 CryptoKit의 P256.Signing으로 변경
+      - RSA를 유지하면 2048비트 이상 키와 rsaSignatureMessagePSSSHA256 사용
+      - 서버도 새 방식만 받아들이고, 옛 방식은 이전 기간을 정해 종료
+      - JWT를 만들 때 alg none을 쓰지 않음
+
+CRYPTO-07:
+  title_fail: 전자서명 확인이 없거나 건너뛸 수 있음
+  title_review: 전자서명을 제대로 확인하는지 점검 필요
+  risk: 위조한 토큰이나 업데이트를 앱이 진짜로 믿음
+  what: >-
+    서버 응답, 토큰, 업데이트 파일에 붙은 서명을 확인하지 않거나, 확인한 결과를 무시하고 계속 진행하는 취약점
+  why: >-
+    서명은 받는 쪽이 확인해야만 의미가 있음. 결과를 버리거나, 토큰에 적힌 방식(alg)을 그대로 따르면 서명을 지운 토큰이나 공격자가 만든 서명도 통과함.
+  attack:
+    - 앱이 받는 토큰이나 설정 파일의 형식 파악
+    - 내용을 바꾸고 서명을 지우거나 아무 값으로 채움
+    - 암호화하지 않은 통신이나 느슨한 인증서 검사를 이용해 통신을 가로채고 바꾼 값을 앱에 전달
+    - 앱이 확인 없이 받아들여 권한이나 설정이 공격자의 뜻대로 바뀜
+  impact: 위조한 권한, 설정, 업데이트가 정상 값으로 사용됨
+  fix:
+    - verify 결과가 false이거나 예외가 나면 바로 처리 중단
+    - JWT는 허용할 서명 방식을 코드에서 하나로 고정하고 none과 HS256 혼용 차단
+    - 확인용 공개 키는 응답에서 받지 않고 앱에 미리 넣은 값 사용
+    - 앱 서명 확인은 GET_SIGNATURES 대신 GET_SIGNING_CERTIFICATES 사용
+  retest: >-
+    서명을 지우거나 한 글자 바꾼 응답을 프록시로 전달해 앱이 거부하고 이전 상태를 유지하는지 확인
+  basis: 확인 단계가 빠지면 어떤 위조도 걸러지지 않으므로 높음
+  ease: 2
+  cwe: [CWE-347]
+  code:
+    android:
+      lang: java
+      bad: |-
+        verifier.update(payload);
+        verifier.verify(sig);   // 결과를 쓰지 않음
+        apply(payload);
+      good: |-
+        Signature verifier = Signature.getInstance("SHA256withECDSA");
+        verifier.initVerify(serverPublicKey);
+        verifier.update(payload);
+        if (!verifier.verify(sig)) {
+            throw new SecurityException("bad signature");
+        }
+        apply(payload);
+    ios:
+      lang: swift
+      bad: |-
+        _ = SecKeyVerifySignature(publicKey, .ecdsaSignatureMessageX962SHA256, payload, sig, nil)
+        apply(payload)
+      good: |-
+        guard SecKeyVerifySignature(publicKey, .ecdsaSignatureMessageX962SHA256,
+                                    payload, sig, &error) else {
+            return
+        }
+        apply(payload)
+  ios:
+    fix:
+      - SecKeyVerifySignature나 isValidSignature의 결과가 false이면 바로 처리 중단
+      - JWT는 허용할 서명 방식을 코드에서 하나로 고정하고 none과 HS256 혼용 차단
+      - 확인용 공개 키는 응답에서 받지 않고 앱에 미리 넣은 값 사용
+
+CRYPTO-08:
+  title_fail: 보안 값을 예측할 수 있는 난수로 만듦
+  title_review: 토큰과 키에 쓰는 난수 확인 필요
+  risk: 토큰이나 키를 계산으로 맞혀 남의 계정에 들어감
+  what: >-
+    토큰, 키, 인증 번호를 만들 때 java.util.Random이나 현재 시각처럼 결과를 예측할 수 있는 값을 쓰는 약점. 화면 효과나 게임용 난수는 해당하지 않음.
+  why: >-
+    일반 난수는 시작값이 같으면 같은 순서로 나옴. 시작값이 시각이면 그 시각만 짐작해도 같은 값을 다시 만들 수 있고, 앞서 나온 값 몇 개로 다음 값을 계산할 수도 있음.
+  attack:
+    - 앱을 분석해 토큰을 만드는 방법 파악
+    - 대상 사용자가 접속한 대략의 시각으로 후보 값 계산
+    - 후보를 서버에 차례로 보내 맞는 값 검색
+    - 맞힌 토큰으로 그 사용자의 계정에 접속
+  impact: 다른 사용자의 토큰이나 인증 번호 추측
+  fix:
+    - 로그인 토큰은 서버에서 발급하고 앱은 받은 값만 사용
+    - 앱에서 만드는 보안 값은 시작값을 넣지 않은 SecureRandom으로 16바이트 이상 생성
+  retest: >-
+    토큰, 키, 인증 번호를 만드는 코드에 Random과 Math.random이 없고 SecureRandom만 쓰이는지 확인
+  basis: 만드는 방법과 시각을 함께 알아내야 하므로 중간
+  ease: 3
+  cwe: [CWE-338, CWE-337]
+  code:
+    android:
+      lang: java
+      bad: |-
+        Random r = new Random(System.currentTimeMillis());
+        String token = Long.toHexString(r.nextLong());
+      good: |-
+        byte[] b = new byte[32];
+        new SecureRandom().nextBytes(b);
+        String token = Base64.encodeToString(b, Base64.URL_SAFE | Base64.NO_WRAP);
+    ios:
+      lang: swift
+      bad: |-
+        srand48(Int(Date().timeIntervalSince1970))
+        let code = Int(drand48() * 1_000_000)
+      good: |-
+        var bytes = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            return nil
+        }
+        let token = Data(bytes).base64EncodedString()
+  ios:
+    what: >-
+      토큰, 키, 인증 번호를 만들 때 rand, drand48이나 현재 시각처럼 결과를 예측할 수 있는 값을 쓰는 약점. 화면 효과나 게임용 난수는 해당하지 않음.
+    fix:
+      - 로그인 토큰은 서버에서 발급하고 앱은 받은 값만 사용
+      - 앱에서 만드는 보안 값은 SecRandomCopyBytes로 16바이트 이상 생성하고 반환 코드 확인
+    retest: >-
+      토큰, 키, 인증 번호를 만드는 코드에 C 함수 rand, random, drand48과 GameplayKit 난수가 없고 SecRandomCopyBytes나 CryptoKit만 쓰이는지 확인
+
+CRYPTO-09:
+  title_fail: 암호 키가 짧거나 안전하지 않게 생성됨
+  title_review: 암호 키의 길이와 생성 방법 확인 필요
+  risk: 키를 계산으로 알아내 암호문을 풀 수 있음
+  what: >-
+    2048비트보다 짧은 RSA 키, 224비트보다 짧은 타원곡선 키, 128비트보다 짧은 대칭 키처럼 길이가 모자라거나 짐작할 수 있는 값으로 키를 만드는 약점
+  why: >-
+    키가 짧으면 가능한 값을 모두 대입하거나 계산으로 알아내는 데 걸리는 시간이 크게 줄어듦. 56비트인 DES 키는 전용 장비로 하루 안팎이면 풀림.
+  attack:
+    - 암호문이나 RSA 공개 키 확보
+    - 대입 장비나 빌린 클라우드 서버로 키 계산
+    - 구한 키로 암호문을 풀거나 가짜 서명 생성
+  impact: 짧은 키로 보호하던 데이터 노출과 서명 위조
+  fix:
+    - RSA는 2048비트 이상, 가능하면 3072비트로 생성하고 새로 만드는 키는 P-256 타원곡선 사용
+    - AES 키는 256비트로 생성
+    - 짧은 키로 암호화한 값은 새 키로 다시 암호화하고 서버에 등록한 공개 키도 교체
+  retest: >-
+    키를 만드는 기능을 다시 실행해 후킹 기록의 키 길이가 RSA 2048, 타원곡선 256, AES 128비트 이상인지 확인
+  basis: 풀 수는 있어도 시간과 장비가 드는 공격이라 중간
+  ease: 3
+  cwe: [CWE-326]
+  code:
+    android:
+      lang: java
+      bad: |-
+        KeyPairGenerator g = KeyPairGenerator.getInstance("RSA");
+        g.initialize(1024);
+      good: |-
+        KeyPairGenerator g = KeyPairGenerator.getInstance(
+                KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore");
+        g.initialize(new KeyGenParameterSpec.Builder("sign_key", KeyProperties.PURPOSE_SIGN)
+                .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
+                .setDigests(KeyProperties.DIGEST_SHA256)
+                .build());
+        KeyPair pair = g.generateKeyPair();
+    ios:
+      lang: swift
+      bad: |-
+        let attrs: [String: Any] = [
+            kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
+            kSecAttrKeySizeInBits as String: 1024
+        ]
+      good: |-
+        let attrs: [String: Any] = [
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeySizeInBits as String: 256,
+            kSecAttrTokenID as String: kSecAttrTokenIDSecureEnclave,
+            kSecPrivateKeyAttrs as String: [
+                kSecAttrIsPermanent as String: true,   // Keychain에 남겨 다시 사용
+                kSecAttrApplicationTag as String: Data("sign_key".utf8)
+            ] as [String: Any]
+        ]
+        let key = SecKeyCreateRandomKey(attrs as CFDictionary, &error)
+
+CRYPTO-10:
+  title_fail: 비밀번호로 만든 키가 대입 공격에 약함
+  title_review: 비밀번호로 키를 만드는 방법 확인 필요
+  risk: 짧은 비밀번호를 대입해 암호화 키를 알아낼 수 있음
+  what: >-
+    비밀번호나 PIN을 그대로, 또는 반복 횟수가 적은 계산만 거쳐 암호화 키로 쓰는 약점
+  why: >-
+    사람이 정한 비밀번호는 후보가 많지 않음. 키로 바꾸는 계산이 빠르거나 솔트(사용자마다 다른 임의의 값)가 없으면 후보를 짧은 시간에 모두 대입할 수 있음.
+  attack:
+    - 저장 파일이나 백업에서 암호화한 데이터 확보
+    - 자주 쓰는 비밀번호와 숫자 조합으로 후보 키 계산
+    - 복호화가 되는 후보를 찾아 비밀번호와 원문 확인
+  impact: 암호화한 데이터와 사용자가 정한 비밀번호 노출
+  fix:
+    - PBKDF2WithHmacSHA256의 반복 횟수를 600,000회 이상으로 지정
+    - 솔트는 SecureRandom으로 사용자마다 16바이트 이상 만들어 암호문과 함께 저장
+    - 숫자 PIN은 대입할 후보가 적으므로 Keystore 키로 한 번 더 암호화하고 틀린 횟수 제한
+  retest: >-
+    키를 만드는 기능을 실행해 후킹 기록의 반복 횟수가 권고 이상(HMAC-SHA256은 600,000회, HMAC-SHA512는 220,000회)이고 솔트가 사용자마다 다른지 확인
+  basis: 암호화한 데이터를 먼저 빼내야 대입할 수 있어 중간
+  ease: 2
+  cwe: [CWE-916, CWE-759, CWE-760]
+  code:
+    android:
+      lang: java
+      bad: |-
+        PBEKeySpec spec = new PBEKeySpec(password, "salt".getBytes(), 1000, 256);
+      good: |-
+        byte[] salt = new byte[16];
+        new SecureRandom().nextBytes(salt);
+        PBEKeySpec spec = new PBEKeySpec(password, salt, 600_000, 256);
+        byte[] key = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")   // 안드로이드 8 이상
+                .generateSecret(spec).getEncoded();
+    ios:
+      lang: swift
+      bad: |-
+        let key = SymmetricKey(data: SHA256.hash(data: Data(password.utf8)))
+      good: |-
+        var salt = [UInt8](repeating: 0, count: 16)
+        guard SecRandomCopyBytes(kSecRandomDefault, salt.count, &salt) == errSecSuccess else {
+            return nil
+        }
+        var key = [UInt8](repeating: 0, count: 32)
+        let status = CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2),
+                                          password, password.utf8.count,
+                                          salt, salt.count,
+                                          CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
+                                          600_000, &key, key.count)
+  ios:
+    fix:
+      - CCKeyDerivationPBKDF에 SHA-256과 600,000회 이상의 반복 횟수 지정
+      - 솔트는 SecRandomCopyBytes로 사용자마다 16바이트 이상 만들어 암호문과 함께 저장
+      - 숫자 PIN은 대입할 후보가 적으므로 Keychain 키로 한 번 더 암호화하고 틀린 횟수 제한
+
+CRYPTO-11:
+  title_fail: 암호 키를 바꾸지 않고 계속 사용함
+  title_review: 암호 키의 교체 주기와 방법 확인 필요
+  risk: 키가 한 번 새면 지난 데이터까지 모두 풀림
+  what: >-
+    암호화 키의 유효 기간이나 교체 절차 없이 같은 키를 끝까지 쓰는 약점
+  why: >-
+    키를 오래 쓸수록 그 키로 암호화한 데이터가 쌓임. 교체 방법이 없으면 키가 샌 사실을 알아도 바꿀 수 없음.
+  attack:
+    - 다른 취약점으로 암호화 키 확보
+    - 예전 백업과 새로 만든 파일에서 암호문 수집
+    - 같은 키로 기간에 상관없이 모두 복호화
+  impact: 키 유출 한 번으로 지난 데이터와 앞으로의 데이터가 함께 노출
+  fix:
+    - 키 이름에 버전을 붙이고 암호문 앞에 버전 번호 저장
+    - 옛 키로 만든 암호문은 읽을 때 새 키로 다시 암호화하고, 모두 옮긴 뒤 옛 키 삭제
+    - 교체 주기와 키가 샜을 때의 절차를 문서로 정함
+  retest: >-
+    키 교체 기준 문서를 받고, 키 버전을 올린 시험용 앱에서 옛 데이터가 읽히고 새 키로 바뀌는지 확인
+  basis: 키가 먼저 새야 피해가 이어지므로 낮음
+  ease: 3
+  cwe: [CWE-324]
+  code:
+    android:
+      lang: java
+      bad: |-
+        SecretKey key = loadKey("data_key");
+        byte[] plain = decrypt(key, blob);
+      good: |-
+        int ver = blob[0];   // 암호문 첫 바이트가 키 버전
+        byte[] plain = decrypt(loadKey("data_key_v" + ver), blob);
+        if (ver < CURRENT_KEY_VERSION) {
+            save(encrypt(loadKey("data_key_v" + CURRENT_KEY_VERSION), plain));
+        }
+    ios:
+      lang: swift
+      bad: |-
+        let key = try loadKey("data_key")
+        let plain = try decrypt(blob, using: key)
+      good: |-
+        let ver = Int(blob[0])   // 암호문 첫 바이트가 키 버전
+        let plain = try decrypt(blob, using: loadKey("data_key_v\(ver)"))
+        if ver < currentKeyVersion {
+            try save(encrypt(plain, using: loadKey("data_key_v\(currentKeyVersion)")))
+        }
+
+CRYPTO-12:
+  title_fail: 본인 확인이나 보호 조건 없이 키를 쓸 수 있음
+  title_review: 중요한 키에 걸린 사용 조건 확인 필요
+  risk: 휴대폰을 쥔 사람이 인증 없이 키로 값을 풀 수 있음
+  what: >-
+    로그인 토큰이나 결제 정보를 지키는 키에 지문 확인, 화면 잠금 해제, 보안 칩 보관 같은 조건을 걸지 않는 약점
+  why: >-
+    Keystore는 키를 꺼내 가지 못하게 할 뿐, 앱 권한으로 키를 쓰는 것까지 막지는 않음. 조건이 없으면 루팅된 휴대폰에서 앱에 코드를 넣어 언제든 복호화를 시킬 수 있음.
+  attack:
+    - 이미 루팅된 휴대폰을 확보해 Frida로 앱에 연결
+    - 앱이 가진 키 이름을 확인해 복호화 함수 호출
+    - 지문 확인 없이 토큰이나 결제 정보의 원문 획득
+  impact: 키로 보호하던 토큰과 결제 정보 노출
+  fix:
+    - 중요한 키는 setUserAuthenticationRequired(true)와 setUserAuthenticationParameters(0, AUTH_BIOMETRIC_STRONG)로 생성
+    - StrongBox를 지원하는 기기는 setIsStrongBoxBacked(true)로 보안 칩에 보관
+    - 안드로이드 15 이상은 setUnlockedDeviceRequired(true)도 적용. 12부터 14까지는 이 기능에 알려진 오류가 있음
+  retest: >-
+    지문 인증을 취소한 상태에서 키를 쓰는 기능을 실행해 복호화가 실패하는지 확인
+  basis: 루팅된 기기를 확보해야 하고 키 자체는 나가지 않으므로 중간
+  ease: 3
+  cwe: []
+  code:
+    android:
+      lang: java
+      bad: |-
+        new KeyGenParameterSpec.Builder("pay_key",
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .build();
+      good: |-
+        new KeyGenParameterSpec.Builder("pay_key",
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setUserAuthenticationRequired(true)
+                .setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)   // 안드로이드 11 이상
+                .build();
+    ios:
+      lang: swift
+      bad: |-
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+      good: |-
+        let access = SecAccessControlCreateWithFlags(
+            nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .biometryCurrentSet, nil)
+        item[kSecAttrAccessControl as String] = access
+  ios:
+    what: >-
+      로그인 토큰이나 결제 정보를 지키는 키에 Face ID 확인, 화면 잠금 해제, Secure Enclave 보관 같은 조건을 걸지 않는 약점
+    why: >-
+      Keychain은 다른 앱의 접근을 막을 뿐, 앱 권한으로 키를 쓰는 것까지 막지는 않음. 조건이 없으면 탈옥된 기기에서 앱에 코드를 넣어 언제든 복호화를 시킬 수 있음.
+    attack:
+      - 이미 탈옥된 아이폰을 확보해 Frida로 앱에 연결
+      - 앱의 Keychain 항목을 읽거나 복호화 함수 호출
+      - Face ID 확인 없이 토큰이나 결제 정보의 원문 획득
+    fix:
+      - SecAccessControlCreateWithFlags에 biometryCurrentSet을 지정해 Keychain 항목 생성
+      - 접근 속성은 WhenPasscodeSetThisDeviceOnly 사용
+      - 서명 키는 Secure Enclave에서 만들고 privateKeyUsage와 biometryCurrentSet을 함께 지정
+    retest: >-
+      Face ID 확인을 취소한 상태에서 키를 쓰는 기능을 실행해 값을 읽지 못하는지 확인
+    basis: 탈옥된 기기를 확보해야 성립하므로 중간
+
+CRYPTO-13:
+  title_fail: 화면 잠금이 없어도 중요한 기능을 허용함
+  title_review: 화면 잠금이 없는 기기의 처리 확인 필요
+  risk: 휴대폰을 주운 사람이 앱 내용을 바로 볼 수 있음
+  what: >-
+    화면 잠금을 설정하지 않은 기기에서도 로그인 유지나 결제 같은 중요한 기능을 안내 없이 허용하는 약점
+  why: >-
+    기기의 저장 데이터 보호는 화면 잠금이 있다는 전제에 기댐. 잠금이 없으면 기기를 손에 든 사람과 주인을 구분할 방법이 없음.
+  attack:
+    - 화면 잠금이 없는 휴대폰을 줍거나 잠시 빌림
+    - 앱을 열어 유지된 로그인 상태로 진입
+    - 개인정보 화면을 보거나 결제 실행
+  impact: 분실한 기기에서 개인정보 열람과 무단 결제
+  fix:
+    - 로그인 유지와 결제 전에 KeyguardManager.isDeviceSecure() 확인
+    - 잠금이 없으면 설정 방법을 안내하고 중요한 기능 제한
+    - 저장용 키에 setUserAuthenticationRequired(true) 적용. 잠금이 없으면 키가 만들어지지 않고, 잠금을 끄면 못 쓰게 됨
+  retest: >-
+    화면 잠금을 끈 휴대폰에서 로그인과 결제를 시도해 안내가 나오거나 기능이 막히는지 확인
+  basis: 분실과 잠금 미설정이 겹쳐야 하므로 중간
+  ease: 1
+  cwe: []
+  code:
+    android:
+      lang: java
+      bad: |-
+        startPayment();
+      good: |-
+        KeyguardManager km = getSystemService(KeyguardManager.class);
+        if (!km.isDeviceSecure()) {
+            showLockScreenGuide();
+            return;
+        }
+        startPayment();
+    ios:
+      lang: swift
+      bad: |-
+        startPayment()
+      good: |-
+        let context = LAContext()
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else {
+            showPasscodeGuide()
+            return
+        }
+        startPayment()
+  ios:
+    fix:
+      - 로그인 유지와 결제 전에 LAContext의 canEvaluatePolicy(.deviceOwnerAuthentication) 확인
+      - 암호가 없으면 설정 방법을 안내하고 중요한 기능 제한
+      - 토큰은 WhenPasscodeSetThisDeviceOnly 속성으로 보관. 암호가 없으면 저장되지 않고, 암호를 끄면 지워짐
+    retest: >-
+      암호를 끈 아이폰에서 로그인과 결제를 시도해 안내가 나오거나 기능이 막히는지 확인

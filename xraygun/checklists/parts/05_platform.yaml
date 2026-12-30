@@ -21,6 +21,7 @@ items:
     platform: [android]
     severity: high
     method: hybrid
+    manual_list: true
     tags: [android-ipc, deeplink, app-links]
     description: >
       앱이 커스텀 스킴 또는 http(s) 딥링크를 autoVerify 기반 App Links 검증 없이 수신하거나, 딥링크에 실린 URL·파라미터를
@@ -31,20 +32,49 @@ items:
     howto: |
       [Android] MASTG-TEST-0393: `apktool d app.apk` 로 디코딩한 AndroidManifest.xml 에서 android:scheme 이 http/https 인 intent-filter 의 android:autoVerify="true" 여부를 확인하고 `adb shell pm get-app-links <pkg>` 로 도메인 검증 상태(verified/none) 확인. 각 호스트의 https://<host>/.well-known/assetlinks.json 에 패키지명과 서명 SHA-256 지문이 게시되어 있는지 curl 로 확인. 커스텀 스킴(myapp://) 만 사용하는 OAuth 콜백·로그인 토큰 수신 경로는 타 앱이 동일 스킴을 선언해 가로챌 수 있으므로 취약으로 판단.
       [Android] MASTG-TEST-0394: jadx 로 getIntent().getData(), getQueryParameter, getPathSegments 처리 코드를 추적해 URL 호스트 화이트리스트·스킴 검증·파라미터 타입 검증 여부 확인. `adb shell am start -W -a android.intent.action.VIEW -d "myapp://host/path?url=https://attacker.example&id=../x" <pkg>` 로 외부 URL 로드(오픈 리다이렉트), 로그인 전 내부 화면 진입, 파라미터 조작에 따른 동작 변화를 실증. 수신 URI 와 android.net.Uri.getQueryParameter 처리 흐름은 hook.observe(deeplink_android) 증적으로 확인. WebView 로 전달되는 경우 PLATFORM-10 과 연계.
-      [자동] hook.observe(deeplink_android) 가 Activity.onCreate/onNewIntent 의 ACTION_VIEW 데이터 URI(마스킹)·getQueryParameter 파싱·WebView 로드 연계를 30초 주기로 집계해 딥링크 수신(deeplink, webview-redirect)은 확인필요, 세션 120초 이상 미관측은 양호로 1차 판정(MASTG-TEST-0394). 잔여 수동 단계: `am start -W -a android.intent.action.VIEW -d <uri>` 로 링크를 발화한 뒤 증적의 수신 URI 와 처리 결과를 대조해 스킴·호스트·파라미터 검증 로직 판정.
+      [자동] hook.observe(deeplink_android) 가 Activity.onCreate/onNewIntent 의 ACTION_VIEW 데이터 URI·getQueryParameter 파싱·WebView 로드 연계를 30초 주기로 집계해 딥링크 수신(deeplink, webview-redirect)은 확인필요, 세션 120초 이상 미관측은 보조 근거(단독으로는 확인필요)로 1차 판정(MASTG-TEST-0394). 잔여 수동 단계: `am start -W -a android.intent.action.VIEW -d <uri>` 로 링크를 발화한 뒤 증적의 수신 URI 와 처리 결과를 대조해 스킴·호스트·파라미터 검증 로직 판정.
+      [자동] source.grep 은 앱 코드의 getIntent().getData()·intent.getData()(onActivityResult 의 선택 결과 제외)와, Intent 의 URI 를 읽는 파일의 getQueryParameter·getPathSegments 를 확인필요로 보고. Intent 와 무관한 Uri 파싱(ContentProvider, 파일 이름)과 라이브러리 코드는 세지 않으며, URI 를 다른 클래스로 넘겨 파싱하는 코드는 수신 위치에서 추적.
+      [판정] 선언된 링크마다 허용하지 않은 호스트, `../` 가 든 값, 로그아웃 상태로 열어 외부 페이지가 앱 안에 뜨거나 로그인을 건너뛰거나 로그인 토큰을 커스텀 스킴으로만 받으면 취약. 모든 링크가 이런 값을 거부하고 앱이 종료되지 않으면 양호, 매니페스트에 선언된 링크가 없으면 해당없음.
     checks:
       - name: manifest.deeplinks
+        params:
+          support_only: true
       - name: source.grep
         params:
           mode: match_is_review
+          support_only: true
+          framework_neutral: true
+          app_code_only: true
           fail_summary: 딥링크 데이터 처리 코드 발견 → 스킴·호스트·파라미터 검증 여부 수동 확인
           pass_summary: 딥링크 데이터 처리 코드 없음 → 매니페스트 intent-filter 목록과 대조해 핸들러 부재 확인
           patterns:
             - {regex: 'getIntent\(\)\s*\.\s*getData\(\)|getIntent\(\)\s*\.\s*getDataString\(\)|intent\??\.data\b|intent\??\.dataString\b', desc: Intent 데이터(URI) 수신}
-            - {regex: 'getQueryParameter\(|getQueryParameterNames\(|getPathSegments\(|getLastPathSegment\(', desc: 딥링크 파라미터 파싱}
-            - {regex: '(loadUrl|loadDataWithBaseURL)\([^)]*(getIntent|getData|getStringExtra|getQueryParameter|deeplink|deepLink|deep_link)', desc: 딥링크 데이터의 WebView 로드 (오픈 리다이렉트 위험), flags: i}
+            - {regex: '(?:loadUrl|loadDataWithBaseURL)\((?:(?!(?:loadUrl|loadDataWithBaseURL)\()[^)])*?(?:getIntent|getData|getStringExtra|getQueryParameter|deeplink|deep_link)', desc: 딥링크 데이터의 WebView 로드 (오픈 리다이렉트 위험), flags: i}
             - {regex: 'android:scheme\s*=\s*"https?"', desc: http/https 딥링크 선언 (autoVerify 확인)}
             - {regex: 'NavDeepLink|navDeepLink\(|<deepLink\b|deepLinkBuilder|handleDeepLink\(', desc: Navigation 컴포넌트 딥링크 처리}
+          review_summary: Intent 로 받은 URI 를 읽는 앱 코드 존재 → 스킴·호스트·파라미터 검증 여부 수동 확인
+          review_patterns:
+            - regex: '(?P<use>[iI]ntent\w{0,40}\s*[?!]{0,2}\.\s*getData(?:String)?\(\))'
+              safe:
+                - '^([ \t]{0,40})(?=\S)[^\n]{0,200}\bonActivityResult\s*\([^)]*\)[^;{}\n]*\{[ \t]*\n(?s:.{0,6000}?)^\1\}'
+                - '^[^\n]{0,200}\bonActivityResult\s*\([^)]*\)[^;{}\n]*\{[^{}\n]{0,400}\}'
+              desc: Intent 데이터(URI) 수신
+            - regex: '\bIntent\s+(?!\w{0,40}[iI]ntent)(?P<v>\w{1,40})\s*(?:=\s*[\w.$]{0,60}\bgetIntent\(\)\s*;|[,)])(?s:.{0,1000}?)(?P<use>\b(?P=v)\s*\.\s*getData(?:String)?\(\))'
+              safe:
+                - '^([ \t]{0,40})(?=\S)[^\n]{0,200}\bonActivityResult\s*\([^)]*\)[^;{}\n]*\{[ \t]*\n(?s:.{0,6000}?)^\1\}'
+                - '^[^\n]{0,200}\bonActivityResult\s*\([^)]*\)[^;{}\n]*\{[^{}\n]{0,400}\}'
+              exts: ['.java']
+              desc: Intent 데이터(URI) 수신
+            - regex: '(?<![\w.])(?!\w{0,40}[iI]ntent)(?P<v>\w{1,40})\s*:\s*Intent\??\s*[,)](?s:.{0,1000}?)(?P<use>\b(?P=v)\s*[?!]{0,2}\.\s*(?:data(?:String)?\b|getData(?:String)?\(\)))'
+              safe:
+                - '^([ \t]{0,40})(?=\S)[^\n]{0,200}\bonActivityResult\s*\([^)]*\)[^;{}\n]*\{[ \t]*\n(?s:.{0,6000}?)^\1\}'
+                - '^[^\n]{0,200}\bonActivityResult\s*\([^)]*\)[^;{}\n]*\{[^{}\n]{0,400}\}'
+              exts: ['.kt']
+              desc: Intent 데이터(URI) 수신
+            - regex: '\bget(?:Boolean)?QueryParameter(?:s|Names)?\s*\(|\bget(?:Last)?PathSegments?\s*\(|\.\s*(?:lastPathSegment|pathSegments|queryParameterNames)\b'
+              requires: '\bgetIntent\(\)\s*\.\s*(?:getD|d)ata|(?<![\w.])(?:this\s*\.\s*|activity\s*[?!]{0,2}\.\s*)?intent\s*[?!]{0,2}\.\s*data(?:String)?\b|\bgetIntent\(\)\s*;(?:[^o]|o(?!nActivityResult\b)){0,1000}?\.\s*getData(?:String)?\(\)|^(?![^\n]*\bonActivityResult\b)[^\n]*\bIntent\s+(\w{1,40})\s*[,)](?:[^o]|o(?!nActivityResult\b)){0,1000}?\b\1\s*\.\s*getData(?:String)?\(\)|^(?![^\n]*\bonActivityResult\b)[^\n]*\b(\w{1,40})\s*:\s*Intent\??\s*[,)](?:[^o]|o(?!nActivityResult\b)){0,1000}?\b\2\s*[?!]{0,2}\.\s*(?:getD|d)ata'
+              exts: ['.java', '.kt']
+              desc: 딥링크 파라미터 파싱
       - name: hook.observe
         interval: 30
         timeout: 30
@@ -52,7 +82,7 @@ items:
           scripts: [deeplink_android]
           review_tags: [deeplink, webview-redirect]
           absent_status: pass
-          summary_review: "딥링크 수신 {n}건({apis}; WebView 로드 연계 {k}건) → 스킴·호스트·파라미터 검증 로직 수동 확인 (adb shell am start -W -a android.intent.action.VIEW -d <uri>)"
+          summary_review: "딥링크 수신·처리 호출 {k}건({apis}; {tags}) → 스킴·호스트·파라미터 검증 로직과 WebView 로드 연계 수동 확인 (adb shell am start -W -a android.intent.action.VIEW -d <uri>)"
           absent_summary: "딥링크 수신 미관측(세션 {s}초) → 매니페스트 선언과 대조"
     refs: [https://mas.owasp.org/MASWE/MASVS-PLATFORM/MASWE-0029/]
 
@@ -67,6 +97,7 @@ items:
     platform: [ios]
     severity: high
     method: hybrid
+    manual_list: true
     tags: [ios-ipc, url-scheme, universal-links]
     description: >
       앱이 CFBundleURLTypes 로 등록한 커스텀 URL 스킴이나 associated-domains 기반 Universal Links 로 전달되는 URL 을 출처 확인
@@ -78,12 +109,16 @@ items:
     howto: |
       [iOS] MASTG-TEST-0370/MASTG-TEST-0371: `plutil -p Info.plist` 로 CFBundleURLTypes 의 CFBundleURLSchemes 를 목록화하고 `codesign -d --entitlements :- <App>.app` 으로 associated-domains(applinks:<host>) 확인. 소스 또는 클래스 덤프(class-dump, Hopper, `strings`) 에서 application:openURL:options:, scene:openURLContexts:, onOpenURL 핸들러를 찾아 UIApplicationOpenURLOptionsSourceApplicationKey 로 호출 출처를 검증하는지, URLComponents 로 파싱한 host·path·queryItems 를 화이트리스트와 대조하는지 확인. 토큰·인증 코드를 수신하는 콜백이 커스텀 스킴에만 의존하면 취약으로 판단.
       [iOS] MASTG-TEST-0395: 각 도메인의 https://<host>/.well-known/apple-app-site-association 에 appID(TeamID.bundleID) 와 paths/components 가 과도하게 넓지 않은지 curl 로 확인. 핸들러의 userActivity.webpageURL 처리 코드에서 경로·파라미터 검증 여부 확인. 동적: 기기 Safari 또는 메모 앱 링크로 `myscheme://host/path?url=https://attacker.example` 를 열고 `idevicesyslog` 로 처리 로그를 관찰해 로그인 전 내부 화면 진입·외부 URL 로드 여부 실증. 전달 URL 과 sourceApplication 은 hook.observe(deeplink_ios) 증적으로 확인.
-      [자동] hook.observe(deeplink_ios) 가 application:openURL:options:·scene:openURLContexts:·continueUserActivity 수신 URL(마스킹)과 sourceApplication, UIApplication openURL 로 외부에 여는 URL 을 30초 주기로 집계해 수신(custom-scheme, universal-link)·외부 열기(outgoing)는 확인필요, 세션 120초 이상 미관측은 양호로 1차 판정(MASTG-TEST-0371/0395). 잔여 수동 단계: 링크 발화 후 증적의 host·path·queryItems 처리와 출처 확인 로직 판정, 외부로 열린 URL 의 민감 파라미터 여부 확인.
+      [자동] hook.observe(deeplink_ios) 가 application:openURL:options:·scene:openURLContexts:·continueUserActivity 수신 URL 과 sourceApplication, UIApplication openURL 로 외부에 여는 URL 을 30초 주기로 집계해 수신(custom-scheme, universal-link)·외부 열기(outgoing)는 확인필요, 세션 120초 이상 미관측은 보조 근거(단독으로는 확인필요)로 1차 판정(MASTG-TEST-0371/0395). 잔여 수동 단계: 링크 발화 후 증적의 host·path·queryItems 처리와 출처 확인 로직 판정, 외부로 열린 URL 의 민감 파라미터 여부 확인.
+      [판정] 선언된 스킴과 Universal Link 마다 허용하지 않은 호스트, `../` 가 든 값, 로그아웃 상태로 열어 외부 페이지가 앱 안에 뜨거나 로그인을 건너뛰거나 로그인 토큰을 커스텀 스킴으로만 받으면 취약. 모든 링크가 이런 값을 거부하고 앱이 종료되지 않으면 양호, 선언된 URL 스킴과 연결 도메인이 없으면 해당없음.
     checks:
       - name: ios.plist_url_schemes
+        params:
+          support_only: true
       - name: ios.binary_strings
         params:
           mode: match_is_review
+          support_only: true
           fail_summary: URL 스킴·Universal Links 핸들러 심볼 발견 → 출처 확인과 URL 검증 로직 수동 확인
           pass_summary: URL 핸들러 심볼 없음 → Info.plist 의 CFBundleURLTypes 선언과 대조
           patterns:
@@ -93,6 +128,7 @@ items:
       - name: source.grep
         params:
           mode: match_is_review
+          support_only: true
           fail_summary: URL 스킴·Universal Links 처리 코드 발견 → host·path·queryItems 검증과 출처 확인 여부 수동 확인
           pass_summary: URL 처리 코드 없음 → Info.plist 의 URL 스킴 선언 여부와 대조
           patterns:
@@ -106,7 +142,7 @@ items:
           scripts: [deeplink_ios]
           review_tags: [custom-scheme, universal-link, outgoing]
           absent_status: pass
-          summary_review: "URL 스킴·Universal Link 수신 {n}건({apis}) → host·path·queryItems 검증과 sourceApplication 확인 수동 확정, 외부로 열린 URL {k}건의 민감 파라미터 여부 확인"
+          summary_review: "URL 스킴·Universal Link 처리 또는 외부 URL 열기 호출 {k}건({apis}; {tags}) → host·path·queryItems 검증과 sourceApplication 확인 수동 확정, 외부로 연 URL 은 민감 파라미터 여부 확인"
           absent_summary: "URL 스킴·Universal Link 수신 미관측(세션 {s}초) → Info.plist 선언과 대조"
     refs: [https://mas.owasp.org/MASWE/MASVS-PLATFORM/MASWE-0029/]
 
@@ -116,7 +152,7 @@ items:
     masvs: MASVS-PLATFORM-1
     maswe: [MASWE-0030, MASWE-0036]
     mastg: [MASTG-TEST-0276, MASTG-TEST-0277, MASTG-TEST-0278, MASTG-TEST-0279, MASTG-TEST-0280]
-    mtop10: [M8]
+    mtop10: [M9, M6]
     covers: [COMMON-03]
     platform: [android, ios]
     severity: medium
@@ -133,23 +169,35 @@ items:
       [공통] 로그인·이체·OTP·계좌 조회 화면에서 민감 값을 복사하는 기능(복사 버튼, 길게 누르기) 을 실행한 뒤 클립보드 내용을 확인하고, 민감 입력 필드가 길게 누르기·붙여넣기를 차단하는지 확인. 복사 후 일정 시간 뒤 자동 삭제 여부 확인.
       [Android] `adb shell dumpsys clipboard` 로 현재 클립보드 내용 확인(Android 10 이상은 포그라운드 앱 제한으로 비어 보일 수 있으므로 루팅 기기 또는 클립보드 확인 앱을 포그라운드로 실행한 뒤 재확인). jadx 소스에서 ClipboardManager.setPrimaryClip, ClipData.newPlainText 호출 위치와 ClipDescription.EXTRA_IS_SENSITIVE(Android 13 이상) 지정, 복사 후 clearPrimaryClip 호출 여부 확인. 민감 EditText 의 setLongClickable(false), setCustomSelectionActionModeCallback, textNoSuggestions 처리 확인. 런타임 복사 값은 hook.observe(clipboard_android) 증적으로 확인.
       [iOS] MASTG-TEST-0276/MASTG-TEST-0277: 바이너리 문자열과 소스에서 UIPasteboard.general 사용 위치를 찾고 setString:/setItems:options: 호출 값은 hook.observe(pasteboard_ios) 증적으로 확인. MASTG-TEST-0278/MASTG-TEST-0279/MASTG-TEST-0280: 복사 후 setItems([], options: [:]) 로 비우는지, UIPasteboard.OptionsKey.expirationDate 와 .localOnly(Universal Clipboard 차단) 옵션을 지정하는지 확인(증적의 local-only·expires 태그). 민감 UITextField 가 canPerformAction(_:withSender:) 으로 copy/paste 를 차단하는지, isSecureTextEntry 필드의 복사 불가 여부 확인.
-      [자동] hook.observe(clipboard_android, pasteboard_ios; 스크립트 파라미터 poll_seconds 기본 5, hooks.params 로 조정) 가 ClipboardManager.setPrimaryClip/ClipData 와 UIPasteboard setString:/setItems:options: 호출 인자(마스킹)·EXTRA_IS_SENSITIVE·localOnly·expirationDate 옵션을 15초 주기로 집계해 민감 패턴 문자열 기록(sensitive)은 취약, 그 밖의 클립보드/pasteboard 기록(clipboard, pasteboard, general, named)은 확인필요, 세션 120초 이상 미관측은 양호로 1차 판정하고 adb.clipboard 의 기기 클립보드 내용과 교차 확인(MASTG-TEST-0276/0277). 잔여 수동 단계: 복사 대상 민감성·만료 설정 확정, 민감 입력 필드의 붙여넣기 차단 확인.
+      [자동] hook.observe(clipboard_android, pasteboard_ios; 스크립트 파라미터 poll_seconds 기본 5, hooks.params 로 조정) 는 ClipboardManager.setPrimaryClip/ClipData 와 UIPasteboard setString:/setItems:options: 의 인자와 EXTRA_IS_SENSITIVE·localOnly·expirationDate 옵션을 15초 주기로 집계(MASTG-TEST-0276/0277). 비밀번호·토큰 같은 민감 값을 복사하면(sensitive) 취약. 이메일·전화번호나 6–8자리 숫자뿐인 글(contact-or-code, 고객센터 번호나 초대 코드일 수 있음)과 그 밖의 복사(clipboard, pasteboard, general, named)는 확인필요, 세션 120초 이상 복사가 없으면 보조 근거.
+      [자동] adb.clipboard 는 점검 대상 앱이 복사한 글에 민감 값이나 등록한 값이 있을 때만 취약으로 판정. 전화번호뿐인 글, 암호문·해시로 보이는 글, 내용이 가려진 글(Android 12 이상), 글이 아닌 내용, 다른 앱이 복사했거나 복사한 앱을 알 수 없는 글은 확인필요. 클립보드가 비어 있으면 보조 근거.
+      [자동] source.grep 은 앱 코드의 쓰기(setPrimaryClip, ClipData.new…, setText)와 읽기(getPrimaryClip, 변경 리스너) 호출을 구분해 확인필요로 보고하고, 라이브러리 코드(텍스트 편집 위젯 등)는 앱의 사용으로 세지 않음. 클립보드 API 미발견은 보조 근거(입력 필드의 시스템 복사·붙여넣기 메뉴는 코드에 드러나지 않음).
+      [판정] 비밀번호·인증값·계좌번호·카드번호가 클립보드에 남으면 취약. 도구는 이 항목을 양호로 정하지 않음. 모든 화면에서 복사 기능과 길게 누르기를 써 본 뒤 민감 값이 복사되지 않거나, 복사되더라도 민감 표시·만료 시간을 지정해 곧 지워지면 양호.
     checks:
       - name: adb.clipboard
         interval: 10
       - name: source.grep
         params:
           mode: match_is_review
+          support_only: true
+          app_code_only: true
           fail_summary: 클립보드 API 사용 코드 발견 → 복사 대상의 민감성과 보호 옵션(EXTRA_IS_SENSITIVE, expirationDate, localOnly) 수동 확인
           pass_summary: 클립보드 API 사용 코드 없음 → 민감 필드의 복사·붙여넣기 차단 여부는 기기에서 확인
           patterns:
-            - {regex: 'ClipboardManager|setPrimaryClip\(|ClipData\.newPlainText\(|getPrimaryClip\(', desc: Android 클립보드 API 사용}
-            - {regex: 'EXTRA_IS_SENSITIVE|clearPrimaryClip\(', desc: Android 클립보드 보호 옵션 (민감 표시·삭제)}
+            - {regex: 'setPrimaryClip\(|\bprimaryClip\s*=(?!=)|ClipData\s*\.\s*new(?:Plain|Html)Text\(|[cC]lip(?:[bB]oard(?:[mM]anager|[sS]ervice)?|[mM]anager)\s*(?:[?!]{1,2}\s*)?\.\s*(?:setText|setClipEntry|setClip)\(|ClipboardManager\s*\)\s*(?:[\w.$]{1,40}(?:\([^()]{0,80}\))?\s*|\([^()]{0,80}\)\s*)?\)\s*\.\s*setText\(|ClipboardManager;->setText\(', desc: Android 클립보드 쓰기}
+            - {regex: 'getPrimaryClip\(|\bprimaryClip\b(?!\s*=[^=])|addPrimaryClipChangedListener\(|[cC]lip(?:[bB]oard(?:[mM]anager|[sS]ervice)?|[mM]anager)\s*(?:[?!]{1,2}\s*)?\.\s*(?:getText|getClipEntry|getClip)\(|ClipboardManager;->getText\(', desc: Android 클립보드 읽기}
+            - {regex: '\bClipboardManager\s+(?!\w{0,40}[cC]lip(?:[bB]oard(?:[mM]anager|[sS]ervice)?|[mM]anager)\b)(\w{1,40})\s*[=;,)](?s:.{0,1000}?)\b\1\s*\.\s*setText\(', desc: Android 클립보드 쓰기 (변수로 받은 ClipboardManager), multiline: true, exts: ['.java', '.kt']}
+            - {regex: 'EXTRA_IS_SENSITIVE|android\.content\.extra\.IS_SENSITIVE|clearPrimaryClip\(', desc: Android 클립보드 보호 옵션 (민감 표시·삭제)}
             - {regex: 'UIPasteboard\.general|UIPasteboard\(name:|generalPasteboard\]', desc: iOS pasteboard 사용}
             - {regex: '\.expirationDate\s*:|\.localOnly\s*:|UIPasteboardOptionExpirationDate|UIPasteboardOptionLocalOnly', desc: iOS pasteboard 보호 옵션 (만료·로컬 제한)}
+          usage_patterns:
+            - regex: '^(?![ \t]*import\s)[^\n]{0,400}?(?P<use>\b(?:ClipboardManager|LocalClipboard(?:Manager)?)\b)'
+              exts: ['.java', '.kt']
+              desc: 쓰기·읽기 호출이 드러나지 않는 ClipboardManager 참조
       - name: ios.binary_strings
         params:
           mode: match_is_review
+          support_only: true
           fail_summary: 실행파일에 UIPasteboard 심볼 존재 → 복사 데이터의 민감성과 보호 옵션 수동 확인
           pass_summary: 실행파일에 UIPasteboard 심볼 없음 → 시스템 복사 메뉴를 통한 노출은 기기에서 확인
           patterns:
@@ -161,10 +209,10 @@ items:
         params:
           scripts: [clipboard_android, pasteboard_ios]
           fail_tags: [sensitive]
-          review_tags: [clipboard, pasteboard, general, named]
+          review_tags: [clipboard, pasteboard, general, named, contact-or-code]
           absent_status: pass
           summary_fail: "클립보드/일반 pasteboard 에 민감 패턴 문자열 기록 {k}건 → 다른 앱·Universal Clipboard 로 노출"
-          summary_review: "클립보드/pasteboard 기록 {n}건(localOnly·만료 미지정 포함) → 복사 대상 민감성·만료 설정 수동 확인"
+          summary_review: "클립보드/pasteboard 호출 {k}건({apis}; {tags}) → 복사 대상 민감성과 localOnly·만료 설정 수동 확인"
           absent_summary: "클립보드/pasteboard 기록 미관측(세션 {s}초) → 수행한 기능 범위에서 복사 동작 미확인, 복사·붙여넣기 기능 수행 후 재평가"
     refs: [https://mas.owasp.org/MASWE/MASVS-PLATFORM/MASWE-0030/, https://mas.owasp.org/MASWE/MASVS-PLATFORM/MASWE-0036/]
 
@@ -178,6 +226,7 @@ items:
     platform: [ios]
     severity: medium
     method: hybrid
+    manual_list: true
     tags: [ios-ipc, app-extension, custom-keyboard]
     description: >
       앱이 서드파티 커스텀 키보드, Share·Action 확장 등 신뢰되지 않은 앱 확장이 앱과 상호작용하며 처리 중인 데이터를 관찰하는 것을
@@ -187,10 +236,12 @@ items:
     howto: |
       [iOS] MASTG-TEST-0389: 소스 또는 바이너리 문자열에서 application(_:shouldAllowExtensionPointIdentifier:) 구현과 UIApplication.ExtensionPointIdentifier.keyboard 에 대한 false 반환 여부 확인. 구현이 없으면 기기에 Full Access 커스텀 키보드(테스트용 키보드 확장) 를 설치하고 로그인·이체 화면의 민감 필드에서 커스텀 키보드가 표시되는지 확인(isSecureTextEntry 필드는 시스템 키보드만 허용되므로 민감 필드의 secureTextEntry 적용 여부도 함께 확인, PLATFORM-11 연계). Frida 로 shouldAllowExtensionPointIdentifier: 반환값을 후킹해 동작 검증.
       [iOS] 공유 시트(UIActivityViewController) 로 내보내는 데이터의 민감성과 excludedActivityTypes 지정 여부, 앱이 제공하는 Share/Action/Widget 확장이 App Group 을 통해 접근하는 데이터 범위를 확인(App Group 저장 데이터는 STORAGE 항목 연계). `ideviceinstaller -l` 과 Info.plist 의 NSExtension 키로 앱에 포함된 확장 목록 확인.
+      [판정] 비밀번호·인증번호·계좌번호 입력 칸 중 하나라도 시험용 키보드가 나타나거나 공유 시트로 민감한 값이 그대로 나가면 취약. 모든 민감 입력 칸에서 시스템 키보드나 앱 자체 키패드만 나오면 양호, 민감한 값을 입력하거나 공유하는 기능이 없으면 해당없음.
     checks:
       - name: ios.binary_strings
         params:
           mode: match_is_pass
+          support_only: true
           pass_summary: 커스텀 키보드 차단 API(shouldAllowExtensionPointIdentifier) 참조 확인
           absent_status: review
           absent_summary: 커스텀 키보드 차단 API 참조 없음 → 민감 입력 화면에서 서드파티 키보드 허용 여부를 기기에서 확인 (MASTG-TEST-0389)
@@ -199,6 +250,7 @@ items:
       - name: source.grep
         params:
           mode: match_is_pass
+          support_only: true
           pass_summary: 커스텀 키보드 차단 구현 확인
           absent_status: review
           absent_summary: shouldAllowExtensionPointIdentifier 구현 없음 → 민감 입력 필드에서 커스텀 키보드 허용 여부를 기기에서 확인
@@ -212,7 +264,7 @@ items:
     masvs: MASVS-PLATFORM-1
     maswe: [MASWE-0018]
     mastg: [MASTG-TEST-0364, MASTG-TEST-0365, MASTG-TEST-0366, MASTG-TEST-0355, MASTG-TEST-0356]
-    mtop10: [M8]
+    mtop10: [M8, M3, M4]
     covers: [AND-04]
     platform: [android]
     severity: high
@@ -226,22 +278,47 @@ items:
       점검 범위는 AndroidManifest.xml 의 exported 명시 여부, android:permission 과 <permission> protectionLevel, provider 의
       grantUriPermissions·pathPattern, 각 컴포넌트 진입 코드의 호출자 검증 (인가 로직 자체는 AUTH 항목과 연계).
     howto: |
-      [Android] MASTG-TEST-0364/MASTG-TEST-0365/MASTG-TEST-0366: `apktool d app.apk` 로 디코딩한 AndroidManifest.xml 에서 런처 외 exported 컴포넌트를 목록화(targetSdk 31 이상은 exported 명시 필수, 30 이하는 intent-filter 존재 시 암시 노출). 각 컴포넌트의 android:permission 과 <permission android:protectionLevel> 확인: normal/dangerous 는 타 앱이 선언·획득 가능하므로 보호로 인정하지 않고 signature 또는 signature|privileged 만 인정. drozer `run app.package.attacksurface <pkg>`, `run app.activity.info -a <pkg>`, `run app.service.info`, `run app.broadcast.info` 로 노출 면 확인 후 `adb shell am start -n <pkg>/<Activity>`, `am startservice`, `am broadcast -a <action> --es key value` 로 비인증 호출을 실증.
-      [Android] MASTG-TEST-0355/MASTG-TEST-0356: exported provider 에 대해 `adb shell content query --uri content://<authority>/<path>` 와 `content insert/update/delete`, drozer `run scanner.provider.finduris -a <pkg>`, `run app.provider.query` 로 데이터 접근·경로 탐색(`../`)·SQL 조작 가능 여부 확인. android:grantUriPermissions="true" 와 <grant-uri-permission android:pathPattern=".*"> 조합은 취약으로 판단. jadx 소스에서 onCreate/onStartCommand/onBind/onReceive/query 가 checkCallingPermission, enforceCallingPermission, getCallingUid, getCallingPackage 로 호출자를 검증하는지 확인.
+      [Android] MASTG-TEST-0364/MASTG-TEST-0365/MASTG-TEST-0366: `apktool d app.apk` 로 디코딩한 AndroidManifest.xml 에서 런처(TV·차량 런처와 홈 화면 포함) 외 exported 컴포넌트를 목록화(targetSdk 31 이상은 exported 명시 필수, 30 이하는 intent-filter 존재 시 암시 노출). 브라우저가 여는 링크(https App Link, 로그인 결과를 돌려받는 커스텀 스킴)나 공유(ACTION_SEND)만 받는 화면은 권한으로 막으면 제 기능을 못 하므로 확인필요로 보고하고, 전달된 값으로 로그인을 건너뛰는지 확인. 부팅 완료 등 시스템 알림만 받는 Receiver 도 확인필요로 보고하지만, 시스템 알림은 exported=false 로도 받으므로 노출이 필요한지부터 확인. 각 컴포넌트의 android:permission 과 <permission android:protectionLevel> 확인: normal/dangerous 는 타 앱이 선언·획득 가능하므로 보호로 인정하지 않고 signature 또는 signature|privileged 만 인정. drozer `run app.package.attacksurface <pkg>`, `run app.activity.info -a <pkg>`, `run app.service.info`, `run app.broadcast.info` 로 노출 면 확인 후 `adb shell am start -n <pkg>/<Activity>`, `am startservice`, `am broadcast -a <action> --es key value` 로 비인증 호출을 실증.
+      [Android] MASTG-TEST-0355/MASTG-TEST-0356: exported provider 에 대해 `adb shell content query --uri content://<authority>/<path>` 와 `content insert/update/delete`, drozer `run scanner.provider.finduris -a <pkg>`, `run app.provider.query` 로 데이터 접근·경로 탐색(`../`)·SQL 조작 가능 여부 확인. android:grantUriPermissions="true" 와 <grant-uri-permission android:pathPattern=".*"> 조합은 취약으로 판단. jadx 소스에서 onCreate/onStartCommand/onBind/onReceive/query 가 checkCallingPermission, enforceCallingPermission, getCallingUid, getCallingPackage, getCallingActivity 로 호출자를 검증하는지 확인. source.grep 은 앱 코드의 검증 호출만 세고 메서드 선언과 라이브러리 코드는 제외하므로, 노출된 컴포넌트별로 검증 결과가 접근 차단에 쓰이는지 추적.
+      [자동] manifest.exported 는 권한 없이 공개했거나 다른 앱이 얻을 수 있는 권한(normal, dangerous)만 건 컴포넌트와, 모든 경로를 위임하는 <grant-uri-permission> 을 취약으로 판정. 다른 앱이나 시스템이 여는 것이 정상인 입구만 가진 컴포넌트는 확인필요: 링크, 로그인 결과를 돌려받는 스킴, 공유, 파일 열기, 위젯 갱신과 설정, NFC, 알림 설정, 헬스 커넥트 권한 설명, 미디어 서비스, 워치 연동, 부팅 완료 같은 시스템 알림. targetSdk 37 이상이면 NFC 입구에 DISPATCH_NFC_MESSAGE 권한이 없을 때 취약. signature 권한이 걸린 컴포넌트, 꺼 둔 컴포넌트, 권한의 보호 수준이나 값을 알 수 없는 선언도 확인필요. 매니페스트와 소스를 모두 읽었고 런처 화면 외에 공개한 컴포넌트가 없으면 양호, 소스가 없으면 보조 근거. source.grep 은 코드로 등록한 Receiver 와 호출자를 검증하는 코드를 확인필요로 보고.
+      [판정] 다른 앱이 공개된 컴포넌트를 불러 민감 기능을 실행하거나 데이터를 읽을 수 있으면 취약. 런처 화면이 있는 앱은 source.grep 이 그 화면을 확인필요로 보고하므로, 다른 컴포넌트를 공개하지 않아도 확인필요로 남음. 런처 화면과 남은 진입점에 전달한 값으로 로그인·인증 절차를 건너뛸 수 없는 것을 확인한 뒤 양호로 정함.
     checks:
       - name: manifest.exported
       - name: source.grep
         params:
           mode: match_is_review
+          support_only: true
+          app_code_only: true
           fail_summary: 컴포넌트 노출·권한 선언 발견 → 보호 수준(signature)과 호출자 검증 코드 수동 확인
           pass_summary: exported 선언·커스텀 권한 패턴 없음 → 매니페스트 플러그인 결과와 대조
           patterns:
-            - {regex: 'android:exported\s*=\s*"true"', desc: 'android:exported="true" 컴포넌트'}
+            # 컴포넌트 태그·런처 화면·URI 권한 위임의 정규식은 AUTH-01 과 같다 (함께 수정)
+            - regex: '<(?:(?:service|receiver|provider)\b|activity(?:-alias)?\b(?![^<>]*(?<!/)>(?:(?!</?activity|<!--)[\s\S]){0,6000}?(?:"android\.intent\.category\.(?:LEANBACK_)?LAUNCHER"|<intent-filter\b(?=(?:(?!</?intent-filter)[\s\S]){0,2000}?"android\.intent\.action\.MAIN")(?:(?!</?intent-filter)[\s\S]){0,2000}?"android\.intent\.category\.(?:CAR_LAUNCHER|HOME)")))(?=[^<>]*\bandroid:exported\s*=\s*"true")[^<>]*>?'
+              multiline: true
+              exts: [.xml]
+              desc: exported=true 명시 컴포넌트 (권한 보호 수준은 매니페스트 분석 행에서 판정)
             - {regex: 'android:protectionLevel\s*=\s*"(normal|dangerous)"', desc: normal/dangerous 보호 수준 커스텀 권한}
-            - {regex: 'android:grantUriPermissions\s*=\s*"true"|<grant-uri-permission\b', desc: provider URI 권한 위임 설정}
+            - regex: '(?:^[^<>\n]{0,400}?|<provider\b(?![^<>\n]*\bandroid:exported\s*=\s*"true")[^<>\n]*?)\bandroid:grantUriPermissions\s*=\s*"true"|<grant-uri-permission\b'
+              multiline: true
+              exts: [.xml]
+              desc: provider URI 권한 위임 설정
             - {regex: 'android:pathPattern\s*=\s*"\.\*"', desc: '전체 경로 패턴(.*) 허용'}
             - {regex: 'extends\s+ContentProvider\b|:\s*ContentProvider\(\)', desc: ContentProvider 구현 (query/openFile 인가 확인)}
-            - {regex: 'checkCallingPermission\(|checkCallingOrSelfPermission\(|enforceCallingPermission\(|getCallingPackage\(|getCallingUid\(', desc: 호출자 권한 검증 코드}
+            - {regex: '(?:^|[^\w\s>\]]|->|\b(?:return|else|in|is|and|or|not|throw|when|if)\b)[ \t]*(?:(?:check|enforce)Calling(?:OrSelf)?(?:Uri)?Permissions?|getCalling(?:Package|Activity|Uid))\s*\(', desc: 호출자 권한 검증 코드}
+            - {regex: '(?:=|\(|\?:|\breturn\b)\s*calling(?:Package\b(?!\s*:)|Activity\b(?!\s*[:,)]))', desc: 호출자 권한 검증 코드, exts: ['.kt']}
+          usage_patterns:
+            - regex: '(?<!fun )(?<!Intent )\bregisterReceiver\s*\('
+              safe:
+                - '\bregisterReceiver\s*\((?:[^;{}()]|\((?:[^()]|\([^()]*\))*\)){1,400}?(?:\bRECEIVER_NOT_EXPORTED\b|,\s*4\s*\))'
+                - '\bregisterReceiver\s*\(\s*(?:\w+\s*,\s*)?null\s*,'
+                - '\b(?=\w*[lL]ocalBroadcast)\w+\b[^;{}]{0,200}?\bregisterReceiver\s*\('
+                - '\bregisterReceiver\s*\(\s*[\w.]+\s*,\s*(?:new\s+)?(?:android\.content\.)?IntentFilter\s*\(\s*(?:(?:\w+\.)*(?:ACTION_(?:BATTERY_CHANGED|SCREEN_ON|SCREEN_OFF|TIME_TICK|USER_PRESENT|AIRPLANE_MODE_CHANGED|LOCALE_CHANGED|HEADSET_PLUG)|CONNECTIVITY_ACTION)|"android\.(?:net\.conn\.CONNECTIVITY_CHANGE|intent\.action\.(?:BATTERY_CHANGED|SCREEN_ON|SCREEN_OFF|TIME_TICK|USER_PRESENT|AIRPLANE_MODE|LOCALE_CHANGED|HEADSET_PLUG))")\s*\)\s*\)'
+              desc: 외부 앱에 닫힌 형태로 확인되지 않는 동적 Receiver 등록 (RECEIVER_NOT_EXPORTED·권한 보호 수준 확인)
+          review_summary: 다른 앱이 시작할 수 있는 런처 화면 존재 → 전달된 Intent 값으로 로그인·인증 절차를 건너뛰는지 확인 (권한 지정 대상 아님)
+          review_patterns:
+            - regex: '<activity(?:-alias)?\b(?=[^<>]*\bandroid:exported\s*=\s*"true")(?=[^<>]*(?<!/)>(?:(?!</?activity|<!--)[\s\S]){0,6000}?(?:"android\.intent\.category\.(?:LEANBACK_)?LAUNCHER"|<intent-filter\b(?=(?:(?!</?intent-filter)[\s\S]){0,2000}?"android\.intent\.action\.MAIN")(?:(?!</?intent-filter)[\s\S]){0,2000}?"android\.intent\.category\.(?:CAR_LAUNCHER|HOME)"))[^<>]*?(?P<use>\bandroid:name\s*=\s*"[^"]*")'
+              exts: [.xml]
+              desc: 런처 화면 (Intent 입력 처리 확인)
     refs: [https://mas.owasp.org/MASWE/MASVS-AUTH/MASWE-0018/]
 
   - id: PLATFORM-06
@@ -250,7 +327,7 @@ items:
     masvs: MASVS-PLATFORM-1
     maswe: [MASWE-0018]
     mastg: [MASTG-TEST-0357]
-    mtop10: [M8]
+    mtop10: [M8, M4]
     covers: [AND-05]
     platform: [android]
     severity: high
@@ -263,20 +340,37 @@ items:
       파일을 읽어내는 공격으로 이어짐. 점검 범위는 매니페스트의 provider 선언, android:resource 로 참조된 paths XML,
       getUriForFile·grantUriPermission 호출과 URI 를 전달하는 Intent 의 플래그.
     howto: |
-      [Android] MASTG-TEST-0357: 디코딩된 AndroidManifest.xml 에서 androidx.core.content.FileProvider(또는 상속 클래스) provider 의 android:exported(false 필수), android:grantUriPermissions, <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/..."> 를 확인하고 해당 res/xml 파일의 <root-path>, <files-path path=".">, <external-path path="."> 등 광범위 경로를 취약으로 판단(공유에 필요한 하위 디렉터리로 제한되어야 함). jadx 소스에서 FileProvider.getUriForFile 호출과 Intent.setFlags(FLAG_GRANT_READ_URI_PERMISSION|FLAG_GRANT_WRITE_URI_PERMISSION), Context.grantUriPermission 의 대상 패키지·URI 범위 확인. 동적: 공유 기능으로 URI 를 받는 테스트 앱 또는 drozer `run app.provider.read content://<authority>/<root>/../databases/<db>` 로 경로 조작 접근을 실증하고 `adb shell content read --uri` 로 교차 확인.
+      [Android] MASTG-TEST-0357: 디코딩된 AndroidManifest.xml 에서 androidx.core.content.FileProvider(또는 상속 클래스) provider 의 android:exported(false 필수), android:grantUriPermissions, <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/..."> 를 확인하고 해당 res/xml 파일의 경로가 공유에 필요한 하위 폴더로 제한되었는지 확인. <files-path path=".">, <external-path path="."> 처럼 폴더 전체를 여는 경로와 하위 폴더까지 적은 <root-path> 는 그 폴더에 민감한 파일이 있는지 확인하고, 있으면 취약. exported="true" 라도 signature 권한이 걸린 provider 는 접근할 수 있는 앱을 확인. jadx 소스에서 FileProvider.getUriForFile 호출과 Intent.setFlags(FLAG_GRANT_READ_URI_PERMISSION|FLAG_GRANT_WRITE_URI_PERMISSION), Context.grantUriPermission 의 대상 패키지·URI 범위 확인. jadx 출력은 플래그를 숫자로 적으므로(1 = 읽기, 2 = 쓰기) Intent 의 addFlags(1)·Kotlin flags = 1 도 같은 위임으로 해석. 동적: 공유 기능으로 URI 를 받는 테스트 앱 또는 drozer `run app.provider.read content://<authority>/<root>/../databases/<db>` 로 경로 조작 접근을 실증하고 `adb shell content read --uri` 로 교차 확인.
+      [자동] manifest.fileprovider 가 취약으로 판정하는 설정: signature 권한 없이 exported="true" 인 provider, 기기 전체(/)나 앱 데이터 폴더 전체를 여는 <root-path>, shared_prefs·databases·app_webview 폴더를 통째로 여는 경로, `..` 로 기준 폴더보다 위를 여는 경로. 폴더 전체를 여는 그 밖의 경로(path="."), 하위 폴더까지 적은 <root-path>, 기준 폴더 밖의 다른 폴더를 가리키는 `..`, 읽지 못한 값은 확인필요. FileProvider 가 없거나, exported="false" 이고 모든 경로가 하위 폴더로 제한되어 있으면 양호. source.grep 의 URI 권한 위임 코드는 확인필요.
+      [판정] 공유 주소로 공유 폴더 밖의 파일이나 민감한 파일을 읽을 수 있으면 취약. FileProvider 를 쓰는 앱은 source.grep 이 경로 선언을 확인필요로 보고하므로 확인필요로 남음. 공유 폴더에 민감한 파일이 없고, 공유할 파일의 이름과 경로를 앱 밖에서 정할 수 없는 것을 확인한 뒤 양호로 정함. FileProvider 를 쓰지 않으면 도구의 양호를 그대로 사용.
     checks:
       - name: manifest.fileprovider
       - name: source.grep
         params:
           mode: match_is_review
+          support_only: true
+          app_code_only: true
           fail_summary: FileProvider 경로·URI 권한 위임 코드 발견 → 공유 경로 범위와 URI 플래그 수동 확인
           pass_summary: FileProvider 경로 설정·URI 권한 위임 패턴 없음 → 매니페스트 플러그인 결과와 대조
           patterns:
-            - {regex: '<root-path\b', desc: root-path 선언 (샌드박스 전체 노출)}
-            - {regex: '<(files-path|cache-path|external-path|external-files-path|external-cache-path|external-media-path)[^>]*path\s*=\s*"(\.|/|\./)?"', desc: 광범위 경로 선언 (점 또는 루트)}
+            - {regex: '<root-path\b', desc: root-path 선언 (기기 전체 기준 경로)}
+            - {regex: '<(files-path|cache-path|external-path|external-files-path|external-cache-path|external-media-path)\b[^<>]{0,1000}?\spath\s*=\s*"(\.|/|\./)?"', desc: 광범위 경로 선언 (점 또는 루트), multiline: true}
             - {regex: 'FileProvider\.getUriForFile\(|getUriForFile\(', desc: FileProvider URI 생성}
             - {regex: 'FLAG_GRANT_(READ|WRITE)_URI_PERMISSION|grantUriPermission\(|FLAG_GRANT_PERSISTABLE_URI_PERMISSION', desc: URI 권한 위임 플래그}
+            - {regex: '(?:[iI]ntent\w{0,40}(?:\s*[?!]{1,2})?|\bIntent\([^;\n]{0,400}?\))\s*\.\s*(?:(?:add|set)Flags\(\s*(?:\d{0,9}[13579]|(?:\d{0,8}[02468])?[26]|\d{0,8}[13579][048])\s*\)|flags\s*=\s*(?!\s)(?:[^;\n=]{0,200}?\bor\s+)?(?:\d{0,9}[13579]|(?:\d{0,8}[02468])?[26]|\d{0,8}[13579][048])(?![\w.]))', desc: URI 권한 위임 플래그 (숫자 상수)}
             - {regex: 'FILE_PROVIDER_PATHS', desc: FileProvider 경로 메타데이터 참조}
+          # 이름에 intent 가 없는 변수는 같은 파일에서 Intent 로 선언한 것만 센다 (Paint·Window·알림의 숫자 플래그 제외)
+          review_summary: 숫자 상수로 URI 권한을 넘기는 Intent 존재 → 전달 대상 앱과 URI 범위 확인
+          review_patterns:
+            - regex: '\bIntent\s+(?!\w*[iI]ntent)(\w{1,40})(?=\s*[=,);])(?:[^;{}\n]{0,300}[;{}\n]){1,20}?[ \t]*(?P<use>\1(?:\s*\.\s*\w{1,40}\([^()\n;]{0,120}\)){0,4}\s*\.\s*(?:add|set)Flags\(\s*(?:\d{0,9}[13579]|(?:\d{0,8}[02468])?[26]|\d{0,8}[13579][048])\s*\))'
+              exts: ['.java']
+              desc: URI 권한 위임 플래그 (숫자 상수)
+            - regex: '(?:\b(?:val|var)\s+(?!\w*[iI]ntent)(\w{1,40})\s*=\s*Intent\s*\(|\b(?!\w*[iI]ntent)(\w{1,40})\s*:\s*Intent\b)(?:[^;{}\n]{0,300}[;{}\n]){1,20}?[ \t]*(?P<use>(?:\1|\2)(?:\s*\.\s*\w{1,40}\([^()\n;]{0,120}\)){0,4}\s*[?!]{0,2}\.\s*(?:(?:add|set)Flags\(\s*(?:\d{0,9}[13579]|(?:\d{0,8}[02468])?[26]|\d{0,8}[13579][048])\s*\)|flags\s*=\s*(?!\s)(?:[^;\n=]{0,200}?\bor\s+)?(?:\d{0,9}[13579]|(?:\d{0,8}[02468])?[26]|\d{0,8}[13579][048])(?![\w.])))'
+              exts: ['.kt']
+              desc: URI 권한 위임 플래그 (숫자 상수)
+            - regex: '(?:\bIntent\s*\([^;{}]{0,300}?\)|[iI]ntent\w{0,40})\s*[?!]{0,2}\.\s*(?:apply|also|run)\s*\{(?:[^;{}\n]{0,300}[;\n]){0,12}?[ \t]*(?P<use>(?:(?:this|it)\s*\.\s*)?(?:(?:add|set)Flags\(\s*(?:\d{0,9}[13579]|(?:\d{0,8}[02468])?[26]|\d{0,8}[13579][048])\s*\)|flags\s*=\s*(?!\s)(?:[^;\n=]{0,200}?\bor\s+)?(?:\d{0,9}[13579]|(?:\d{0,8}[02468])?[26]|\d{0,8}[13579][048])(?![\w.])))'
+              exts: ['.kt']
+              desc: URI 권한 위임 플래그 (숫자 상수)
     refs: [https://mas.owasp.org/MASWE/MASVS-AUTH/MASWE-0018/]
 
   - id: PLATFORM-07
@@ -289,6 +383,7 @@ items:
     platform: [android]
     severity: high
     method: hybrid
+    manual_list: true
     tags: [android-ipc, intent, pending-intent]
     description: >
       앱 내부 통신에 암시적 Intent 를 사용해 다른 앱이 이를 가로채거나, 민감 extra 를 담은 Intent 를 수신자 제한 없이 브로드캐스트하거나,
@@ -297,30 +392,86 @@ items:
       비공개 컴포넌트 호출로 이어짐. 점검 범위는 Intent 생성·전송 코드, PendingIntent 플래그, 수신 Intent·URI 의 처리 로직.
     howto: |
       [Android] MASTG-TEST-0372/MASTG-TEST-0374: jadx 소스에서 new Intent("action") 형태의 암시적 Intent 가 startActivity/startService/sendBroadcast 로 내부 컴포넌트 호출에 쓰이는지, 토큰·계정·개인정보 extra 가 포함되는지 확인. 명시적 Intent(setClass/setComponent/setPackage) 또는 LocalBroadcastManager 대체 여부, sendBroadcast 의 receiverPermission 지정 여부 확인. 동적: 동일 action 의 intent-filter 를 가진 테스트 앱을 설치해 Intent 가 가로채지는지 확인하고 `adb shell dumpsys activity broadcasts` 로 브로드캐스트 내용 확인. 전송 Intent 의 action·컴포넌트·extra 키는 hook.observe(implicit_intents_android) 증적으로 확인.
-      [Android] MASTG-TEST-0381: PendingIntent.getActivity/getService/getBroadcast 호출의 플래그(FLAG_IMMUTABLE 권장, FLAG_MUTABLE 은 필요 사유 확인) 와 내부 Intent 가 명시적인지 확인. targetSdk 31 이상은 플래그 미지정 시 실행 오류, 30 이하는 기본 mutable 로 취약 가능. 알림·위젯·AlarmManager 로 외부에 전달되는 PendingIntent 가 암시적 Intent 를 감싸면 취약으로 판단.
+      [Android] MASTG-TEST-0381: PendingIntent.getActivity/getService/getBroadcast 호출의 플래그(FLAG_IMMUTABLE 권장, FLAG_MUTABLE 은 필요 사유 확인) 와 내부 Intent 가 명시적인지 확인. targetSdk 31 이상은 플래그 미지정 시 실행 오류, 30 이하는 기본 mutable 로 취약 가능. 알림·위젯·AlarmManager 로 외부에 전달되는 PendingIntent 가 암시적 Intent 를 감싸면 취약으로 판단. 결제·승인·로그인처럼 한 번만 실행되어야 하는 PendingIntent 는 FLAG_ONE_SHOT 지정이나 서버의 1회용 처리로 재사용을 막는지 확인(그 밖의 용도에는 요구하지 않음).
       [Android] Intent 리다이렉션: getParcelableExtra 로 수신한 Intent 를 startActivity/startActivityForResult 에 그대로 넘기거나 Intent.parseUri 결과를 실행하는 코드를 찾아 resolveActivity 의 패키지·컴포넌트 검증, FLAG_GRANT_URI_PERMISSION 플래그 제거 여부 확인. `adb shell am start -n <pkg>/<ExportedActivity>` 에 내부 Intent 를 extra 로 주입해 비공개 Activity 실행을 실증.
-      [자동] hook.observe(implicit_intents_android) 가 startActivity/startService/sendBroadcast 의 Intent(명시적·암시적 구분, 민감 추정 extra 키, receiverPermission)와 PendingIntent 플래그를 30초 주기로 집계해 암시적 전송·민감 extra·수신 권한 없음·FLAG_MUTABLE(implicit, sensitive-extra, no-permission, mutable-pi)은 확인필요, 세션 120초 이상 미관측은 양호로 1차 판정(MASTG-TEST-0372/0374/0381). 잔여 수동 단계: 내부 통신 여부와 가로채기 가능성 확정(테스트 앱 설치), 수신 측 권한 검토.
+      [자동] hook.observe(implicit_intents_android) 가 startActivity/startService/sendBroadcast 의 Intent(명시적·암시적 구분, 민감 추정 extra 키, receiverPermission)와 PendingIntent 플래그를 30초 주기로 집계해 암시적 전송·민감 extra·수신 권한 없음·FLAG_MUTABLE(implicit, sensitive-extra, no-permission, mutable-pi)과 targetSdk 를 읽지 못해 변경 가능 여부를 알 수 없는 PendingIntent 는 확인필요, 세션 120초 이상 미관측은 보조 근거(단독으로는 확인필요)로 1차 판정(MASTG-TEST-0372/0374/0381). 잔여 수동 단계: 내부 통신 여부와 가로채기 가능성 확정(테스트 앱 설치), 수신 측 권한 검토.
+      [자동] source.grep 은 PendingIntent·암시적 Intent·권한 없는 브로드캐스트와 extra 에서 꺼낸 Intent, 화면이 받은 Intent 의 재전송(startActivity(getIntent())), 앱 정의 액션 상수로 만든 Intent, getLaunchIntentForPackage·createChooser 로 얻은 Intent, 메서드 참조(ctx::sendBroadcast)로 넘긴 전송, 앱이 쓰는 ActivityResultContracts·CustomTabsIntent 를 확인필요로 보고. LocalBroadcastManager 의 전송은 앱 안에만 전달되므로 권한 없는 브로드캐스트로 세지 않으며, 그 전송만 있으면 양호를 확정하지 않고 확인필요로 유지. 라이브러리 코드에만 있는 Intent·PendingIntent 처리는 앱의 사용으로 세지 않으며 이때 미발견은 보조 근거로만 사용.
+      [판정] 시험 앱이 토큰·개인정보가 담긴 Intent 를 가로채거나, 넘겨받은 PendingIntent 의 대상이나 값을 바꾸거나, 조작한 Intent 로 비공개 화면을 열면 취약. 앱 안의 호출이 명시적 Intent 이고 외부에 넘기는 PendingIntent 가 변경 불가이며 받은 Intent 의 대상을 검사하면 양호, 다른 앱과 Intent 를 주고받는 기능이 없으면 해당없음.
     checks:
       - name: source.grep
         params:
+          support_only: true
           mode: match_is_review
+          app_code_only: true
           fail_summary: Intent·PendingIntent 처리 코드 발견 → 명시적 Intent 사용, FLAG_IMMUTABLE 지정, 수신 Intent 검증 여부 수동 확인
           pass_summary: 암시적 Intent·PendingIntent·Intent 리다이렉션 패턴 없음 → 소스 범위(jadx 출력) 확인
           patterns:
-            - {regex: 'PendingIntent\.(getActivity|getActivities|getService|getForegroundService|getBroadcast)\(', desc: PendingIntent 생성}
+            - {regex: 'PendingIntent(Compat)?\.(getActivity|getActivities|getService|getForegroundService|getBroadcast)\(|\.getPendingIntent\(|\.createPendingIntent\(', desc: PendingIntent 생성}
             - {regex: 'FLAG_MUTABLE', desc: FLAG_MUTABLE 지정 PendingIntent}
-            - {regex: '\(Intent\)\s*[\w.()]+\.getParcelableExtra\(|getParcelableExtra\([^)]*Intent::class\.java\)|getParcelableExtra<Intent>\(|getParcelable\([^)]*Intent::class\.java\)', desc: Intent 를 extra 로 수신 (Intent 리다이렉션 위험)}
+            - {regex: '\(Intent\)\s*(?:(?!\(Intent\))[\w.()])+\.getParcelableExtra\(|getParcelable(?:Extra)?\((?:[^)g]|g(?!etParcelable(?:Extra)?\())*Intent::class\.java\)|getParcelableExtra<Intent>\(', desc: Intent 를 extra 로 수신 (Intent 리다이렉션 위험)}
             - {regex: 'Intent\.parseUri\(|\.parseUri\(', desc: URI 문자열의 Intent 변환 (parseUri)}
-            - {regex: 'sendBroadcast\(\s*[^,()]+\s*\)|sendStickyBroadcast\(|sendStickyOrderedBroadcast\(', desc: 수신자 권한 없는 브로드캐스트 전송}
+            - {regex: 'send(Ordered)?Broadcast\(\s*(?!\s)[^,()]+,\s*null\b|sendStickyBroadcast\(|sendStickyOrderedBroadcast\(|(?:^|[ \t;{}()>:=])sendBroadcast\((?!\s*(?:(?:@\w+|final)\s+){0,3}[\w.]+\s+\w+\s*\)|\s*\w+\s*:)\s*[^,()\s][^,()]*\)|(?:\b(?:this(?:\$\d{1,3}|@\w{1,60})?|super)|ontext\w{0,40}(?:\(\))?|ctivity\w{0,40}(?:\(\))?)[?!]{0,2}\.sendBroadcast\((?!\s*(?:(?:@\w+|final)\s+){0,3}[\w.]+\s+\w+\s*\)|\s*\w+\s*:)\s*[^,()\s][^,()]*\)', desc: 수신자 권한 없는 브로드캐스트 전송}
+            # LocalBroadcastManager 로 드러나는 전송은 앱 안에만 전달되므로 세지 않고 usage_patterns 에서 알린다
+            - regex: '(?:^(?![ \t]*[?!]{0,2}\.)|(?<=[;{}]))(?=[^;{}\ns]*(?:(?:s(?!endBroadcast\()|\n[ \t]*(?=[?!]{0,2}\.))[^;{}\ns]*)*sendBroadcast\()(?:(?![lL]ocalBroadcast|[bB]roadcastManager|\b(?:lbm|LBM)\b)(?:[^;{}\n]|\n[ \t]*(?=[?!]{0,2}\.))){0,2000}?\.\s*sendBroadcast\(\s*[^,()\s][^,()]*\)'
+              multiline: true
+              exts: ['.java', '.kt']
+              desc: 다른 객체를 통한 브로드캐스트 전송 (수신자 권한 없음, 로컬 전송 객체인지 확인)
             - {regex: 'new\s+Intent\(\s*"[\w.]+"\s*\)|=\s*Intent\(\s*"[\w.]+"\s*\)', desc: 액션 문자열 기반 암시적 Intent 생성}
+          usage_patterns:
+            - {regex: '\bIntent\??\s+\w+\s*=\s*(?!\s)[\w.()? ]*\bgetParcelable(?:Extra)?\s*\(|:\s*Intent\??\s*=\s*(?!\s)[\w.()? ]*\bgetParcelable(?:Extra)?\s*\(|\bgetParcelable(?:Extra)?\s*(?:<\s*Intent\s*>\s*\(|\([^;{}]{0,400}?\bIntent(?:\.class|::class\.java)\s*\)|\([^;{}\n]{0,400}?\)\s*as\??\s+Intent\b)|\b(?:startActivity\w*|start(?:Foreground)?Service|bindService|sendBroadcast|setResult)\s*\((?:[ \t]*\n)?[^;\n]{0,600}?\bgetParcelable', desc: 외부 입력에서 꺼낸 Intent}
+            - regex: '\b(?:startActivit(?:y|ies)\w*|start(?:Foreground)?Service|bindService|send(?:Ordered)?Broadcast|setResult)\s*\((?:[^;(){}\n]{0,120},)?\s*(?:this\s*\.\s*)?getIntent\s*\(\s*\)\s*[,)]'
+              exts: ['.java', '.kt']
+              desc: 화면이 받은 Intent 의 재전송 (Intent 리다이렉션 위험)
+            - regex: '\b(\w{1,60})\s*=\s*(?:this\s*\.\s*)?getIntent\s*\(\s*\)(?!\s*\.)(?:(?!=\s*(?:this\s*\.\s*)?getIntent\b|\b\1\s*=(?!=)|\bIntent\s+\1\b)[\s\S]){0,1200}?\b(?P<use>(?:startActivit(?:y|ies)\w*|start(?:Foreground)?Service|bindService|send(?:Ordered)?Broadcast)\s*\(\s*\1\s*[,)])'
+              exts: ['.java', '.kt']
+              desc: 화면이 받은 Intent 의 재전송 (Intent 리다이렉션 위험)
+            - regex: '\b(?:startActivit(?:y|ies)\w*|start(?:Foreground)?Service|bindService|send(?:Ordered)?Broadcast)\s*\(\s*(?:this\s*\.\s*)?intent\s*[,)]'
+              safe:
+                - '(?:\b(?:val|var)\s+intent\b|\(\s*intent\s+in\b|\bintent\s*(?::\s*Intent\??\s*)?->|\bfun\s+(?:<[^<>\n]{1,60}>\s*)?(?:[\w.?]{1,60}\.)?(?!on[A-Z])\w{1,60}\s*\([^()]{0,300}?\bintent\s*:)(?:(?!\n[ \t]*(?:\w+[ \t]+){0,4}fun\b|\b(?:val|var)\s+intent\b|\bintent\s*(?::|->|in\b))[\s\S]){0,4000}'
+              exts: ['.kt']
+              desc: 화면이 받은 Intent 의 재전송 (Intent 리다이렉션 위험)
+            - regex: '::\s*(?:startActivit(?:y|ies)\w*|start(?:Foreground)?Service|bindService|send\w{0,20}Broadcast\w{0,20}|setResult)\b'
+              exts: ['.java', '.kt']
+              desc: 메서드 참조로 넘긴 Intent 전송 (넘어가는 Intent 의 대상과 수신 권한 확인)
+            - {regex: '\bget(?:Leanback)?LaunchIntentForPackage\b', desc: 패키지 이름으로 얻은 실행 Intent (대상 패키지 확인)}
+            - {regex: '\bcreateChooser\s*\(|::\s*createChooser\b', desc: 앱 선택 화면으로 넘기는 Intent (담은 내용과 받는 앱 확인)}
+            - regex: '(?<!\bfun )(?<!\bvoid )\bsend(?:Ordered)?Broadcast(?:Sync)?\s*\('
+              safe:
+                - '\bsend(?:Ordered)?Broadcast\s*\((?:[^;{}(),]|\((?:[^()]|\([^()]*\))*\)){1,300},\s*(?:"[^"\n]+"|(?:\w{1,60}\.){0,6}[A-Z][A-Z0-9_]+)\s*[,)]'
+              exts: ['.java', '.kt']
+              desc: 수신자 권한이 확인되지 않는 브로드캐스트 전송 (LocalBroadcastManager 는 앱 안에만 전달)
+            - {regex: '\bIntent\s*\(\s*(?!\s|(?:android\.\w+\.)?(?:Intent|Settings|MediaStore)\.)(?:\w+\.)*[A-Z][A-Z0-9_]*\s*[,)]', desc: 앱 정의 액션 상수로 만든 암시적 Intent}
+            - regex: '\bIntent\s*\(|\bIntent\s*::\s*new\b'
+              safe:
+                - '\bIntent\s*\(\s*(?:[^;{}()]|\([^()]*\)){1,200}?,\s*(?:\(\s*Class[^()]*\)\s*)?[\w.$]+(?:\.class|::class\.java)\s*\)'
+                - '\bIntent\s*\(\s*(?:android\.provider\.)?Settings\s*\.\s*ACTION_\w+\s*\)'
+                - '\bIntent\s*\(\s*(?:Intent\s*\.\s*ACTION_VIEW|"android\.intent\.action\.VIEW")\s*,\s*(?:android\.net\.)?Uri\s*\.\s*parse\s*\(\s*"(?:https|market|tel|mailto):[^"$]*"\s*\)\s*\)'
+                - '\bIntent\s*\(\s*\)\s*\.\s*setClass\s*\([^;{}]{1,200}?(?:\.class|::class\.java)\s*\)'
+                - '\b(\w+)\s*=\s*(?P<use>(?:new\s+)?Intent\s*\(\s*\))\s*(?:;\s*)?\1\s*\.\s*setClass\s*\([^;{}]{1,200}?(?:\.class|::class\.java)\s*\)'
+              desc: 수신 컴포넌트를 지정한 형태로 확인되지 않는 Intent 생성
+            - {regex: '\bPendingIntent(?:Compat)?\s*\.\s*get(?:Activity|Activities|(?:Foreground)?Service|Broadcast)\b', desc: 줄을 나누거나 정적으로 가져온 PendingIntent 생성}
+            - regex: '\(\s*(?:android\.content\.)?Intent\s*\)\s*(?!null\b)[\w(]|\bas\??\s+(?:android\.content\.)?Intent\b'
+              desc: 다른 객체에서 꺼내 Intent 로 변환한 값 (출처 확인)
+            - regex: '^(?![ \t]*import\s)[^\n]{0,2000}?(?P<use>\bActivityResultContracts\s*[.$]\s*(?!RequestPermission\b|RequestMultiplePermissions\b|StartActivityForResult\b)[A-Z]\w+|\b(?:registerForActivityResult|rememberLauncherForActivityResult)\s*\(\s*(?!\s|(?:contract\s*=\s*)?(?:new\s+)?(?:\w{1,60}\s*[.$]\s*){0,5}(?:RequestPermission|RequestMultiplePermissions|StartActivityForResult)\b)|\bShareCompat\b|\bCustomTabsIntent\b|\bbuildMediaButtonPendingIntent\s*\(|\bcreateCancelPendingIntent\s*\()'
+              exts: ['.java', '.kt']
+              desc: 라이브러리가 대신 만드는 암시적 Intent·PendingIntent (수신 앱과 반환 URI 처리 확인)
+            - regex: '\bnew\s+(?:TakePicture(?:Preview)?|CaptureVideo|TakeVideo|GetContent|GetMultipleContents|OpenDocument(?:Tree)?|OpenMultipleDocuments|CreateDocument|PickContact|PickVisualMedia|PickMultipleVisualMedia)\s*\('
+              requires: '\bActivityResultContracts\b'
+              exts: ['.java']
+              desc: 라이브러리가 대신 만드는 암시적 Intent·PendingIntent (수신 앱과 반환 URI 처리 확인)
       - name: hook.observe
         interval: 30
         timeout: 30
         params:
           scripts: [implicit_intents_android]
           review_tags: [implicit, mutable-pi, sensitive-extra, no-permission]
+          # targetSdk 31 미만이면 플래그 없는 PendingIntent 는 변경 가능하다: targetSdk 를 읽지 못한 호출은 근거 없이 제외하지 않는다
+          patterns:
+            - {regex: 'no-mutability-flag\(targetSdk=(?![1-9])', desc: 변경 가능 여부 미확인 PendingIntent (targetSdk 미확인)}
+          pattern_status: review
+          other_status: ignore
           absent_status: pass
-          summary_review: "암시적 Intent 전송 {k}건(민감 추정 extra·수신 권한 없음 포함), FLAG_MUTABLE PendingIntent 포함 → 내부 통신 여부·가로채기 가능성 수동 확인"
+          summary_review: "암시적 Intent·민감 추정 extra 또는 변경 불가가 확인되지 않은 PendingIntent 관측 {k}건({apis}; {tags}) → 내부 통신 여부·가로채기 가능성 수동 확인"
           absent_summary: "암시적 Intent·mutable PendingIntent 미관측(세션 {s}초) → 수행한 기능 범위에서 가로채기 가능한 IPC 미확인, 공유·외부 앱 연동 기능 수행 후 재평가"
     refs: [https://mas.owasp.org/MASWE/MASVS-PLATFORM/MASWE-0032/]
 
@@ -336,6 +487,7 @@ items:
     platform: [android, ios]
     severity: high
     method: hybrid
+    manual_list: true
     tags: [webview, javascript-bridge, android-webview, ios-webview]
     description: >
       WebView 에 로드되는 웹 콘텐츠가 addJavascriptInterface, WebMessageListener(Android) 또는 WKScriptMessageHandler,
@@ -345,25 +497,50 @@ items:
       콘텐츠의 출처(origin) 제한. 네이티브 브리지 테스트(MASTG-TEST-0334, MASTG-TEST-0376, MASTG-TEST-0377, MASTG-TEST-0379)는
       공식 인덱스상 MASWE-0034 소속이므로 MASWE-0034 를 교차 참조로 함께 기재(MASWE-0033 자체의 MASTG v2 테스트는 없음).
     howto: |
-      [Android] MASTG-TEST-0334: jadx 소스에서 addJavascriptInterface(obj, "name") 호출과 @JavascriptInterface 메서드를 목록화하고 각 메서드가 파일·저장소·네트워크·인증 정보에 접근하는지 확인. 브리지가 등록된 WebView 가 로드하는 URL 의 출처(앱 자산 전용인지, 원격 HTTPS 도메인 화이트리스트가 있는지) 와 WebViewCompat.addWebMessageListener 의 allowedOriginRules 확인. 동적: 프록시 응답 변조로 HTML 에 `<script>name.method()</script>` 를 주입하거나 `adb shell am start -a android.intent.action.VIEW -d <url>` 로 딥링크 경유 외부 페이지를 로드해 브리지 호출을 실증. 런타임 브리지 등록(이름·노출 메서드·핸들러 클래스)은 hook.observe(webview_bridge_android) 증적으로 수집.
+      [Android] MASTG-TEST-0334: jadx 소스에서 addJavascriptInterface(obj, "name") 호출과 @JavascriptInterface 메서드를 목록화하고 각 메서드가 파일·저장소·네트워크·인증 정보에 접근하는지 확인. 브리지가 등록된 WebView 가 로드하는 URL 의 출처(앱 자산 전용인지, 원격 HTTPS 도메인 화이트리스트가 있는지) 와 WebViewCompat.addWebMessageListener 의 allowedOriginRules 확인. 앱이 페이지에 넣는 스크립트가 페이지 스크립트와 분리된 실행 공간(androidx.webkit 의 JavaScriptExecutionWorld)에서 도는지도 확인. 동적: 프록시 응답 변조로 HTML 에 `<script>name.method()</script>` 를 주입하거나 `adb shell am start -a android.intent.action.VIEW -d <url>` 로 딥링크 경유 외부 페이지를 로드해 브리지 호출을 실증. 런타임 브리지 등록(이름·노출 메서드·핸들러 클래스)은 hook.observe(webview_bridge_android) 증적으로 수집.
       [iOS] MASTG-TEST-0376/MASTG-TEST-0377/MASTG-TEST-0379: 바이너리 문자열·소스에서 WKUserContentController.add(_:name:), WKScriptMessageHandler 의 userContentController(_:didReceive:) 구현과 메시지 처리 분기, evaluateJavaScript 로 응답을 되돌릴 때 입력 이스케이프 여부, WKContentWorld(.defaultClient 가 아닌 전용 world) 분리 여부 확인. UIWebView 의 JSContext/JSExport 브리지는 전체 네이티브 객체 노출로 취약 판단. 동적: Safari Web Inspector(개발자 빌드) 또는 프록시 응답 변조로 `window.webkit.messageHandlers.<name>.postMessage({...})` 호출 실증. 핸들러 이름·Content World·사용자 스크립트 주입은 hook.observe(webview_bridge_ios) 증적으로 수집.
-      [자동] hook.observe(webview_bridge_android, webview_bridge_ios) 가 addJavascriptInterface·addWebMessageListener·addScriptMessageHandler:name:·WKUserScript·레거시 evaluateJavaScript 등록을 30초 주기로 집계해 브리지 등록(bridge, message-listener, page-world, user-script)은 확인필요, 세션 120초 이상 미관측은 양호(브리지 미사용 추정)로 1차 판정. 잔여 수동 단계: 노출 메서드의 기능과 로드 콘텐츠 출처 제한 판정, 스크립트 주입 실증.
+      [자동] hook.observe(webview_bridge_android, webview_bridge_ios) 가 addJavascriptInterface·addWebMessageListener·addScriptMessageHandler:name:·WKUserScript·레거시 evaluateJavaScript 등록을 30초 주기로 집계해 브리지 등록(bridge, message-listener, page-world, user-script)은 확인필요(페이지에 넣는 스크립트에 비밀값으로 보이는 값이 있으면 사유를 증적에 표시), 세션 120초 이상 미관측은 보조 근거(단독으로는 확인필요)로 1차 판정. 잔여 수동 단계: 노출 메서드의 기능과 로드 콘텐츠 출처 제한 판정, 스크립트 주입 실증.
+      [자동] source.grep 은 브리지 등록(smali 포함)과 URL·프롬프트 가로채기 콜백(커스텀 스킴 방식 네이티브 호출 가능성), 값이 false 로 확인되지 않는 setJavaScriptEnabled(라이브러리 코드와 메서드 참조 포함), 활성화 호출이 보이지 않아도 JavaScript 사용을 드러내는 evaluateJavascript·"javascript:" URL, Cordova 프레임워크의 브리지를 확인필요로 보고.
+      [판정] 허용 목록 밖의 페이지(외부 링크, 변조한 응답, 페이지 안의 iframe)가 브리지를 불러 민감한 값을 받거나 저장·결제 등 앱의 상태를 바꿀 수 있으면 취약. 허용한 출처의 호출만 처리하거나 노출된 메서드가 민감한 값과 기능을 다루지 않으면 양호, 앱에 브리지가 없으면 해당없음.
     checks:
       - name: source.grep
         params:
+          support_only: true
           mode: match_is_review
+          smali_patterns: true
           fail_summary: WebView 네이티브 브리지 코드 발견 → 노출 메서드 기능과 로드 콘텐츠 출처 제한 수동 확인
           pass_summary: JavaScript 브리지 등록 패턴 없음 → WebView 사용 자체는 PLATFORM-10 에서 확인
           patterns:
             - {regex: 'addJavascriptInterface\(', desc: addJavascriptInterface 브리지}
             - {regex: '@JavascriptInterface', desc: JavascriptInterface 메서드}
             - {regex: 'addWebMessageListener\(|WebMessagePort|postWebMessage\(|createWebMessageChannel\(', desc: WebMessage 리스너/포트}
-            - {regex: 'setJavaScriptEnabled\(\s*true\s*\)|javaScriptEnabled\s*=\s*true', desc: JavaScript 활성화}
             - {regex: 'WKScriptMessageHandler|addScriptMessageHandler|userContentController\.add\(|WKUserScript\(|evaluateJavaScript\(|callAsyncJavaScript\(', desc: WKWebView 네이티브 브리지 (userContentController/evaluateJavaScript)}
             - {regex: 'JSContext|JSExport|javaScriptContext', desc: UIWebView JSContext 브리지}
+          usage_patterns:
+            - regex: '\bclass\s{1,10}Cordova(?:Activity|Bridge|WebViewImpl)\b|\bextends\s{1,10}(?:org\.apache\.cordova\.)?Cordova(?:Activity|Plugin)\b|:\s{0,10}(?:org\.apache\.cordova\.)?Cordova(?:Activity|Plugin)\s{0,5}\(|^\.super\s{1,5}Lorg/apache/cordova/Cordova(?:Activity|Plugin);'
+              library: true
+              desc: Cordova 프레임워크의 네이티브 브리지 (플러그인이 노출하는 기능과 allow-navigation 확인)
+            - regex: '\bonJs(?:Prompt|Alert|Confirm|BeforeUnload)\s*\(|\bonConsoleMessage\s*\(|\bshould(?:OverrideUrlLoading|InterceptRequest)\s*\(|\bWKURLSchemeHandler\b|\bsetURLSchemeHandler\b|\brunJavaScript(?:TextInput|Alert|Confirm)Panel|\bdecidePolicyFor'
+              desc: URL·대화상자·콘솔 가로채기 콜백 (네이티브 호출 통로 여부 확인)
+            - regex: '\bsetJavaScriptEnabled\s*\(\s*(?!\s|false\b)|\bjavaScriptEnabled\s*=\s*(?!\s|=|false\b)|::\s*(?:setJ|j)avaScriptEnabled\b|"setJavaScriptEnabled"'
+              library: true
+              desc: 값이 false 로 확인되지 않는 JavaScript 활성화
+            - regex: '\bevaluateJavascript\s*\(|::\s*evaluateJavascript\b'
+              exts: ['.java', '.kt', '.smali']
+              desc: 앱이 페이지에서 실행하는 JavaScript (evaluateJavascript, 활성화 위치와 넣는 값 확인)
+            - regex: '"javascript:'
+              flags: i
+              safe:
+                - '\b(?:startsWith|endsWith|equals(?:IgnoreCase)?|areEqual|contains|(?:lastI|i)ndexOf|removePrefix|substringAfter)\s*\((?:[^;(){}"\n]{0,80},)?\s*(?P<use>"javascript:)'
+                - '[=!]=\s*(?P<use>"javascript:)'
+                - '"javascript:"\s*\.\s*(?:equals(?:IgnoreCase)?|contentEquals)\s*\('
+              exts: ['.java', '.kt', '.smali']
+              desc: 앱이 페이지에서 실행하는 JavaScript ("javascript:" URL, 활성화 위치와 넣는 값 확인)
       - name: ios.binary_strings
         params:
+          support_only: true
           mode: match_is_review
+          linked_frameworks: [WebKit, _WebKit_SwiftUI, JavaScriptCore]
           fail_summary: 실행파일에 WKWebView 브리지 심볼 존재 → 핸들러 이름·처리 기능·Content World 분리 수동 확인
           pass_summary: WKWebView 브리지 심볼 없음 → WebView 사용 여부는 PLATFORM-10 에서 확인
           patterns:
@@ -371,6 +548,10 @@ items:
             - {regex: 'evaluateJavaScript:completionHandler:|evaluateJavaScript:inFrame:inContentWorld:|callAsyncJavaScript', desc: evaluateJavaScript 호출}
             - {regex: 'WKUserScript|WKContentWorld', desc: 사용자 스크립트 주입·Content World}
             - {regex: 'JSExport|documentView\.webView\.mainFrame\.javaScriptContext', desc: UIWebView JSContext 브리지}
+            - regex: 'WKURLSchemeHandler|setURLSchemeHandler:|startURLSchemeTask:|decidePolicyForNavigationAction|runJavaScript(?:TextInput|Alert|Confirm)PanelWith'
+              desc: URL·프롬프트 가로채기 방식의 브리지
+            - regex: '\$s(?:15_WebKit_SwiftUI|6WebKit)'
+              desc: SwiftUI WebView·WebPage 참조
       - name: hook.observe
         interval: 30
         timeout: 30
@@ -378,8 +559,8 @@ items:
           scripts: [webview_bridge_android, webview_bridge_ios]
           review_tags: [bridge, message-listener, page-world, user-script]
           absent_status: pass
-          summary_review: "JavaScript 브리지 등록 {k}건(이름·노출 메서드·핸들러 클래스; 레거시 evaluateJavaScript 포함) → 메서드 기능과 로드 콘텐츠 출처 제한 수동 확인"
-          absent_summary: "JavaScript 브리지 등록 미관측(세션 {s}초) → 브리지 미사용 추정"
+          summary_review: "JavaScript 브리지·스크립트 실행 관련 호출 {k}건({apis}; {tags}) → 노출 메서드 기능과 로드 콘텐츠 출처 제한 수동 확인"
+          absent_summary: "JavaScript 브리지 등록 미관측(세션 {s}초) → 수행한 기능 범위에서 브리지 등록 미확인, WebView 화면 수행 후 재평가"
     refs: [https://mas.owasp.org/MASWE/MASVS-PLATFORM/MASWE-0033/, https://mas.owasp.org/MASWE/MASVS-PLATFORM/MASWE-0034/]
 
   - id: PLATFORM-09
@@ -402,29 +583,83 @@ items:
       file:// 로 앱 샌드박스의 쿠키·토큰·데이터베이스를 읽어 외부로 전송할 수 있고, WebView DOM 에 기록된 민감 데이터가 함께 노출됨.
       점검 범위는 WebSettings/WKWebViewConfiguration 설정, 로컬 파일 로드 범위, 로드 콘텐츠의 출처.
     howto: |
-      [Android] MASTG-TEST-0250/MASTG-TEST-0252: jadx 소스에서 WebSettings 의 setAllowFileAccess(true), setAllowFileAccessFromFileURLs(true), setAllowUniversalAccessFromFileURLs(true), setAllowContentAccess(true) 호출을 찾고(targetSdk 29 이하는 allowFileAccess 기본 true), 동일 WebView 가 원격 URL·딥링크 URL·loadData 로 외부 콘텐츠를 로드하는지 확인. 로컬 자산은 WebViewAssetLoader(https://appassets.androidplatform.net) 사용이 권장. MASTG-TEST-0251/MASTG-TEST-0253: WebSettings setter 의 런타임 값과 file://·content:// 로드 조합은 hook.observe(webview_settings_android) 증적으로 확인하고, 프록시 응답 변조 또는 file:///data/data/<pkg>/ 경로를 담은 HTML 을 로드해 `fetch("file:///data/data/<pkg>/shared_prefs/x.xml")` 결과가 외부로 전송되는지 실증.
-      [iOS] MASTG-TEST-0333/MASTG-TEST-0335/MASTG-TEST-0336: 소스·바이너리에서 loadFileURL(_:allowingReadAccessTo:) 의 허용 디렉터리가 특정 파일·하위 폴더가 아닌 Documents 또는 번들 루트 전체인지, WKPreferences/WKWebViewConfiguration 에 setValue(true, forKey: "allowFileAccessFromFileURLs") 또는 "allowUniversalAccessFromFileURLs" 지정 여부 확인. `-[WKPreferences setValue:forKey:]` 와 `-[WKWebView loadFileURL:allowingReadAccessToURL:]` 의 런타임 값은 hook.observe(webview_file_access_ios) 증적으로 확인. MASTG-TEST-0378/MASTG-TEST-0380: WebView 에 로드되는 HTML 의 password 입력 필드와 evaluateJavaScript 로 DOM 에 토큰·개인정보를 기록하는 코드를 확인해 WebView 캐시·스크립트 접근을 통한 노출 여부 판단.
-      [자동] hook.observe(webview_settings_android, webview_cleanup_android, webview_file_access_ios) 가 WebSettings 설정 조합(JavaScript 활성 + 파일/콘텐츠 접근, file 출처 격리 해제 후 file:// 로드), DOM Storage/캐시 활성 후 정리 미호출, loadFileURL 의 readAccessURL 범위를 30초 주기로 집계해 MASTG-TEST-0251/0253 조합(file-access-combo, content-access-combo)·file 출처 완화(file-url-relaxed, universal-relaxed)는 취약, 저장소 활성·정리 누락·광범위 readAccessURL·로컬 로드(storage-on, no-cleanup-at-destroy, broad-read-access, file-load, content-load)는 확인필요로 1차 판정. 잔여 수동 단계: app_webview/ 잔존 데이터 추출(adb), 로드 콘텐츠 출처 판정, minSdk 기준 기본값 확인.
+      [Android] MASTG-TEST-0250/MASTG-TEST-0252: jadx 소스에서 WebSettings 의 setAllowFileAccess(true), setAllowFileAccessFromFileURLs(true), setAllowUniversalAccessFromFileURLs(true), setAllowContentAccess(true) 호출을 찾고(targetSdk 29 이하는 allowFileAccess 기본 true), 동일 WebView 가 원격 URL·딥링크 URL·loadData 로 외부 콘텐츠를 로드하는지 확인. setAllowFileAccess(true) 만으로는 취약이 아니며, JavaScript 를 켜고 이름이 FromFileURLs 로 끝나는 설정까지 허용한 조합을 취약으로 판단. 로컬 자산은 WebViewAssetLoader(https://appassets.androidplatform.net) 사용이 권장. shouldInterceptRequest 가 WebResourceResponse 로 파일 내용을 직접 돌려주면 요청 경로가 파일 열기까지 이어지는지 추적하고, `../` 와 인코딩한 경로(`..%2F`, `%2e%2e/`)로 허용 폴더 밖의 파일이 열리는지 확인. MASTG-TEST-0251/MASTG-TEST-0253: WebSettings setter 의 런타임 값과 file://·content:// 로드 조합은 hook.observe(webview_settings_android) 증적으로 확인하고, 프록시 응답 변조 또는 file:///data/data/<pkg>/ 경로를 담은 HTML 을 로드해 `fetch("file:///data/data/<pkg>/shared_prefs/x.xml")` 결과가 외부로 전송되는지 실증.
+      [iOS] MASTG-TEST-0333/MASTG-TEST-0335/MASTG-TEST-0336: 소스·바이너리에서 loadFileURL(_:allowingReadAccessTo:) 의 허용 디렉터리가 특정 파일·하위 폴더가 아닌 Documents 또는 번들 루트 전체인지, WKPreferences/WKWebViewConfiguration 에 setValue(true, forKey: "allowFileAccessFromFileURLs") 또는 "allowUniversalAccessFromFileURLs" 지정 여부 확인. `-[WKPreferences setValue:forKey:]` 와 `-[WKWebView loadFileURL:allowingReadAccessToURL:]` 의 런타임 값은 hook.observe(webview_file_access_ios) 증적으로 확인. MASTG-TEST-0378/MASTG-TEST-0380: WebView 에 로드되는 HTML 의 password 입력 필드와 evaluateJavaScript 로 DOM 에 토큰·개인정보를 기록하는 코드를 확인해 WebView 캐시·스크립트 접근을 통한 노출 여부 판단. WKURLSchemeHandler 를 구현한 앱은 webView(_:start:) 에서 요청 경로가 파일 열기까지 이어지는지 추적하고 `../` 와 인코딩한 경로로 허용 폴더 밖의 파일이 열리는지 확인.
+      [자동] hook.observe(webview_settings_android, webview_cleanup_android, webview_file_access_ios) 는 WebView 설정 조합, DOM Storage·캐시 정리 여부, loadFileURL 의 readAccessURL 범위를 30초 주기로 집계(MASTG-TEST-0251/0253). JavaScript 와 함께 file 출처 격리를 해제한 설정(file-access-combo), 그 상태로 content:// 를 연 경우(content-access-combo), iOS 의 file 출처 완화(file-url-relaxed, universal-relaxed)는 취약. 저장소 활성·정리 누락·광범위 readAccessURL·격리 해제 없는 로컬 로드(storage-on, no-cleanup-at-destroy, broad-read-access, file-load, content-load)는 확인필요. 잔여 수동 단계: app_webview/ 잔존 데이터 추출(adb), 로드 콘텐츠 출처 판정, minSdk 기준 기본값 확인.
+      [자동] source.grep 은 앱 코드에서 file 출처 격리를 해제한 설정(FromFileURLs 계열의 리터럴 true)만 취약으로 보고. JavaScript 를 켜는 코드가 보이지 않아도 취약이지만, 같은 메서드에서 JavaScript 를 껐거나 디버그 빌드에서만 실행되면 확인필요. setAllowFileAccess(true), 라이브러리 코드의 설정, 변수로 전달된 값, loadFileURL 호출, setAllowContentAccess 허용, 앱 리소스 밖의 file:// 경로 로드는 확인필요. 주소가 코드에 고정되지 않은 loadUrl 도 파일 접근과 content 접근을 모두 끄지 않았으면 확인필요. targetSdk 29 이하에서 setAllowFileAccess(false) 가 보이지 않는 WebView, 파일을 읽는 코드와 함께 있는 shouldInterceptRequest 와 WKURLSchemeHandler 구현도 확인필요.
+      [판정] 외부 페이지나 조작한 로컬 페이지가 앱의 파일을 읽을 수 있으면 취약. 도구는 이 항목을 양호로 정하지 않음. 앱의 모든 WebView 에서 file 출처 격리가 유지되고, 로컬 파일을 여는 화면이 앱에 든 파일만 불러오면 양호. WebView 를 쓰지 않는 앱이면 해당없음.
     checks:
       - name: source.grep
         params:
           mode: match_is_fail
-          fail_summary: WebView 로컬 리소스 접근 허용 설정 → 신뢰되지 않은 콘텐츠 로드 시 샌드박스 파일 유출 가능 (로드 출처 확인 후 확정)
+          support_only: true
+          fail_summary: WebView 의 file 출처 제한 해제 설정 → 로컬 페이지의 스크립트가 앱 내부 파일을 읽어 유출 가능
+          harmless: [debug_build, script_off]
           pass_summary: WebView 파일 접근 허용 설정 없음 → 기본 활성인 content:// 접근(setAllowContentAccess)·targetSdk 29 이하의 allowFileAccess 기본값·loadFileURL 범위는 수동 확인 (MASTG-TEST-0250)
           patterns:
-            - {regex: 'setAllowFileAccess\(\s*true\s*\)|allowFileAccess\s*=\s*true', desc: setAllowFileAccess(true)}
             - {regex: 'setAllowFileAccessFromFileURLs\(\s*true\s*\)|allowFileAccessFromFileURLs\s*=\s*true', desc: file URL 간 접근 허용}
             - {regex: 'setAllowUniversalAccessFromFileURLs\(\s*true\s*\)|allowUniversalAccessFromFileURLs\s*=\s*true', desc: file 출처의 전체 출처 접근 허용}
-            - {regex: 'forKey:\s*@?"allow(Universal|File)AccessFromFileURLs"', desc: WKWebView file 출처 접근 완화 설정}
+            - {regex: '(?<!false, )(?<!NO )(?<!NO\) )forKey:\s*@?"allow(Universal|File)AccessFromFileURLs"', desc: WKWebView file 출처 접근 완화 설정}
+          # 파일 접근만 허용한 설정은 file 출처 제한이 살아 있어 취약의 근거가 아니다 (MASTG-TEST-0252). 라이브러리 코드의 설정은 앱이 쓰는지 알 수 없다
+          review_summary: WebView 파일 접근 허용, 라이브러리 코드의 file 출처 제한 해제 또는 웹 요청에 앱이 직접 응답하는 코드 존재 → JavaScript 사용 여부, file:// 로 여는 페이지, 요청 경로로 허용 폴더 밖 파일이 열리는지 확인
+          review_patterns:
+            - {regex: 'setAllowFileAccess\(\s*true\s*\)|allowFileAccess\s*=\s*true', library: true, desc: setAllowFileAccess(true)}
+            - {regex: 'setAllowFileAccessFromFileURLs\(\s*true\s*\)|allowFileAccessFromFileURLs\s*=\s*true', library: true, desc: file URL 간 접근 허용}
+            - {regex: 'setAllowUniversalAccessFromFileURLs\(\s*true\s*\)|allowUniversalAccessFromFileURLs\s*=\s*true', library: true, desc: file 출처의 전체 출처 접근 허용}
+            - {regex: '(?<!false, )(?<!NO )(?<!NO\) )forKey:\s*@?"allow(Universal|File)AccessFromFileURLs"', library: true, desc: WKWebView file 출처 접근 완화 설정}
+            - regex: '(?<![\w$.])shouldInterceptRequest\s*\('
+              requires: '\bFileInputStream\s*(?:\(|;-><init>)|\bopenFile(?:Input|Descriptor)\s*\(|\bnewInputStream\s*\(|\bRandomAccessFile\s*\(|\A(?=[\s\S]*?\bFile\s*\()[\s\S]*?\.\s*(?:inputStream|readBytes|readText)\s*\(\s*\)'
+              exts: [.java, .kt, .smali]
+              desc: 웹 요청에 앱 파일을 돌려주는 shouldInterceptRequest (요청 경로의 ../ 처리 확인)
+            - regex: '\bWKURLSchemeHandler\b|\bsetURLSchemeHandler\s*[(:]'
+              exts: [.swift, .m, .mm]
+              desc: 웹 요청에 앱이 직접 응답하는 WKURLSchemeHandler (요청 경로의 ../ 처리 확인)
+          usage_patterns:
+            - regex: '\bsetAllow(?:(?:File|Universal)AccessFromFileURLs\s*\(\s*(?!\s|false\b)|FileAccess\s*\(\s*(?!\s|false\b|true\s*\)))|\ballow(?:(?:File|Universal)AccessFromFileURLs\s*=\s*(?!\s|=|false\b)|FileAccess\s*=\s*(?!\s|=|false\b|true\b))'
+              desc: 값이 false 로 확인되지 않는 WebView 파일 접근 설정
+            - regex: '\bsetAllowContentAccess\s{0,20}\(\s{0,20}(?!\s|false\b)|\ballowContentAccess\s{0,20}=\s{0,20}(?!\s|=|false\b)'
+              desc: 값이 false 로 확인되지 않는 content:// 접근 설정 (setAllowContentAccess)
+            # 여는 주소가 코드에 고정되어 있지 않으면 file://·content:// 주소일 수 있다. 두 접근을 모두 끈 파일은 아니다
+            - regex: '(?<!fun )(?<!void )\b(?:loadUrl|postUrl|rememberWebViewState)\s{0,20}\('
+              safe: '\b(?:loadUrl|postUrl|rememberWebViewState)\s{0,20}\(\s{0,60}(?:url\s{0,5}=\s{0,5})?"(?:https?://|about:|javascript:|data:|file:/{1,3}android_(?:asset|res)/)'
+              requires: '\A(?=[\s\S]*(?i:webview))(?!(?=[\s\S]*(?:\bsetAllowContentAccess\s*\(\s*false\b|\ballowContentAccess\s*=\s*false\b))(?=[\s\S]*(?:\bsetAllowFileAccess\s*\(\s*false\b|\ballowFileAccess\s*=\s*false\b)))'
+              exts: ['.java', '.kt']
+              desc: 고정된 주소로 확인되지 않는 WebView 로드 (기본 허용인 content:// 와 file:// 주소를 여는지 확인)
+            - regex: '\bload(?:Url|DataWithBaseURL)\s{0,20}\(\s{0,60}(?:"file:(?!/{1,3}android_(?:asset|res)/)|[^;\n]{0,160}?\b(?:Uri\s{0,5}\.\s{0,5}fromFile|getExternalStorageDirectory|getExternalFilesDir)\b)'
+              exts: ['.java', '.kt']
+              desc: 앱 리소스 밖의 file:// 경로를 여는 WebView 로드 (경로를 바꿀 수 있는 주체 확인)
+            - regex: '(?<![=!])=\s{0,20}"file:(?!/{1,3}android_(?:asset|res)/)'
+              requires: '\bload(?:Url|DataWithBaseURL)\b'
+              exts: ['.java', '.kt']
+              desc: WebView 를 쓰는 파일의 앱 리소스 밖 file:// 주소 (여는 화면 확인)
+            - regex: '\bload(?:FileURL|FileRequest|SimulatedRequest)\s*[(:]|\bloadHTMLString\s*\((?s:.{0,300}?)\bbaseURL\s*:\s*(?!\s|nil\b)|\bcharacterEncodingName\s*:'
+              desc: 로컬 파일·기준 주소를 지정한 로드의 읽기 허용 범위 (iOS)
+            - regex: '^(?![^\S\n]*import\b)[^\n]*?\b(?P<use>WebView|WebSettings)\b'
+              requires: '\A(?![\s\S]*(?:\bsetAllowFileAccess\s*\(\s*false\b|\ballowFileAccess\s*=\s*false\b))'
+              target_sdk_max: 29
+              desc: '파일 접근이 기본 허용되는 WebView (targetSdk 29 이하, setAllowFileAccess(false) 미확인)'
+            # 타입 이름 없이 변수나 뷰 바인딩으로만 쓰는 파일
+            - regex: '\b\w{0,40}[wW]eb[vV]iew\w{0,10}(?:\(\s{0,5}\)|!!|\?)?\s{0,20}\.\s{0,20}(?:(?:load(?:Url|Data|DataWithBaseURL)|getSettings)\b|settings\b(?=(?s:.){0,300}?\bjavaScriptEnabled\b))|(?<![\w$])(?:getSettings\s{0,20}\(\s{0,20}\)|settings)\s{0,20}\.\s{0,20}(?:setJ|j)avaScriptEnabled\b'
+              requires: '\A(?![\s\S]*(?:\bsetAllowFileAccess\s*\(\s*false\b|\ballowFileAccess\s*=\s*false\b))'
+              target_sdk_max: 29
+              exts: ['.java', '.kt']
+              desc: '파일 접근이 기본 허용되는 WebView (targetSdk 29 이하, setAllowFileAccess(false) 미확인)'
       - name: ios.binary_strings
         params:
           mode: match_is_review
+          support_only: true
+          linked_frameworks: [WebKit, _WebKit_SwiftUI]
           fail_summary: 실행파일에 WebView 파일 접근 관련 문자열 존재 → 허용 범위와 로드 콘텐츠 출처 수동 확인
           pass_summary: WebView 파일 접근 관련 문자열 없음 → WKWebView 미사용 또는 로컬 파일 미로드 추정
           patterns:
             - {regex: 'allowFileAccessFromFileURLs|allowUniversalAccessFromFileURLs', desc: file 출처 접근 완화 키}
             - {regex: 'loadFileURL:allowingReadAccessToURL:|loadHTMLString:baseURL:', desc: 로컬 파일·HTML 로드 API}
             - {regex: '\bfile://', desc: file URL 문자열}
+            - regex: 'loadFileRequest:|loadSimulatedRequest:|loadData:MIMEType:characterEncodingName:baseURL:'
+              desc: 파일·기준 주소를 지정하는 로드 API
+            - {regex: 'WKURLSchemeHandler|setURLSchemeHandler:forURLScheme:', desc: 웹 요청에 앱이 직접 응답하는 처리기}
+            - regex: '\$s(?:15_WebKit_SwiftUI|6WebKit)'
+              desc: SwiftUI WebView·WebPage 참조
       - name: hook.observe
         interval: 30
         timeout: 30
@@ -432,8 +667,8 @@ items:
           scripts: [webview_settings_android, webview_cleanup_android, webview_file_access_ios]
           fail_tags: [file-access-combo, content-access-combo, file-url-relaxed, universal-relaxed]
           review_tags: [storage-on, no-cleanup-at-destroy, broad-read-access, file-load, content-load]
-          summary_fail: "WebView JavaScript 활성 + file 출처 격리 해제 설정(AllowFileAccessFromFileURLs·AllowUniversalAccessFromFileURLs) 또는 파일·콘텐츠 접근 허용 상태의 file://·content:// 로드 {k}건 → 로컬 파일·content:// 리소스 접근·유출 가능"
-          summary_review: "WebView 설정·정리 API 관측 {n}건(DOM Storage/캐시 활성 후 정리 미호출, loadFileURL 광범위 readAccessURL 포함) → app_webview/ 잔존 데이터·로드 콘텍스트 확인"
+          summary_fail: "WebView JavaScript 활성 + file 출처 격리 해제 설정(AllowFileAccessFromFileURLs·AllowUniversalAccessFromFileURLs) {k}건 → 로컬 페이지의 스크립트가 앱 내부 파일·content:// 자료를 읽어 유출 가능"
+          summary_review: "WebView 설정·정리 API 관측 {k}건({apis}; {tags}) → 저장 기능 활성 여부, 정리 호출, 로컬 파일 로드 범위와 잔존 데이터(app_webview/ 등) 확인"
           absent_summary: "WebView 설정 변경 미관측(세션 {s}초) → 기본값 적용 추정 (minSdk 기준 기본값 확인)"
     refs: [https://mas.owasp.org/MASWE/MASVS-PLATFORM/MASWE-0034/]
 
@@ -443,11 +678,12 @@ items:
     masvs: MASVS-PLATFORM-2
     maswe: [MASWE-0035]
     mastg: [MASTG-TEST-0331, MASTG-TEST-0332, MASTG-TEST-0398, MASTG-TEST-0399, MASTG-TEST-0400]
-    mtop10: [M4, M8]
+    mtop10: [M4, M8, M5]
     covers: [AND-06, COMMON-07]
     platform: [android, ios]
     severity: medium
     method: hybrid
+    manual_list: true
     tags: [webview, untrusted-content, android-webview, ios-webview]
     description: >
       WebView 가 딥링크·Intent·서버 응답 등 외부에서 받은 URL, HTML, JavaScript 를 출처 검증 없이 로드하거나 사용자가 개발자 통제
@@ -457,31 +693,48 @@ items:
     howto: |
       [Android] MASTG-TEST-0398/MASTG-TEST-0400: jadx 소스에서 loadUrl(변수), loadData/loadDataWithBaseURL 호출의 입력 출처(딥링크 파라미터, Intent extra, 서버 응답) 를 역추적하고 WebViewClient.shouldOverrideUrlLoading/shouldInterceptRequest 가 스킴·호스트 화이트리스트로 탐색을 제한하는지 확인. 동적: `adb shell am start -a android.intent.action.VIEW -d "<scheme>://...?url=https://attacker.example"` 과 프록시 응답 변조로 외부 페이지·스크립트 로드 실증. WebView.loadUrl 인자와 shouldOverrideUrlLoading 반환값은 hook.observe(webview_urlloading_android) 증적으로 확인. MASTG-TEST-0399: AndroidManifest.xml 의 <meta-data android:name="android.webkit.WebView.EnableSafeBrowsing" android:value="false"> 와 WebSettings.setSafeBrowsingEnabled(false) 호출 여부 확인. setMixedContentMode(MIXED_CONTENT_ALWAYS_ALLOW) 는 NETWORK 항목과 연계.
       [iOS] MASTG-TEST-0331: 바이너리 심볼·소스에서 UIWebView, stringByEvaluatingJavaScriptFromString 사용을 찾아 deprecated API 사용 시 취약 판단(WKWebView 또는 SFSafariViewController 로 대체 필요). MASTG-TEST-0332: load(URLRequest(url:)) 와 loadHTMLString 의 URL·HTML 출처가 URL 스킴·Universal Links·푸시 payload 등 외부 입력인지 확인하고 WKNavigationDelegate 의 decidePolicyFor navigationAction 에서 host 화이트리스트 검사 여부 확인. `-[WKWebView loadRequest:]` 의 런타임 로드 URL 은 hook.observe(webview_file_access_ios) 증적(deeplink-derived 태그는 딥링크 파생 URL)으로 기록하고 `myscheme://...?url=https://attacker.example` 로 외부 페이지 로드 실증.
-      [자동] hook.observe(webview_urlloading_android, webview_file_access_ios) 가 shouldOverrideUrlLoading/shouldInterceptRequest 핸들러의 URL 과 반환값, 핸들러 안의 Uri·URL 검사 호출, WKWebView/UIWebView 로드 URL 의 출처를 30초 주기로 집계해 핸들러의 URL 검사 미관측(unvalidated)·딥링크 유래 URL 로드(deeplink-derived)·UIWebView 로드(uiwebview)는 확인필요, 관측된 핸들러 호출이 전부 Uri·URL 검사를 거치면(validated) 양호로 1차 판정(MASTG-TEST-0398/0400/0332/0331). 판정 근거가 아닌 클라이언트 등록(url-handler 단독)과 출처 정보 없는 loadRequest 는 판정에서 제외(other_status: ignore)하고 근거가 없으면 확인필요. 문자열 비교만으로 검증하는 핸들러는 unvalidated 로 보일 수 있어 코드 확인 필요. 잔여 수동 단계: 검증 로직의 품질(허용 목록·스킴 제한) 코드 확인, SafeBrowsing 설정 확인.
+      [자동] hook.observe(webview_urlloading_android, webview_file_access_ios) 가 shouldOverrideUrlLoading/shouldInterceptRequest 핸들러의 URL 과 반환값, 핸들러 안의 Uri·URL 검사 호출, WKWebView/UIWebView 로드 URL 의 출처를 30초 주기로 집계해 핸들러의 URL 검사 미관측(unvalidated)·딥링크 유래 URL 로드(deeplink-derived)·UIWebView 로드(uiwebview)는 확인필요, 관측된 핸들러 호출이 전부 Uri·URL 검사를 거치면(validated) 보조 근거(단독으로는 확인필요)로 1차 판정(MASTG-TEST-0398/0400/0332/0331). 판정 근거가 아닌 클라이언트 등록(url-handler 단독)과 출처 정보 없는 loadRequest 는 판정에서 제외(other_status: ignore)하고 근거가 없으면 확인필요. 문자열 비교만으로 검증하는 핸들러는 unvalidated 로 보일 수 있어 코드 확인 필요. 잔여 수동 단계: 검증 로직의 품질(허용 목록·스킴 제한) 코드 확인, SafeBrowsing 설정 확인.
+      [판정] 외부에서 넣은 주소(딥링크, Intent, 변조한 응답)의 페이지가 앱 안에 표시되거나 UIWebView 로 웹페이지를 보여 주면 취약. 허용한 https 도메인만 앱 안에 열리고 나머지는 막히거나 외부 브라우저로 넘어가면 양호, 앱에 웹 화면이 없으면 해당없음.
     checks:
       - name: source.grep
         params:
+          support_only: true
           mode: match_is_review
           fail_summary: WebView 콘텐츠 로드·탐색 처리 코드 발견 → URL 출처 검증과 도메인 화이트리스트, SafeBrowsing 설정 수동 확인
           pass_summary: WebView 로드·탐색 처리 패턴 없음 → WebView 미사용 여부 확인
           patterns:
-            - {regex: '\.loadUrl\(\s*[A-Za-z_]', desc: 변수 URL 의 WebView 로드 (출처 검증 확인)}
+            - {regex: '\.(loadUrl|postUrl)\(\s*([A-Za-z_]|\(\s*String\s*\)|"[^"\n]*("\s*\+|\$))', desc: 변수 URL 의 WebView 로드 (출처 검증 확인)}
             - {regex: 'loadData\(|loadDataWithBaseURL\(', desc: 동적 HTML 로드 (XSS 가능성)}
             - {regex: 'shouldOverrideUrlLoading\(|shouldInterceptRequest\(', desc: WebViewClient URL 로딩 핸들러}
             - {regex: 'setSafeBrowsingEnabled\(\s*false\s*\)|safeBrowsingEnabled\s*=\s*false|EnableSafeBrowsing[^>]*"false"', desc: SafeBrowsing 비활성화}
-            - {regex: 'MIXED_CONTENT_ALWAYS_ALLOW', desc: 혼합 콘텐츠(HTTP) 허용}
+            - {regex: 'MIXED_CONTENT_ALWAYS_ALLOW|setMixedContentMode\(\s*0\s*\)|mixedContentMode\s*=\s*0\b', desc: 혼합 콘텐츠(HTTP) 허용}
             - {regex: 'UIWebView\b|stringByEvaluatingJavaScriptFromString', desc: deprecated UIWebView API}
-            - {regex: '\.load\(\s*URLRequest\(url:\s*[A-Za-z_]|loadHTMLString\(|loadRequest:', desc: 변수 URL·HTML 의 WKWebView 로드}
+            - {regex: '\.load\(\s*URLRequest\(url:\s*[A-Za-z_]|\b(?=\w*[wW]eb[vV]iew)\w+[?!]?\.load\s*\(|loadHTMLString\(|loadRequest:', desc: 변수 URL·HTML 의 WKWebView 로드}
             - {regex: 'decidePolicyFor\s+navigationAction|decidePolicyForNavigationAction|WKNavigationDelegate', desc: WKWebView 탐색 정책 핸들러}
+          usage_patterns:
+            - regex: '(?<!fun )(?<!void )\b(?:loadUrl|postUrl|loadData|loadDataWithBaseURL)\s*\(|\brememberWebViewState\w*\s*\(|\bAgentWeb\b'
+              safe: '\bloadUrl\s*\(\s*"(?:https://|about:blank|file:///android_asset/|javascript:)[^"$]*"\s*[,)]'
+              desc: 고정된 https 주소로 확인되지 않는 WebView 로드
+            - regex: '\bsetWebViewClient\s*\(|\bwebViewClient\s*='
+              desc: 탐색 허용 범위를 확인할 WebViewClient 지정
+            - regex: '^(?![^\S\n]*import\b)[^\n]*?\b(?P<use>WebView)\b'
+              requires: '\A(?![\s\S]*\bloadUrl\s*\()'
+              desc: 로드 주소가 같은 파일에 드러나지 않는 WebView 사용
+            - regex: '\bWKWebView\b|\bWebPage\s*\(|\bWebView\s*\(\s*url\s*:'
+              desc: WKWebView·SwiftUI WebView 사용 (로드 주소·탐색 범위 확인)
       - name: ios.binary_strings
         params:
+          support_only: true
           mode: match_is_review
+          linked_frameworks: [WebKit, _WebKit_SwiftUI]
           fail_summary: 실행파일에 WebView 로드 심볼 존재 → deprecated UIWebView 여부와 로드 URL 출처 수동 확인
           pass_summary: WebView 로드 심볼 없음 → WebView 미사용 추정
           patterns:
             - {regex: 'UIWebView|stringByEvaluatingJavaScriptFromString:', desc: deprecated UIWebView API}
             - {regex: 'WKWebView|loadRequest:|loadHTMLString:baseURL:', desc: WKWebView 로드 API}
             - {regex: 'decidePolicyForNavigationAction|WKNavigationDelegate', desc: 탐색 정책 핸들러}
+            - regex: '\$s(?:15_WebKit_SwiftUI|6WebKit)'
+              desc: SwiftUI WebView·WebPage 참조
       - name: hook.observe
         interval: 30
         timeout: 30
@@ -490,7 +743,7 @@ items:
           review_tags: [unvalidated, deeplink-derived, uiwebview]
           pass_tags: [validated]
           other_status: ignore
-          summary_review: "URL 로딩 핸들러의 URL 검사 미관측·딥링크 유래 URL 로드·UIWebView 로드 {k}건(관측 {n}건) → 신뢰 콘텍스트 제한 부재 가능성, 코드 확인"
+          summary_review: "URL 검사가 관측되지 않은 로딩 핸들러, 딥링크 유래 URL 로드 또는 UIWebView 로드 {k}건({apis}; {tags}) → 신뢰 콘텍스트 제한 부재 가능성, 코드 확인"
           summary_pass: "shouldOverrideUrlLoading/shouldInterceptRequest 호출 {k}건 전부 Uri·URL 검사 관측 → URL 로드 제한 구현 추정, 허용 목록 품질은 코드 확인"
           absent_summary: "URL 로드 판정 근거(핸들러 URL 검사 여부·딥링크 유래 URL·UIWebView) 미관측(세션 {s}초, 판정 제외 이벤트 {n}건) → WebView 탐색 기능 수행 후 재점검"
     refs: [https://mas.owasp.org/MASWE/MASVS-PLATFORM/MASWE-0035/]
@@ -502,7 +755,7 @@ items:
     masvs: MASVS-PLATFORM-3
     maswe: [MASWE-0036]
     mastg: [MASTG-TEST-0258, MASTG-TEST-0313, MASTG-TEST-0314, MASTG-TEST-0316, MASTG-TEST-0346, MASTG-TEST-0347]
-    mtop10: [M8]
+    mtop10: [M9, M6]
     platform: [android, ios]
     severity: medium
     method: hybrid
@@ -513,26 +766,75 @@ items:
       사전 파일(Android 사용자 사전, iOS 키보드 캐시) 분석, 화면 공유 상황에서 민감 데이터가 노출됨. 점검 범위는 EditText 의 inputType·
       importantForAutofill, UITextField 의 isSecureTextEntry·autocorrectionType·textContentType, 화면 표시 데이터의 마스킹.
     howto: |
-      [공통] 로그인·결제·개인정보 화면을 순회하며 비밀번호·PIN·카드번호 입력 필드의 마스킹(입력 중 문자 노출 여부), 전체 카드번호·주민등록번호·계좌번호의 부분 마스킹, 자동완성 제안 표시 여부를 확인하고 `adb exec-out screencap -p` 또는 idevicescreenshot 으로 증적 확보.
-      [Android] MASTG-TEST-0258: apktool 리소스 res/layout 과 jadx 소스에서 민감 EditText 의 android:inputType 이 textPassword/numberPassword/textNoSuggestions 인지, textVisiblePassword 사용 또는 setTransformationMethod(null) 로 마스킹을 해제하는지, android:importantForAutofill="no" 지정 여부 확인. MASTG-TEST-0316: 사용자 ID·비밀번호가 EditText 에 미리 채워지는지(자동 로그인 저장값 표시) 확인하고 입력 후 /data/data/com.android.providers.userdictionary 또는 Gboard 사전에 민감 단어가 학습됐는지 루팅 기기에서 확인. 입력 필드의 inputType·hint 는 hook.observe(text_fields_android) 증적으로 확인.
-      [iOS] MASTG-TEST-0313/MASTG-TEST-0314: 소스·바이너리에서 민감 UITextField 의 isSecureTextEntry = true, autocorrectionType = .no, spellCheckingType = .no, textContentType(.oneTimeCode 등) 지정 여부를 확인하고 런타임 적용 필드 목록은 hook.observe(text_fields_ios) 증적으로 확인. MASTG-TEST-0346/MASTG-TEST-0347: 탈옥 기기에서 /private/var/mobile/Library/Keyboard/ 의 dynamic-text.dat 에 입력한 민감 단어가 캐시됐는지 `strings` 로 확인. 화면 데이터 마스킹은 UILabel 표시값과 접근성 레이블(PLATFORM-16 연계) 에서 함께 확인.
-      [자동] hook.observe(text_fields_ios, text_fields_android; 스크립트 파라미터 sensitive_hints, hooks.params 로 조정) 가 UITextField resignFirstResponder 시점의 isSecureTextEntry·autocorrectionType·spellCheckingType·textContentType 과 EditText 포커스 해제 시점의 inputType·transformationMethod 를 20초 주기로 수집해 민감 추정 필드(hint·placeholder·textContentType 이 password/pin/otp/계좌/주민/비밀번호 일치)의 마스킹 해제 또는 키보드 캐시 허용(sensitive-field-cache-eligible, sensitive-field-unmasked, unmasked)은 취약, 카드 번호 필드(기본 sensitive_hints 의 card/cvv/cvc/카드 힌트·creditCard 콘텐츠 타입)는 표시가 관례라 민감 필드와 분리한 card-field 로 확인필요, 그 밖의 필드 특성 수집(cache-eligible, text-field, password, input-type)은 확인필요, 포커스 해제 미관측은 입력 화면 수행 후 재점검으로 1차 판정(MASTG-TEST-0313/0314/0258). SwiftUI/Compose 필드는 미탐지. 잔여 수동 단계: 민감 필드 여부 확정, 화면 표시 마스킹과 키보드 캐시 파일 확인.
+      [공통] 로그인·결제·개인정보 화면을 순회하며 비밀번호·PIN·카드번호 입력 필드의 마스킹(입력 중 문자 노출 여부), 전체 카드번호·주민등록번호·계좌번호의 부분 마스킹, 자동완성 제안 표시 여부를 확인하고 `adb exec-out screencap -p` 또는 idevicescreenshot 으로 증적 확보. 네트워크 차단, 잘못된 입력, 만료된 세션으로 오류를 일으켜 표시되는 문구에 예외 이름·스택 추적·SQL 문·서버 내부 주소·개인정보가 나오는지 확인.
+      [Android] MASTG-TEST-0316: 비밀번호·PIN·인증번호 입력 칸에 글자가 그대로 보이는지 확인. apktool 리소스 res/layout 과 jadx 소스에서 android:inputType 이 textPassword/numberPassword 인지, textVisiblePassword 사용 또는 setTransformationMethod(null) 로 마스킹을 해제하는지, Compose 는 SecureTextField 대신 TextField 를 쓰거나 textObfuscationMode 를 TextObfuscationMode.Visible 로 두는지 확인. 저장된 ID·비밀번호가 입력 칸에 미리 채워지는지도 확인. MASTG-TEST-0258: 가리지 않는 민감 입력 칸의 textNoSuggestions 와 android:importantForAutofill="no" 지정 여부를 확인하고, 입력 후 /data/data/com.android.providers.userdictionary 또는 Gboard 사전에 민감 단어가 학습됐는지 루팅 기기에서 확인. 입력 필드의 inputType·hint 는 hook.observe(text_fields_android) 증적으로 확인.
+      [iOS] MASTG-TEST-0346/MASTG-TEST-0347: 비밀번호·PIN·인증번호 입력 칸에 글자가 그대로 보이는지 확인. 소스·바이너리에서 UITextField 의 isSecureTextEntry 가 true 인지, SwiftUI 는 SecureField 대신 TextField 를 쓰는지 확인하고 실행 중 값은 hook.observe(text_fields_ios) 증적으로 확인. MASTG-TEST-0313/MASTG-TEST-0314: 가리지 않는 민감 입력 칸의 autocorrectionType = .no, spellCheckingType = .no, textContentType(.oneTimeCode 등) 지정 여부를 확인하고, 탈옥 기기에서 /private/var/mobile/Library/Keyboard/ 의 dynamic-text.dat 에 입력한 민감 단어가 캐시됐는지 `strings` 로 확인. 화면 데이터 마스킹은 UILabel 표시값과 접근성 레이블(PLATFORM-16 연계) 에서 함께 확인.
+      [자동] hook.observe(text_fields_ios, text_fields_android; 스크립트 파라미터 sensitive_hints, hooks.params 로 조정) 는 입력을 마칠 때 입력 칸의 속성(iOS 의 isSecureTextEntry·autocorrectionType·spellCheckingType·textContentType, Android 의 inputType·transformationMethod)을 20초 주기로 수집(MASTG-TEST-0313/0314/0258). hint·placeholder·textContentType 이 비밀번호·PIN·주민등록번호를 뜻하는 칸이 글자를 가리지 않거나 키보드 캐시를 허용하면(sensitive-field-cache-eligible, sensitive-field-unmasked, unmasked) 취약. 일회용 인증번호(OTP) 칸(one-time-code)과 눈 모양 버튼으로 잠시 보이게 한 비밀번호 칸은 확인필요. 'OTP 비밀번호' 처럼 비밀번호라고 적힌 칸은 취약. 계좌번호·주민등록번호 앞자리 칸과 이메일·전화번호를 입력한 칸(personal-field)은 입력한 값을 보여 주는 것이 관례라 확인필요. 카드 번호 필드(기본 sensitive_hints 의 card/cvv/cvc/카드 힌트·creditCard 콘텐츠 타입)는 표시가 관례라 민감 필드와 분리한 card-field 로 확인필요. 그 밖의 필드 특성(cache-eligible, text-field, password, input-type)도 확인필요. 입력을 마친 칸이 관측되지 않으면 입력 화면을 쓴 뒤 재점검. SwiftUI/Compose 필드는 미탐지.
+      [자동] ios.binary_strings 의 입력 컨트롤 심볼 미발견은 보조 근거(웹 화면의 입력 필드는 심볼에 드러나지 않음).
+      [자동] source.grep 은 res/layout 에서 id·hint 가 비밀번호·PIN·OTP·CVV·카드 번호·secret 을 뜻하면서 inputType 이 없거나 비밀번호 유형이 아닌(textVisiblePassword 포함) EditText 와, 비밀 이름의 변수를 Toast·setMessage·setText 로 표시하는 코드를 다른 필드의 보호 여부와 무관하게 확인필요로 보고. 코드의 setInputType·setTransformationMethod 와 스타일의 inputType 은 레이아웃에 드러나지 않으므로 해당 화면에서 마스킹 여부 확인. Compose 는 TextObfuscationMode.Visible 지정만 확인필요로 보고하므로 그 밖의 Compose 입력 필드와 이름으로 알 수 없는 값은 수동 확인.
+      [판정] 비밀번호·PIN 이 화면에 그대로 보이거나, 카드번호·주민등록번호·계좌번호 전체가 필요 없이 표시되거나, 오류 문구에 내부 정보가 나오면 취약. 도구는 이 항목을 양호로 정하지 않음. 모든 입력·조회 화면에서 이 값들이 가려지고 키보드 캐시에 남지 않으면 양호. 민감한 값을 입력하거나 보여 주는 화면이 없으면 해당없음.
     checks:
       - name: source.grep
         params:
           mode: match_is_pass
+          support_only: true
           pass_summary: 민감 입력 필드 보호 속성(textPassword·textNoSuggestions·isSecureTextEntry = true 등) 적용 확인
           absent_status: review
           absent_summary: 민감 입력 필드 보호 속성 적용 참조 없음(isSecureTextEntry = false 등 해제 설정은 인정하지 않음) → 입력 필드 마스킹·키보드 캐시 차단 여부를 화면에서 확인 (MASTG-TEST-0258, MASTG-TEST-0313)
           exts: ['.java', '.kt', '.smali', '.xml', '.swift', '.m', '.h', '.storyboard', '.xib']
           patterns:
-            - {regex: 'textPassword|numberPassword|TYPE_TEXT_VARIATION_PASSWORD|TYPE_NUMBER_VARIATION_PASSWORD|PasswordTransformationMethod|KeyboardType\.Password|visualTransformation\s*=\s*PasswordVisualTransformation', desc: Android 비밀번호 입력 마스킹}
+            - {regex: 'textPassword|numberPassword|TYPE_TEXT_VARIATION_PASSWORD|TYPE_NUMBER_VARIATION_PASSWORD|PasswordTransformationMethod|KeyboardType\.Password|visualTransformation\s*=\s*PasswordVisualTransformation|(?<!fun )\b(?:Basic|Outlined)?SecureTextField(?:Kt\s*\.\s*\w+)?\s*\(', desc: Android 비밀번호 입력 마스킹}
             - {regex: 'textNoSuggestions|TYPE_TEXT_FLAG_NO_SUGGESTIONS|importantForAutofill\s*=\s*"no|IMPORTANT_FOR_AUTOFILL_NO', desc: Android 자동완성·제안 차단}
             - {regex: 'isSecureTextEntry\s*=\s*true|secureTextEntry\s*=\s*(true|"YES")|setSecureTextEntry:\s*YES|\.secureTextEntry\s*=\s*YES|SecureField\(', desc: iOS 비밀번호 입력 마스킹 적용 (값 true)}
             - {regex: 'autocorrectionType\s*=\s*\.no|UITextAutocorrectionTypeNo|spellCheckingType\s*=\s*\.no|\.autocorrectionDisabled\(|textContentType\s*=\s*\.oneTimeCode', desc: iOS 자동수정·키보드 캐시 차단}
+          review_summary: 마스킹이 드러나지 않는 민감 입력 필드 또는 비밀 이름의 값을 표시하는 코드 존재 → 코드·스타일의 마스킹 지정과 화면 표시 내용 확인
+          review_patterns:
+            # 표시 버튼의 조건에 따라 고르는 값은 사용자가 켠 동안만 보이므로 세지 않는다
+            - regex: '\bTextObfuscationMode\s*\.\s*(?:Visible\b|(?:Companion|INSTANCE)\s*\.\s*\w{0,40}getVisible\w{0,20}\s*\()'
+              safe:
+                - '(?:\bif\s*\((?:[^()\n]|\([^()\n]{0,80}\)){1,160}\)|\?)\s*\{?\s*(?P<use>TextObfuscationMode\s*\.\s*(?:(?:Companion|INSTANCE)\s*\.\s*)?\w+)'
+                - '(?:\belse\b|\)\s*:)\s*\{?\s*(?P<use>TextObfuscationMode\s*\.\s*(?:(?:Companion|INSTANCE)\s*\.\s*)?\w+)'
+              exts: ['.java', '.kt']
+              desc: 입력한 글자를 그대로 보이는 Compose 비밀번호 필드
+            - regex: '<[\w.]*EditText\b(?!(?:"[^"<]{0,2000}"|''[^''<]{0,2000}''|[^<>"'']){0,3000}?\s\w+:(?:inputType\s*=\s*"[^"]*(?:(?:text|number|textWeb)Password|EmailAddress|PostalAddress|PersonName|textUri|0x(?:[\da-fA-F]*0)?(?:81|12|[eE]1)"|(?<=")(?:129|18|225|131201|524417)")|password\s*=\s*"true"))(?=(?:"[^"<]{0,2000}"|''[^''<]{0,2000}''|[^<>"'']){0,3000}?\s\w+:id\s*=\s*"@\+?id/[^"]*?(?:(?i:pass_?(?:word|wd|code|phrase)|passwd|pwd|secret(?!ar(?:y|ies))|cvv|cvc|(?:credit|debit)_?card)|(?:[cC]ard|(?<![A-Za-z])cc)_?(?:[nN]umber|[nN]um|[nN]o)(?![a-z])|(?<![A-Za-z])(?:set|new|old|confirm|verify|enter|input|user|my|login|edit|text|edt|et|card|sms)?(?:pin|t?otp|ssn)(?:code|number|num|no|value|input|field|view|edit|text|box)?\d{0,2}(?![a-z])|(?<![A-Z])(?:Pin|T?Otp|Ssn)(?:code|number|num|no|value|input|field|view|edit|text|box)?\d{0,2}(?![a-z])|(?<![A-Z])(?:PIN|T?OTP)(?![a-z]|[A-Z](?![a-z]))|(?:(?<![A-Za-z])p(?:ass|w)|P(?:ass|w|W))\d?(?="))(?![^"]*(?i:e?mail|name|holder|owner|question|search|expir|(?<!up)(?<!li)date|address|location|error|zip|postal|hint|label|title|message)))'
+              exts: ['.xml']
+              desc: 마스킹 inputType 이 태그에 드러나지 않는 민감 입력 필드
+            - regex: '<[\w.]*EditText\b(?!(?:"[^"<]{0,2000}"|''[^''<]{0,2000}''|[^<>"'']){0,3000}?\s\w+:(?:inputType\s*=\s*"[^"]*(?:(?:text|number|textWeb)Password|EmailAddress|PostalAddress|PersonName|textUri|0x(?:[\da-fA-F]*0)?(?:81|12|[eE]1)"|(?<=")(?:129|18|225|131201|524417)")|password\s*=\s*"true"))(?=(?:"[^"<]{0,2000}"|''[^''<]{0,2000}''|[^<>"'']){0,3000}?\s\w+:hint\s*=\s*"(?!@|[^"]*(?:(?i:hint|e-?mail|holder|name|question|expir|zip|postal|area|address|search)|메일|이름|성명|질문|힌트|우편|검색))[^"]*?(?:(?i:pass[ -]?(?:word|code|phrase)|\b(?:pwd|pin|otp|ssn)\b|\bcv[vc]2?\b|one[ -]time (?:code|pin)|card (?:number|no\b)|(?:credit|debit) card)|비밀 ?번호|패스워드|암호(?!화)|핀 ?번호|카드 ?번호|인증 ?번호|주민(?:등록)? ?번호))'
+              exts: ['.xml']
+              desc: 마스킹 inputType 이 태그에 드러나지 않는 민감 입력 필드
+            - regex: '<[\w.]*EditText\b(?!(?:"[^"<]{0,2000}"|''[^''<]{0,2000}''|[^<>"'']){0,3000}?\s\w+:(?:inputType\s*=\s*"[^"]*(?:(?:text|number|textWeb)Password|EmailAddress|PostalAddress|PersonName|textUri|0x(?:[\da-fA-F]*0)?(?:81|12|[eE]1)"|(?<=")(?:129|18|225|131201|524417)")|password\s*=\s*"true"))(?=(?:"[^"<]{0,2000}"|''[^''<]{0,2000}''|[^<>"'']){0,3000}?\s\w+:(?:hint\s*=\s*"@(?:\w+:)?string/[^"]*?(?:(?i:pass_?(?:word|wd|code|phrase)|passwd|pwd|secret(?!ar(?:y|ies))|cvv|cvc|(?:credit|debit)_?card)|(?:[cC]ard|(?<![A-Za-z])cc)_?(?:[nN]umber|[nN]um|[nN]o)(?![a-z])|(?<![A-Za-z])(?:set|new|old|confirm|verify|enter|input|user|my|login|edit|text|edt|et|card|sms)?(?:pin|t?otp|ssn)(?:code|number|num|no|value|input|field|view|edit|text|box)?\d{0,2}(?![a-z])|(?<![A-Z])(?:Pin|T?Otp|Ssn)(?:code|number|num|no|value|input|field|view|edit|text|box)?\d{0,2}(?![a-z])|(?<![A-Z])(?:PIN|T?OTP)(?![a-z]|[A-Z](?![a-z]))|(?:(?<![A-Za-z])p(?:ass|w)|P(?:ass|w|W))\d?(?="))(?![^"]*(?i:e?mail|name|holder|owner|question|search|expir|(?<!up)(?<!li)date|address|location|error|zip|postal))|autofillHints\s*=\s*"[^"]*(?:[pP]assword|creditCard(?:Number|SecurityCode)|smsOTPCode)))'
+              exts: ['.xml']
+              desc: 마스킹 inputType 이 태그에 드러나지 않는 민감 입력 필드
+            - regex: '<[\w.]*TextInputLayout\b(?=(?:"[^"<]{0,2000}"|''[^''<]{0,2000}''|[^<>"'']){0,3000}?\s\w+:hint\s*=\s*"(?!@|[^"]*(?:(?i:hint|e-?mail|holder|name|question|expir|zip|postal|area|address|search)|메일|이름|성명|질문|힌트|우편|검색))[^"]*?(?:(?i:pass[ -]?(?:word|code|phrase)|\b(?:pwd|pin|otp|ssn)\b|\bcv[vc]2?\b|one[ -]time (?:code|pin)|card (?:number|no\b)|(?:credit|debit) card)|비밀 ?번호|패스워드|암호(?!화)|핀 ?번호|카드 ?번호|인증 ?번호|주민(?:등록)? ?번호)|(?:"[^"<]{0,2000}"|''[^''<]{0,2000}''|[^<>"'']){0,3000}?\s\w+:(?:hint\s*=\s*"@(?:\w+:)?string/[^"]*?(?:(?i:pass_?(?:word|wd|code|phrase)|passwd|pwd|secret(?!ar(?:y|ies))|cvv|cvc|(?:credit|debit)_?card)|(?:[cC]ard|(?<![A-Za-z])cc)_?(?:[nN]umber|[nN]um|[nN]o)(?![a-z])|(?<![A-Za-z])(?:set|new|old|confirm|verify|enter|input|user|my|login|edit|text|edt|et|card|sms)?(?:pin|t?otp|ssn)(?:code|number|num|no|value|input|field|view|edit|text|box)?\d{0,2}(?![a-z])|(?<![A-Z])(?:Pin|T?Otp|Ssn)(?:code|number|num|no|value|input|field|view|edit|text|box)?\d{0,2}(?![a-z])|(?<![A-Z])(?:PIN|T?OTP)(?![a-z]|[A-Z](?![a-z]))|(?:(?<![A-Za-z])p(?:ass|w)|P(?:ass|w|W))\d?(?="))(?![^"]*(?i:e?mail|name|holder|owner|question|search|expir|(?<!up)(?<!li)date|address|location|error|zip|postal))|autofillHints\s*=\s*"[^"]*(?:[pP]assword|creditCard(?:Number|SecurityCode)|smsOTPCode)))(?:"[^"<]{0,2000}"|''[^''<]{0,2000}''|[^<>"'']){0,3000}>\s*(?:<[\w.]*FrameLayout\b[^<>]{0,1000}>\s*)?(?P<use><[\w.]*EditText\b(?!(?:"[^"<]{0,2000}"|''[^''<]{0,2000}''|[^<>"'']){0,3000}?\s\w+:(?:inputType\s*=\s*"[^"]*(?:(?:text|number|textWeb)Password|EmailAddress|PostalAddress|PersonName|textUri|0x(?:[\da-fA-F]*0)?(?:81|12|[eE]1)"|(?<=")(?:129|18|225|131201|524417)")|password\s*=\s*"true")))'
+              exts: ['.xml']
+              desc: 마스킹 inputType 이 태그에 드러나지 않는 민감 입력 필드
+            - regex: '<[\w.]*EditText\b(?!(?:"[^"<]{0,2000}"|''[^''<]{0,2000}''|[^<>"'']){0,3000}?\s\w+:(?:inputType\s*=\s*"[^"]*(?:(?:text|number|textWeb)Password|EmailAddress|PostalAddress|PersonName|textUri|0x(?:[\da-fA-F]*0)?(?:81|12|[eE]1)"|(?<=")(?:129|18|225|131201|524417)")|password\s*=\s*"true"))(?=(?:"[^"<]{0,2000}"|''[^''<]{0,2000}''|[^<>"'']){0,3000}?\s\w+:id\s*=\s*"@\+?id/(?:[^"]*[^A-Za-z"])?(?:et|edt|txt)?[cC][cC]")'
+              requires: '\A(?![\s\S]*(?:(?i:bcc|recipient|subject)|참조|받는))'
+              exts: ['.xml']
+              desc: 마스킹 inputType 이 태그에 드러나지 않는 민감 입력 필드
+            - regex: '(?:(?:makeText|setMessage|\.\s*setText(?<!lipboard\.setText)(?<!lipboardManager\.setText))\s*\(|Snackbar\s*\.\s*make\s*\((?:[^(),;]|\((?:[^();]|\([^();]{0,100}\)){0,100}\)){0,100},)(?:"(?:\\.|[^"\\\n]){0,2000}"|[^"();{}]|\((?:"(?:\\.|[^"\\\n]){0,2000}"|[^"();{}]|\((?:"(?:\\.|[^"\\\n]){0,2000}"|[^"();{}]){0,400}\)){0,400}\)|\(|\]\s?\{){0,120}?(?:(?P<t>"(?=[^"\n$]{0,300}\$)(?:\\.|[^"\\\n]){0,300}?\$(?:\{(?:[\w$]{1,40}(?:\(\))?[?!]{0,2}\.){0,5})?)|(?<![\w$])(?<!string\.)(?<!strings\.)(?<!10n\.)(?<!rror\.)(?<!rrors\.)(?<!R\.id\.))(?P<use>(?![A-Z\d_]+\b|(?:is|has|show|hide|need|use|no|not|wrong|incorrect|invalid|forgot|missing|empty|enter|next|msg|message|error|label|hint|title|mask|masked)(?=[A-Z_]))[\w$]{0,40}?(?:(?i:password|passwd|passcode|passphrase|secret(?:_?key)?|api_?key|access_?key(?:_?id)?|private_?key|encrypt(?:ion)?_?key|credentials?|card_?(?:number|num|no)|mnemonic|cvv|cvc)|(?<!ext)[tT]oken|(?<![A-Za-z])(?:pwd|pin|t?otp|ssn)|(?<![A-Z])(?:Pwd|Pin|T?Otp|Ssn))(?:_?(?:[cC]ode|[nN]umber|[vV]alue|[sS]tr|[sS]tring|[eE]ditText|[tT]ext|[fF]ield|[iI]nput|[vV]iew))?\d{0,2})(?(t)(?:\(\))?(?![\w$(])(?!\.\s*(?:length|size|name|symbol|count|title|label|type|is[A-Z]))|(?:\(\))?(?![\w$(])(?=\s*(?:[),+;:}]|!!|\?:|$|\.\s*(?:toString|getText|text|trim|getValue|value|orEmpty)\b)))'
+              safe:
+                - '\b\w{0,40}[mM]ask\w{0,40}\s*\([^()]{0,100}\)'
+                - '\b(?:\w{0,40}(?:[vV]alid|[vV]erif|[cC]heck(?!NotNull)|[eE]rror|[sS]trength|[hH]ash|[dD]igest|[hH]ide)\w{0,40}|is[A-Z]\w{0,40}|when)\s*(?P<use>\([^()]{0,100}\))'
+                - '\b(?:\w{0,20}(?:[eE]dit(?:[tT]ext)?|[iI]nput|[fF]ield)_?|et_?|edt_?)(?:[pP]ass(?:wor|w)d|[pP]asscode|[pP]wd|[pP]in|PIN)\w{0,20}\s*[?!]{0,2}\.\s*setText\([^;\n]{0,200}'
+                - '\b\w{0,20}(?:[pP]ass(?:wor|w)d|[pP]asscode|[pP]wd|[pP]in|PIN)_?(?:[eE]dit|[iI]nput|[fF]ield|Et\b)\w{0,20}\s*[?!]{0,2}\.\s*setText\([^;\n]{0,200}'
+                - 'ClipboardManager\s*\)[^;\n]{0,120}\.\s*setText\([^;\n]{0,200}'
+                - '\bClipboardManager\s+(\w{1,40})\s*[=;,)](?s:.{0,1000}?)\b\1\s*\.\s*(?P<use>setText\([^;\n]{0,200})'
+              exts: ['.java', '.kt']
+              desc: 비밀 이름의 값을 화면에 표시
+            - regex: '(?:(?<!val )(?<!var )(?<!lipboard\.)(?<!lipboardManager\.)\btext\s*=(?!=)|\bText\s*\((?:\s{0,60}text\s*=)?)(?:[ \t]{0,20}\n\s{0,60})?(?:"(?:\\.|[^"\\\n]){0,2000}"|[^"(),;{}=\n]|\((?:"(?:\\.|[^"\\\n]){0,2000}"|[^"();{}]|\((?:"(?:\\.|[^"\\\n]){0,2000}"|[^"();{}]){0,400}\)){0,400}\)|\(){0,80}?(?:(?P<t>"(?=[^"\n$]{0,300}\$)(?:\\.|[^"\\\n]){0,300}?\$(?:\{(?:[\w$]{1,40}(?:\(\))?[?!]{0,2}\.){0,5})?)|(?<![\w$])(?<!string\.)(?<!strings\.)(?<!10n\.)(?<!rror\.)(?<!rrors\.)(?<!R\.id\.))(?P<use>(?![A-Z\d_]+\b|(?:is|has|show|hide|need|use|no|not|wrong|incorrect|invalid|forgot|missing|empty|enter|next|msg|message|error|label|hint|title|mask|masked)(?=[A-Z_]))[\w$]{0,40}?(?:(?i:password|passwd|passcode|passphrase|secret(?:_?key)?|api_?key|access_?key(?:_?id)?|private_?key|encrypt(?:ion)?_?key|credentials?|card_?(?:number|num|no)|mnemonic|cvv|cvc)|(?<!ext)[tT]oken|(?<![A-Za-z])(?:pwd|pin|t?otp|ssn)|(?<![A-Z])(?:Pwd|Pin|T?Otp|Ssn))(?:_?(?:[cC]ode|[nN]umber|[vV]alue|[sS]tr|[sS]tring|[eE]ditText|[tT]ext|[fF]ield|[iI]nput|[vV]iew))?\d{0,2})(?(t)(?:\(\))?(?![\w$(])(?!\.\s*(?:length|size|name|symbol|count|title|label|type|is[A-Z]))|(?:\(\))?(?![\w$(])(?=\s*(?:[),+;:}]|!!|\?:|$|\.\s*(?:toString|getText|text|trim|getValue|value|orEmpty)\b)))'
+              safe:
+                - '\b\w{0,40}[mM]ask\w{0,40}\s*\([^()]{0,100}\)'
+                - '\b(?:\w{0,40}(?:[vV]alid|[vV]erif|[cC]heck(?!NotNull)|[eE]rror|[sS]trength|[hH]ash|[dD]igest|[hH]ide)\w{0,40}|is[A-Z]\w{0,40}|when)\s*(?P<use>\([^()]{0,100}\))'
+              exts: ['.kt']
+              desc: 비밀 이름의 값을 화면에 표시
+            - regex: '\b(?:String|CharSequence)\s+(?P<v>[\w$]{1,40})\s*=(?![^;\n]{0,120}(?:[vV]alid|[vV]erif|[cC]heck(?!NotNull)|[eE]rror|[hH]ash|[dD]igest|[sS]ha\d|[mM]d5)\w{0,40}\s*\()(?:"(?:\\.|[^"\\\n]){0,2000}"|[^";{}SC]|[SC](?!(?:tring|harSequence)\s+[\w$]{1,40}\s*=)){0,160}?(?<![\w$])(?<!string\.)(?<!strings\.)(?<!10n\.)(?<!rror\.)(?<!rrors\.)(?<!R\.id\.)(?![A-Z\d_]+\b|(?:is|has|show|hide|need|use|no|not|wrong|incorrect|invalid|forgot|missing|empty|enter|next|msg|message|error|label|hint|title|mask|masked)(?=[A-Z_]))[\w$]{0,40}?(?:(?i:password|passwd|passcode|passphrase|secret(?:_?key)?|api_?key|access_?key(?:_?id)?|private_?key|encrypt(?:ion)?_?key|credentials?|card_?(?:number|num|no)|mnemonic|cvv|cvc)|(?<!ext)[tT]oken|(?<![A-Za-z])(?:pwd|pin|t?otp|ssn)|(?<![A-Z])(?:Pwd|Pin|T?Otp|Ssn))(?:_?(?:[cC]ode|[nN]umber|[vV]alue|[sS]tr|[sS]tring|[eE]ditText|[tT]ext|[fF]ield|[iI]nput|[vV]iew))?\d{0,2}(?:\(\))?(?![\w$(])(?=\s*(?:[),+;:}]|!!|\?:|$|\.\s*(?:toString|getText|text|trim|getValue|value|orEmpty)\b))(?:"(?:\\.|[^"\\\n]){0,2000}"|[^";{}SC]|[SC](?!(?:tring|harSequence)\s+[\w$]{1,40}\s*=)){0,300};(?s:(?:(?![\w>\]]\s(?P=v)\s*[,);:]|(?<![\w$.])(?P=v)\s*=(?!=)).){0,400}?)(?P<use>(?:makeText|setMessage|Snackbar\s*\.\s*make|\.\s*setText(?<!lipboard\.setText)(?<!lipboardManager\.setText))\s*\()(?:"(?:\\.|[^"\\\n]){0,2000}"|[^";{}]){0,200}?(?<![\w$])(?P=v)(?![\w$])'
+              exts: ['.java', '.kt']
+              desc: 비밀 이름의 값을 화면에 표시
       - name: ios.binary_strings
         params:
           mode: match_is_review
+          support_only: true
           fail_summary: 실행파일에 텍스트 입력·마스킹 설정 심볼 존재 → 심볼만으로는 설정 값(true/false)과 적용 필드를 판별할 수 없으므로 Frida 후킹과 화면에서 확인
           pass_summary: 텍스트 입력·마스킹 설정 심볼 없음 → 앱 내 텍스트 입력 필드 부재 추정, 표시 데이터 마스킹은 화면에서 확인
           patterns:
@@ -545,10 +847,10 @@ items:
         params:
           scripts: [text_fields_ios, text_fields_android]
           fail_tags: [sensitive-field-cache-eligible, sensitive-field-unmasked, unmasked]
-          review_tags: [cache-eligible, text-field, password, input-type, card-field]
-          summary_fail: "민감 추정 입력 필드 {k}건이 isSecureTextEntry=false 또는 autocorrection/spellChecking 미해제·마스킹 해제 → 키보드 캐시 저장·화면 노출"
-          summary_review: "입력 필드 특성 {n}건 수집 → 민감 필드 여부 수동 확정 (SwiftUI/Compose 필드는 미탐지)"
-          absent_summary: "입력 필드 포커스 해제 미관측(세션 {s}초) → 입력 화면 수행 후 재점검"
+          review_tags: [cache-eligible, text-field, password, input-type, personal-field, one-time-code, card-field]
+          summary_fail: "마스킹 미적용 또는 키보드 캐시 허용 상태의 민감 추정 입력 필드 관측 {k}건({apis}) → 화면 노출 또는 키보드 캐시 저장 가능"
+          summary_review: "입력 필드 특성 관측 {k}건({tags}) → 민감 필드 여부·마스킹·키보드 캐시 설정 수동 확정 (SwiftUI/Compose 필드는 미탐지)"
+          absent_summary: "입력 필드 특성 미관측(세션 {s}초) → 입력 화면 수행 후 재점검"
     refs: [https://mas.owasp.org/MASWE/MASVS-PLATFORM/MASWE-0036/]
 
   - id: PLATFORM-12
@@ -557,7 +859,7 @@ items:
     masvs: MASVS-PLATFORM-3
     maswe: [MASWE-0037]
     mastg: [MASTG-TEST-0315]
-    mtop10: [M8]
+    mtop10: [M6, M5]
     platform: [android, ios]
     severity: medium
     method: hybrid
@@ -570,23 +872,41 @@ items:
     howto: |
       [공통] OTP·거래·메시지 수신 시나리오를 수행해 상태 표시줄과 잠금 화면에 표시되는 알림 내용을 스크린샷으로 확보하고, 푸시 payload(캡처 세션의 서버 응답 또는 FCM/APNs 테스트 전송) 에 민감 데이터가 포함되는지 확인.
       [Android] MASTG-TEST-0315: jadx 소스에서 NotificationCompat.Builder 의 setContentTitle/setContentText/setStyle(BigTextStyle, MessagingStyle) 인자를 추적해 민감 값 포함 여부 확인. setVisibility(VISIBILITY_PRIVATE 또는 VISIBILITY_SECRET) 와 setPublicVersion 지정 여부, 알림 채널의 잠금 화면 가시성 확인. 동적: `adb shell dumpsys notification --noredact` 로 현재 알림의 제목·본문 확인(런타임 게시 내용은 hook.observe(notifications_android) 증적). NotificationListenerService 테스트 앱을 설치해 타 앱이 내용을 수신할 수 있는지 실증.
-      [iOS] MASTG v2 테스트 미정의 → MASWE-0037 설명 기반. 소스·바이너리에서 UNMutableNotificationContent 의 title/body/subtitle 설정값과 UNNotificationServiceExtension 에서 복호화·가공된 내용을 확인하고, 잠금 화면 미리보기 설정(사용자 설정) 과 무관하게 민감 데이터가 본문에 담기면 취약으로 판단. `idevicesyslog` 로 런타임 알림 등록 로그를 확인하고 로컬 알림 내용은 화면 캡처로 기록.
-      [자동] hook.observe(notifications_android) 가 NotificationManager.notify 로 게시되는 알림의 제목·본문(마스킹)·visibility·publicVersion 설정을 30초 주기로 집계해 민감 패턴 포함 + VISIBILITY_PRIVATE/publicVersion 미설정(sensitive)은 취약, 잠금 화면 비공개 설정이 없는 그 밖의 게시(notification 단독)는 확인필요, 게시 알림이 전부 VISIBILITY_SECRET 또는 VISIBILITY_PRIVATE·publicVersion 지정(private-visibility)이면 양호, 세션 120초 이상 미관측은 양호로 1차 판정(MASTG-TEST-0315). iOS 는 스크립트 미제공으로 수동 점검. 잔여 수동 단계: 잠금 화면 표시 내용 확인, NotificationListenerService 테스트 앱으로 타 앱 수신 실증.
+      [iOS] MASTG v2 테스트 미정의 → MASWE-0037 설명 기반. 소스·바이너리에서 UNMutableNotificationContent 의 title/body/subtitle 설정값과 UNNotificationServiceExtension 에서 복호화·가공된 내용을 확인하고, 잠금 화면 미리보기 설정(사용자 설정) 과 무관하게 민감 데이터가 본문에 담기면 취약으로 판단. `idevicesyslog` 로 런타임 알림 등록 로그를 확인하고 로컬 알림 내용은 화면 캡처로 기록. 기기 설정에서 미리보기를 숨긴 뒤 잠금 화면에 남는 내용도 확인: UNNotificationCategory 의 hiddenPreviewsShowTitle·hiddenPreviewsShowSubtitle 옵션을 지정하면 제목과 부제목이 그대로 표시되고, 대신 표시할 문구는 hiddenPreviewsBodyPlaceholder 로 지정.
+      [자동] hook.observe(notifications_android) 는 NotificationManager.notify 로 게시되는 알림의 제목·본문·visibility·publicVersion 설정을 30초 주기로 집계(MASTG-TEST-0315). 인증번호·카드번호·잔액 등 민감 값이 있는데 VISIBILITY_PRIVATE/publicVersion 을 지정하지 않으면(sensitive) 취약. 이메일 주소만 있거나 잠금 화면 비공개 설정이 없는 그 밖의 알림은 확인필요. 게시 알림이 전부 VISIBILITY_SECRET 또는 VISIBILITY_PRIVATE·publicVersion 지정(private-visibility)이거나 세션 120초 이상 알림이 없으면 보조 근거. iOS 는 스크립트 미제공으로 수동 점검. source.grep·ios.binary_strings 의 알림 API 일치는 확인필요.
+      [판정] 잠금 화면이나 다른 앱에 보이는 알림에 인증번호·금액·개인정보가 그대로 나오면 취약. 도구는 이 항목을 양호로 정하지 않음. 앱이 보내는 알림을 종류별로 모두 받아 잠금 화면과 NotificationListenerService 테스트 앱에서 민감 값이 보이지 않으면 양호. 알림을 보내지 않는 앱이면 해당없음.
     checks:
       - name: source.grep
         params:
           mode: match_is_review
+          support_only: true
+          app_code_only: true
           fail_summary: 알림 생성 코드 발견 → 제목·본문의 민감 데이터 포함 여부와 잠금 화면 가시성 수동 확인
           pass_summary: 알림 생성 코드 없음 → 푸시 payload 처리 경로(FCM/APNs) 는 수동 확인
           patterns:
             - {regex: 'NotificationCompat\.Builder|Notification\.Builder|NotificationManager(Compat)?\s*\.\s*notify\(|\.notify\(\s*\w+\s*,\s*\w+', desc: Android 알림 생성·게시}
             - {regex: 'setContentText\(|setContentTitle\(|BigTextStyle\(|MessagingStyle\(|InboxStyle\(', desc: Android 알림 제목·본문 설정}
-            - {regex: 'VISIBILITY_PUBLIC|setVisibility\(|setPublicVersion\(', desc: Android 잠금 화면 가시성 설정}
+            - {regex: '\bVISIBILITY_(?:PUBLIC|PRIVATE|SECRET)\b|\bsetVisibility\(\s*(?:1|-1)\s*\)|setLockscreenVisibility\(|setPublicVersion\(', desc: Android 잠금 화면 가시성 설정}
             - {regex: 'UNMutableNotificationContent|UNNotificationRequest\(|UNNotificationServiceExtension|UNUserNotificationCenter', desc: iOS 알림 생성·서비스 확장}
             - {regex: 'content\.(body|title|subtitle)\s*=|\.body\s*=\s*"', desc: iOS 알림 본문 설정}
+          review_summary: 알림 빌더의 잠금 화면 가시성 설정 존재 → 설정 값이 PRIVATE 또는 SECRET 인지 확인
+          review_patterns:
+            - regex: '\bNotification(?:Compat)?\s*\.\s*Builder\s*\((?s:[^;]{0,1500}?)\.\s*(?P<use>\bsetVisibility\()\s*(?!(?:-?1|[48])\s*\)|(?:[\w.]{1,60}\.)?(?:VISIBILITY_|VISIBLE\b|GONE\b|INVISIBLE\b))'
+              exts: ['.java']
+              desc: Android 잠금 화면 가시성 설정
+            - regex: '\bNotification(?:Compat)?\s*\.\s*Builder\s*\((?:[^;\n]{0,400}?\)|[^;]{0,1500}?(?:\n[ \t]*(?:[.)](?:[^;\n]{0,400}?\))?)?|\bit))\.\s*(?P<use>\bsetVisibility\()\s*(?!(?:-?1|[48])\s*\)|(?:[\w.]{1,60}\.)?(?:VISIBILITY_|VISIBLE\b|GONE\b|INVISIBLE\b))'
+              exts: ['.kt']
+              desc: Android 잠금 화면 가시성 설정
+            - regex: '\bNotification(?:Compat)?\s*\.\s*Builder\s+(\w{1,40})\s*[=;,)](?s:(?:(?![\w>\]]\s\1\s*[,)=;]).){0,1500}?)\b\1\s*\.\s*(?P<use>\bsetVisibility\()\s*(?!(?:-?1|[48])\s*\)|(?:[\w.]{1,60}\.)?(?:VISIBILITY_|VISIBLE\b|GONE\b|INVISIBLE\b))'
+              exts: ['.java']
+              desc: Android 잠금 화면 가시성 설정
+            - regex: '\bva[lr]\s+(\w{1,40})\s*(?::[^=\n]{0,80})?=\s*(?:\w{1,40}\s*\.\s*){0,4}Notification(?:Compat)?\s*\.\s*Builder\s*\((?s:(?:(?!\bva[lr]\s\1\b|\b\1\s?:).){0,1500}?)\b\1\s*\.\s*(?P<use>\bsetVisibility\()\s*(?!(?:-?1|[48])\s*\)|(?:[\w.]{1,60}\.)?(?:VISIBILITY_|VISIBLE\b|GONE\b|INVISIBLE\b))'
+              exts: ['.kt']
+              desc: Android 잠금 화면 가시성 설정
       - name: ios.binary_strings
         params:
           mode: match_is_review
+          support_only: true
           fail_summary: 실행파일에 로컬 알림·알림 확장 심볼 존재 → 알림 본문의 민감 데이터 포함 여부 수동 확인
           pass_summary: 로컬 알림 생성 심볼 없음 → 원격 푸시 payload 내용은 수동 확인
           patterns:
@@ -602,7 +922,7 @@ items:
           absent_status: pass
           summary_fail: "알림 제목·본문에 민감 패턴 {k}건(VISIBILITY_PRIVATE/publicVersion 미설정) → 잠금 화면·알림 리스너로 노출"
           summary_review: "알림 게시 {k}건(민감 패턴 미일치, 잠금 화면 비공개 설정 없음) → 잠금 화면 표시 내용 확인"
-          summary_pass: "알림 게시 {k}건 전부 VISIBILITY_SECRET 또는 VISIBILITY_PRIVATE·publicVersion 지정 → 잠금 화면 내용 비공개"
+          summary_pass: "알림 게시 {k}건 전부 VISIBILITY_SECRET 또는 VISIBILITY_PRIVATE·publicVersion 지정 → 관측 범위에서 잠금 화면 내용 비공개, 다른 알림은 게시 후 재평가"
           absent_summary: "알림 게시 미관측(세션 {s}초) → 수행한 기능 범위에서 알림 노출 미확인, 알림 발생 기능 수행 후 재평가"
     refs: [https://mas.owasp.org/MASWE/MASVS-PLATFORM/MASWE-0037/]
 
@@ -612,7 +932,7 @@ items:
     masvs: MASVS-PLATFORM-3
     maswe: [MASWE-0038]
     mastg: [MASTG-TEST-0289, MASTG-TEST-0291, MASTG-TEST-0292, MASTG-TEST-0293, MASTG-TEST-0294]
-    mtop10: [M8]
+    mtop10: [M9, M6]
     covers: [COMMON-03]
     platform: [android]
     severity: medium
@@ -626,9 +946,10 @@ items:
       런타임 창 플래그.
     howto: |
       [Android] MASTG-TEST-0291/MASTG-TEST-0292/MASTG-TEST-0293/MASTG-TEST-0294: jadx 소스에서 getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, ...) 또는 addFlags(FLAG_SECURE) 가 모든 민감 Activity·Dialog 에 적용되는지, Activity.setRecentsScreenshotEnabled(false)(API 33 이상), SurfaceView.setSecure(true), Compose Dialog/Popup 의 SecureFlagPolicy.SecureOn 지정 여부 확인. 동적: 민감 화면을 띄운 상태에서 `adb shell dumpsys window windows` 출력 중 앱 창의 fl= 값에 FLAG_SECURE(0x2000) 포함 여부 확인, `adb exec-out screencap -p > s.png` 결과가 검은 화면인지 확인, `adb shell screenrecord` 로 화면 녹화 시도. Window.setFlags/addFlags/clearFlags 의 플래그 값은 hook.observe(screenshot_flags_android) 증적으로 기록.
-      [Android] MASTG-TEST-0289: 민감 화면에서 홈 버튼으로 백그라운드 전환 후 최근 앱 목록의 미리보기에 민감 데이터가 보이는지 확인하고, 루팅 기기에서 /data/system_ce/<user>/snapshots/ (또는 /data/system/recent_images) 의 스냅샷 파일을 `adb pull` 해 내용 확인. onPause/onStop 에서 뷰를 가리거나 FLAG_SECURE 로 스냅샷이 생성되지 않는지 확인. 본 항목의 adb.screenshot 결과 이미지(evidence_dir/screenshots) 를 점검 보고서 증적으로 활용.
-      [Android] 자동 점검 adb.flag_secure·adb.screenshot 은 실행 시점의 포그라운드 앱 창을 30초 주기로 평가하는 1차 판정이므로, 로그인·계좌·OTP 등 민감 화면을 표시한 상태의 결과로 판정하고 스플래시·홈 등 비민감 화면에서 보고된 취약 표시는 판정에 반영하지 않음. 민감 화면에서 FLAG_SECURE 미설정 창이 보고되면 같은 시점의 adb.screenshot 이미지를 증적으로 첨부. source.grep 은 설정 호출(setFlags/addFlags)과 SurfaceView 계열의 setSecure(true) 만 인정하며 clearFlags(FLAG_SECURE)·쿠키 setSecure 는 제외.
+      [Android] MASTG-TEST-0289: 민감 화면에서 홈 버튼으로 백그라운드 전환 후 최근 앱 목록의 미리보기에 민감 데이터가 보이는지 확인하고, 루팅 기기에서 /data/system_ce/<user>/snapshots/ (또는 /data/system/recent_images) 의 스냅샷 파일을 `adb pull` 해 내용 확인. onPause/onStop 에서 뷰를 가리거나 FLAG_SECURE 로 스냅샷이 생성되지 않는지 확인. 캡처를 허용하려고 FLAG_SECURE 를 쓰지 않은 화면은 녹화가 시작되면 민감한 값을 가리는지(Android 15 이상 WindowManager.addScreenRecordingCallback), 캡처한 뒤 사용자에게 알리는지(Android 14 이상 Activity.registerScreenCaptureCallback) 확인. 알림을 볼 때의 캡처는 기기의 전원·음량 버튼으로 해야 하며 adb screencap 으로는 콜백이 불리지 않음. 본 항목의 adb.screenshot 결과 이미지(evidence_dir/screenshots) 를 점검 보고서 증적으로 활용.
+      [Android] 자동 점검 adb.flag_secure·adb.screenshot 은 포그라운드 앱 창을 30초 주기로 조회하므로 로그인·계좌·OTP 등 민감 화면을 하나씩 띄워 둔 상태로 점검. adb.flag_secure 는 본 화면을 모두 기록해 비밀번호 입력 필드가 표시된 화면과 params sensitive_screens 에 적은 화면의 미설정만 취약으로 판정하고, 나머지 미설정 화면은 확인필요로 목록을 적음. 로그인 화면은 비밀번호가 점으로 가려져도 아이디, 인증번호, 방금 누른 글자가 화면에 그대로 보이므로 민감 화면으로 봄. 목록에서 스플래시·홈 등 비민감 화면을 제외하고 민감 정보를 표시하는 화면이 있으면 취약으로 판정. 민감 화면에서 FLAG_SECURE 미설정 창이 보고되면 같은 시점의 adb.screenshot 이미지를 증적으로 첨부. source.grep 은 설정 호출(Window 의 setFlags/addFlags, 컴파일러가 상수로 바꾼 8192·0x2000 포함)과 SurfaceView 계열의 setSecure(true) 만 인정하며 clearFlags(FLAG_SECURE)·Intent.addFlags·쿠키 setSecure 는 제외.
       [자동] hook.observe(screenshot_flags_android) 는 증적 전용(evidence_only): Window.setFlags/addFlags/clearFlags 의 FLAG_SECURE 설정·해제(secure-set, secure-cleared)를 30초 주기로 수집해 확인필요로만 기록하며 화면 전환 중 보호 해제 구간 확인에 활용. 판정은 adb.flag_secure 와 수동 확인(MASTG-TEST-0291 의 런타임 창 플래그).
+      [판정] 민감 화면이 캡처되거나 최근 앱 미리보기에 민감 값이 보이면 취약. 도구는 이 항목을 양호로 정하지 않음. 민감 화면을 빠짐없이 띄워 adb.flag_secure 증적에 모두 FLAG_SECURE 로 기록되고, 최근 앱 미리보기에도 민감 값이 보이지 않으면 양호. 민감 정보를 표시하는 화면이 없으면 해당없음.
     checks:
       - name: adb.flag_secure
         interval: 30
@@ -637,13 +958,19 @@ items:
       - name: source.grep
         params:
           mode: match_is_pass
+          support_only: true
           pass_summary: 화면 캡처 방지 API(FLAG_SECURE 설정 호출·setRecentsScreenshotEnabled·SurfaceView.setSecure) 적용 코드 확인
           absent_status: review
           absent_summary: 화면 캡처 방지 API 참조 없음 → 민감 화면 존재 시 스크린샷·백그라운드 스냅샷 노출 가능 (MASTG-TEST-0291)
           patterns:
-            - {regex: '(setFlags|addFlags)\s*\([^;\n]*FLAG_SECURE|(\|=?|\bor)\s*(WindowManager\.LayoutParams\.)?FLAG_SECURE\b', desc: WindowManager FLAG_SECURE 설정 호출 (clearFlags 제외)}
+            - {regex: '(?:\|=\s*|[^=!<>]=\s*(?:[\w.]{1,80}(?:\s*\||\s+or\b)\s*){1,8})(?:\w{1,40}\s*\.\s*){0,4}FLAG_SECURE\b(?!\s*\.\s*inv\b)|\.\s*flags\s*=\s*(?:\w{1,40}\s*\.\s*){0,4}FLAG_SECURE\b', desc: WindowManager FLAG_SECURE 설정 호출 (clearFlags 제외)}
+            - {regex: '(?:\bgetWindow\(\)|[wW]indow\d{0,3})(?:\s*\)){0,3}\s*(?:[?!]{1,2}\s*)?\.\s*(?:set|add)Flags\(\s*(?:[\w.!]{1,80}\s*\?\s*(?:0\s*:\s*)?)?(?:\d{1,10}\s*\|\s*){0,6}(?:(?:819[2-9]|8[2-9]\d\d|9\d{3}|1[0-5]\d{3}|16[0-2]\d\d|163[0-7]\d|1638[0-3]|139264|532480|2105344|4202496|8396800|16785408|67117056)|-2147475456|0[xX][\da-fA-F]{0,4}[2367abefABEF][\da-fA-F]{3})\b', desc: WindowManager FLAG_SECURE 설정 호출 (clearFlags 제외)}
+            - {regex: '(?:[aA]ttr\w{0,20}|[pP]arams?\w{0,6}|\blp\d{0,2})\.flags\s*(?:\|=\s*|=\s*[\w.]{1,80}\.flags\s*\|\s*)(?:(?:819[2-9]|8[2-9]\d\d|9\d{3}|1[0-5]\d{3}|16[0-2]\d\d|163[0-7]\d|1638[0-3]|139264|532480|2105344|4202496|8396800|16785408|67117056)|-2147475456|0[xX][\da-fA-F]{0,4}[2367abefABEF][\da-fA-F]{3})\b', desc: WindowManager FLAG_SECURE 설정 호출 (clearFlags 제외)}
+            - {regex: '\b(?:addFlags|setFlags(?=\s*\(\s*(?!0\s*,)))\s*\((?:[^()~]|\([^()]{0,200}\)){0,300}?\bFLAG_SECURE\b', desc: WindowManager FLAG_SECURE 설정 호출 (clearFlags 제외), multiline: true}
+            - {regex: '\bWindow\s+(?!\w{0,40}[wW]indow\d{0,3}\b)([\w$]{1,60})\s*[=),](?s:.{0,800}?)(?<![\w$.])\1\s*\.\s*(?:set|add)Flags\(\s*(?:[\w.!]{1,80}\s*\?\s*(?:0\s*:\s*)?)?(?:\d{1,10}\s*\|\s*){0,6}(?:(?:819[2-9]|8[2-9]\d\d|9\d{3}|1[0-5]\d{3}|16[0-2]\d\d|163[0-7]\d|1638[0-3]|139264|532480|2105344|4202496|8396800|16785408|67117056)|-2147475456|0[xX][\da-fA-F]{0,4}[2367abefABEF][\da-fA-F]{3})\b', desc: WindowManager FLAG_SECURE 설정 호출 (clearFlags 제외), multiline: true, exts: ['.java', '.kt']}
+            - {regex: '\bconst(?:/16)?\s+([vp]\d{1,3}),\s*0x[\da-f]{0,4}[2367abef][\da-f]{3}\b(?s:.{0,400}?)\{[vp]\d{1,3},\s*\1\b[^}\n]{0,40}\},\s*Landroid/view/Window;->(?:setFlags\(II\)|addFlags\(I\))V', desc: WindowManager FLAG_SECURE 설정 호출 (clearFlags 제외), multiline: true, exts: ['.smali']}
             - {regex: 'setRecentsScreenshotEnabled\(\s*false\s*\)', desc: 최근 앱 스냅샷 비활성화}
-            - {regex: '\w*([Ss]urface|[Tt]extureView|[Vv]ideoView|[Pp]review)\w*\s*\.\s*setSecure\(\s*true\s*\)', desc: SurfaceView 계열 setSecure(true) (쿠키 setSecure 제외)}
+            - {regex: '([Ss]urface|[Tt]extureView|[Vv]ideoView|[Pp]review)\w{0,60}\s*\.\s*setSecure\(\s*true\s*\)', desc: SurfaceView 계열 setSecure(true) (쿠키 setSecure 제외)}
             - {regex: 'SecureFlagPolicy\.SecureOn|securePolicy\s*=\s*SecureFlagPolicy', desc: Compose Dialog SecureFlagPolicy}
       - name: hook.observe
         interval: 30
@@ -652,7 +979,7 @@ items:
           scripts: [screenshot_flags_android]
           review_tags: [secure-set, secure-cleared]
           evidence_only: true
-          summary_review: "FLAG_SECURE 설정 {k}건·해제 관측 포함 → 전환 중 보호 해제 구간 확인 (판정은 adb.flag_secure)"
+          summary_review: "FLAG_SECURE 설정·해제 호출 {k}건({apis}; {tags}) → 전환 중 보호 해제 구간 확인 (판정은 adb.flag_secure)"
     refs: [https://mas.owasp.org/MASWE/MASVS-PLATFORM/MASWE-0038/]
 
   - id: PLATFORM-14
@@ -661,11 +988,12 @@ items:
     masvs: MASVS-PLATFORM-3
     maswe: [MASWE-0038]
     mastg: [MASTG-TEST-0290]
-    mtop10: [M8]
+    mtop10: [M9, M6]
     covers: [IOS-08, COMMON-03]
     platform: [ios]
     severity: medium
     method: hybrid
+    manual_list: true
     tags: [ui, screenshot, ios-ui, background-snapshot]
     description: >
       앱이 백그라운드로 전환될 때 iOS 가 앱 전환기용으로 저장하는 스냅샷에 민감 화면이 그대로 남거나, 스크린샷(userDidTakeScreenshotNotification)·
@@ -678,12 +1006,14 @@ items:
       [iOS] 스크린샷·녹화 대응: UIApplication.userDidTakeScreenshotNotification 관찰자 등록 여부와 대응(경고·민감 필드 마스킹), UIScreen.main.isCaptured 및 capturedDidChangeNotification 으로 화면 녹화·미러링 시 민감 뷰를 숨기는지 확인. isSecureTextEntry 필드는 시스템이 스크린샷에서 자동으로 가리므로 민감 UILabel·이미지 영역의 처리 여부가 핵심. 본 항목의 ios.screenshot 결과(evidence_dir/screenshots, 대시보드 /evidence/ 경로로 열람) 를 증적으로 활용하고 백그라운드 전환 시 커버 뷰 추가·스크린샷 알림 관찰자 등록은 hook.observe(background_snapshot_ios) 증적으로 확인.
       [iOS] 자동 점검 ios.screenshot 은 libimobiledevice idevicescreenshot(screenshotr 서비스) 으로 30초 주기 캡처하며 개발자 디스크 이미지 마운트가 전제. iOS 17 이상은 screenshotr 가 lockdownd 서비스로 노출되지 않아(personalized DDI + RSD 터널 필요) 플러그인이 ProductVersion 을 확인해 확인필요로 1회 기록하고 재시도를 중단하므로 pymobiledevice3 로 대체 캡처(`sudo pymobiledevice3 remote tunneld` 실행 상태에서 `pymobiledevice3 developer dvt screenshot <파일>.png`, 필요 시 `pymobiledevice3 mounter auto-mount`) 하거나 기기에서 직접 캡처해 evidence_dir/screenshots 에 보관하고 비고에 경로를 기재.
       [자동] hook.observe(background_snapshot_ios) 는 증적 전용(evidence_only): applicationDidEnterBackground/sceneWillResignActive 시점의 커버 뷰 추가·rootViewController 숨김·userDidTakeScreenshotNotification 관찰자·isCaptured 검사(background, cover-added, root-hidden, screenshot-observer, capture-check)를 30초 주기로 수집해 확인필요로만 기록. 판정은 스냅샷 파일(SplashBoard) 확인과 ios.screenshot 증적으로 확정(MASTG-TEST-0290).
+      [판정] 앱 전환 화면이나 스냅샷 파일에서 잔액·카드번호·인증번호·개인정보를 읽을 수 있으면 취약. 민감 화면마다 가림막만 보이면 양호(화면 녹화·미러링 중 값이 가려지는지도 함께 기록), 민감한 값을 표시하는 화면이 없으면 해당없음.
     checks:
       - name: ios.screenshot
         interval: 30
       - name: ios.binary_strings
         params:
           mode: match_is_pass
+          support_only: true
           pass_summary: 스크린샷·화면 캡처 대응 API 참조 확인
           absent_status: review
           absent_summary: 스크린샷·화면 캡처 대응 API 참조 없음 → 생명주기 메서드(applicationDidEnterBackground 등) 참조만으로는 마스킹 구현을 인정하지 않으므로 커버 뷰 처리 여부를 소스와 앱 전환기 스냅샷에서 확인 (MASTG-TEST-0290)
@@ -694,11 +1024,12 @@ items:
       - name: source.grep
         params:
           mode: match_is_pass
+          support_only: true
           pass_summary: 백그라운드 마스킹·스크린샷 대응 구현 확인
           absent_status: review
           absent_summary: 백그라운드 마스킹·스크린샷 대응 구현 없음 → Xcode 템플릿 생명주기 스텁(applicationDidEnterBackground 등)과 범용 블러 뷰는 인정하지 않으므로 전환 시 커버 뷰 처리 여부와 앱 전환기 스냅샷을 기기에서 확인
           patterns:
-            - {regex: '(willResignActive|didEnterBackground|WillResignActive|DidEnterBackground)[^\n]*(blur|Blur|cover|Cover|mask|Mask|privacy|Privacy|obscur|Obscur|snapshot|Snapshot|secure|Secure|hideSensitive|hideContent)|(blur|Blur|cover|Cover|mask|Mask|privacy|Privacy|obscur|Obscur|snapshot|Snapshot|secure|Secure|hideSensitive|hideContent)[^\n]*(willResignActive|didEnterBackground|WillResignActive|DidEnterBackground)', desc: 백그라운드 전환 시 마스킹 처리 연결 (핸들러·뷰 명칭 기준)}
+            - {regex: '(?:[wW]illResignActive|[dD]idEnterBackground)(?:(?![wW]illResignActive|[dD]idEnterBackground)[^\n])*?(?:[bB]lur|[cC]over|[mM]ask|[pP]rivacy|[oO]bscur|[sS]napshot|[sS]ecure|hideSensitive|hideContent)|(?:[bB]lur|[cC]over|[mM]ask|[pP]rivacy|[oO]bscur|[sS]napshot|[sS]ecure|hideSensitive|hideContent)(?:(?![bB]lur|[cC]over|[mM]ask|[pP]rivacy|[oO]bscur|[sS]napshot|[sS]ecure|hideSensitive|hideContent)[^\n])*?(?:[wW]illResignActive|[dD]idEnterBackground)', desc: 백그라운드 전환 시 마스킹 처리 연결 (핸들러·뷰 명칭 기준)}
             - {regex: 'userDidTakeScreenshotNotification|capturedDidChangeNotification|isCaptured', desc: 스크린샷·화면 녹화 감지}
             - {regex: 'ignoreSnapshotOnNextApplicationLaunch', desc: 스냅샷 무시 지정}
       - name: hook.observe
@@ -708,7 +1039,7 @@ items:
           scripts: [background_snapshot_ios]
           review_tags: [background, cover-added, root-hidden, screenshot-observer, capture-check]
           evidence_only: true
-          summary_review: "백그라운드 전환 {n}회 중 커버 뷰 추가·스크린샷 알림 관찰자 등록 {k}건 → 스냅샷 파일(SplashBoard) 확인과 함께 판정"
+          summary_review: "백그라운드 전환·화면 가림·캡처 감지 관련 호출 {k}건({apis}; {tags}) → 스냅샷 파일(SplashBoard) 확인과 함께 판정"
     refs: [https://mas.owasp.org/MASWE/MASVS-PLATFORM/MASWE-0038/]
 
   - id: PLATFORM-15
@@ -721,6 +1052,7 @@ items:
     platform: [android, ios]
     severity: medium
     method: hybrid
+    manual_list: true
     tags: [ui, overlay, tapjacking]
     description: >
       앱이 로그인, 결제 승인, 권한 허용 등 민감 화면을 공격자 창이 전체 또는 부분적으로 가리는 오버레이(탭재킹) 공격으로부터 보호하지
@@ -733,10 +1065,12 @@ items:
       [Android] MASTG-TEST-0340: apktool 리소스 res/layout 과 jadx 소스에서 민감 버튼·입력 뷰의 android:filterTouchesWhenObscured="true", setFilterTouchesWhenObscured(true), onFilterTouchEventForSecurity 오버라이드(FLAG_WINDOW_IS_OBSCURED / FLAG_WINDOW_IS_PARTIALLY_OBSCURED 검사), Window.setHideOverlayWindows(true) 호출 여부 확인. 동적: SYSTEM_ALERT_WINDOW 권한을 가진 테스트 오버레이 앱(투명 TYPE_APPLICATION_OVERLAY 창) 을 띄운 상태에서 로그인·이체 승인 버튼이 터치를 처리하는지 확인(보호 시 터치 무시 또는 경고). `adb shell appops set <overlay-pkg> SYSTEM_ALERT_WINDOW allow` 로 권한 부여. setHideOverlayWindows·setFilterTouchesWhenObscured 호출은 hook.observe(accessibility_android) 증적(overlay-protection)으로 확인. 접근성 서비스를 이용한 화면 조작은 PLATFORM-16 과 연계.
       [iOS] MASTG v2 테스트 미정의 → MASWE-0039 설명 기반. 비탈옥 iOS 는 타 앱이 창을 겹쳐 그릴 수 없으므로 탈옥 환경(트윅에 의한 UI 주입) 여부를 RESILIENCE 항목과 연계해 확인하고, 앱 내부에서 WebView·커스텀 팝업·SFSafariViewController 가 민감 화면 위에 겹쳐 사용자를 오도할 수 있는 구조인지, 민감 동작 승인 화면이 시스템 인증(LAContext, ASAuthorizationController) 을 거치는지 확인.
       [자동] hook.observe(accessibility_android) 는 증적 전용(evidence_only): 오버레이 보호 설정 호출(setHideOverlayWindows·setFilterTouchesWhenObscured, overlay-protection)을 30초 주기로 수집해 확인필요로만 기록하며 민감 화면 전체 적용 여부는 수동 확인. MASTG 동적 테스트 없음, 런타임 증적은 참고용 (판정은 정적 점검·수동 확인).
+      [판정] 오버레이 창을 띄운 상태에서 로그인·이체 승인 버튼이 터치를 처리하면 취약, iOS 는 앱 안의 웹 화면·팝업이 시스템 인증이 없는 승인 화면을 가릴 수 있으면 취약. 터치가 무시되거나 오버레이가 숨겨지거나 경고가 나오면 양호(iOS 는 가릴 수 없거나 시스템 인증을 거치면 양호), 민감한 동작을 승인하는 화면이 없으면 해당없음.
     checks:
       - name: source.grep
         params:
           mode: match_is_pass
+          support_only: true
           pass_summary: 오버레이 공격 보호 API(filterTouchesWhenObscured 등) 참조 확인
           absent_status: review
           absent_summary: 오버레이 보호 API 참조 없음 → 민감 화면에서 탭재킹 가능 여부를 오버레이 테스트 앱으로 확인 (MASTG-TEST-0340)
@@ -751,7 +1085,7 @@ items:
           scripts: [accessibility_android]
           review_tags: [overlay-protection]
           evidence_only: true
-          summary_review: "오버레이 보호 설정 호출 {k}건(setHideOverlayWindows·setFilterTouchesWhenObscured) → 민감 화면 전체 적용 여부 확인"
+          summary_review: "오버레이 보호 설정·해제 호출 {k}건({apis}; {tags}) → 전달 값과 민감 화면 전체 적용 여부 확인"
     refs: [https://mas.owasp.org/MASWE/MASVS-PLATFORM/MASWE-0039/, https://mas.owasp.org/MASWE/MASVS-PLATFORM/MASWE-0036/]
 
   - id: PLATFORM-16
@@ -760,10 +1094,11 @@ items:
     masvs: MASVS-PLATFORM-3
     maswe: [MASWE-0040]
     mastg: [MASTG-TEST-0316, MASTG-TEST-0403, MASTG-TEST-0404]
-    mtop10: [M8]
+    mtop10: [M9, M6]
     platform: [android, ios]
     severity: medium
     method: hybrid
+    manual_list: true
     tags: [ui, accessibility]
     description: >
       앱이 민감 데이터를 표시·입력하는 뷰를 접근성 API 에 불필요하게 노출해 악성 또는 과도한 권한의 접근성 서비스가 화면 내용과 입력값을
@@ -772,27 +1107,35 @@ items:
       importantForAccessibility, 비밀번호 필드의 inputType, iOS 의 isAccessibilityElement·accessibilityElementsHidden·
       accessibilityLabel 설정과 접근성 서비스 활성 상태에서의 런타임 동작.
     howto: |
-      [Android] MASTG-TEST-0403: apktool 리소스와 jadx 소스에서 민감 뷰의 android:accessibilityDataSensitive="accessibilityDataSensitiveYes" / setAccessibilityDataSensitive(ACCESSIBILITY_DATA_SENSITIVE_YES)(API 34 이상), android:importantForAccessibility="no" / setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO) 적용 여부와 비밀번호 필드의 inputType(textPassword 는 접근성 이벤트에서 마스킹) 확인. MASTG-TEST-0404/MASTG-TEST-0316: 테스트용 AccessibilityService(TYPE_VIEW_TEXT_CHANGED, TYPE_WINDOW_CONTENT_CHANGED 수신, AccessibilityNodeInfo 덤프) 또는 `adb shell uiautomator dump` 로 민감 화면의 노드 텍스트에 비밀번호·OTP·계좌번호가 포함되는지 확인하고, 앱이 접근성 서비스 활성 상태(`adb shell settings get secure enabled_accessibility_services`) 를 탐지해 경고·차단하는지 확인. setAccessibilityDataSensitive 호출과 뷰 계층의 민감 뷰 보호 여부는 hook.observe(accessibility_android) 증적으로 확인.
-      [iOS] MASTG v2 테스트 미정의 → MASWE-0040 설명 기반. 소스에서 민감 UILabel/UITextField 의 isAccessibilityElement = false, accessibilityElementsHidden, accessibilityLabel 에 민감 값 대신 설명 문구를 지정하는지, isSecureTextEntry 적용 여부 확인(실행파일의 isAccessibilityElement 셀렉터는 로고·장식 뷰 처리에도 쓰이므로 자동 판정 근거로 쓰지 않음). 기기에서 VoiceOver 를 켜고 로그인·계좌 화면을 탐색해 읽어 주는 내용에 비밀번호·카드번호 전체가 포함되는지 확인하고 Xcode Accessibility Inspector 또는 objection `ios ui dump` 로 접근성 트리의 민감 값 포함 여부 확인.
-      [자동] hook.observe(accessibility_android; 스크립트 파라미터 sensitive_hints·dump_delay_ms 기본 1500, hooks.params 로 조정) 가 Activity 표시 후 뷰 계층을 수집해 민감 추정 뷰(비밀번호 inputType·민감 hint)의 isAccessibilityDataSensitive 값과 setAccessibilityDataSensitive 호출을 30초 주기로 집계해 민감 뷰의 보호 미적용(sensitive-view-not-protected)은 취약, 뷰 계층 수집·접근성 설정 호출·Android 13 이하 API 미지원(hierarchy, a11y-setting, unsupported)은 확인필요로 1차 판정(MASTG-TEST-0403/0404). iOS 는 스크립트 미제공으로 수동 점검. 잔여 수동 단계: 스크린샷과 대조해 민감 뷰 확정, uiautomator/VoiceOver 로 접근성 트리 평문 노출 확인.
+      [Android] MASTG-TEST-0403: apktool 리소스와 jadx 소스에서 민감 뷰의 android:accessibilityDataSensitive="accessibilityDataSensitiveYes" / setAccessibilityDataSensitive(ACCESSIBILITY_DATA_SENSITIVE_YES)(API 34 이상), android:importantForAccessibility="no" / setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO) 적용 여부와 비밀번호 필드의 inputType(textPassword 는 접근성 이벤트에서 마스킹) 확인. MASTG-TEST-0404/MASTG-TEST-0316: 테스트용 AccessibilityService(TYPE_VIEW_TEXT_CHANGED, TYPE_WINDOW_CONTENT_CHANGED 수신, AccessibilityNodeInfo 덤프) 또는 `adb shell uiautomator dump` 로 민감 화면의 노드 텍스트에 비밀번호·OTP·계좌번호가 포함되는지 확인하고, 앱이 접근성 서비스 활성 상태(`adb shell settings get secure enabled_accessibility_services`) 를 탐지해 경고·차단하는지 확인. setAccessibilityDataSensitive 호출과 뷰 계층의 민감 뷰 보호 여부는 hook.observe(accessibility_android) 증적으로 확인. Android 13 이하는 이 속성이 없으므로 화면에 표시하는 값 자체를 가리는지로 판단.
+      [Android] 화면 자동 조작: 시험용 접근성 앱이나 `adb shell input` 으로 송금·결제를 처음부터 끝까지 진행해 생체 인증, 기기 잠금 해제, 사람의 확인을 요구하는 단계가 있는지 확인. 외부 키보드: 다른 회사의 키보드를 설치하고 PIN·카드번호 입력 칸이 앱 자체 키패드를 쓰는지 확인.
+      [iOS] MASTG v2 테스트 미정의 → MASWE-0040 설명 기반. 소스에서 민감 UILabel/UITextField 의 isAccessibilityElement = false, accessibilityElementsHidden, accessibilityLabel 에 민감 값 대신 설명 문구를 지정하는지, isSecureTextEntry 적용 여부 확인(실행파일의 isAccessibilityElement 셀렉터는 로고·장식 뷰 처리에도 쓰이므로 자동 판정 근거로 쓰지 않음). 기기에서 VoiceOver 를 켜고 로그인·계좌 화면을 탐색해 읽어 주는 내용에 비밀번호·카드번호 전체가 포함되는지 확인하고 Xcode Accessibility Inspector 또는 objection `ios ui dump` 로 접근성 트리의 민감 값 포함 여부 확인. 외부 키보드를 켠 상태에서 PIN·카드번호 입력 칸이 외부 키보드를 거부하는지 확인(shouldAllowExtensionPointIdentifier, PLATFORM-04 연계).
+      [자동] hook.observe(accessibility_android; 스크립트 파라미터 sensitive_hints·dump_delay_ms 기본 1500, hooks.params 로 조정) 가 Activity 표시 후 뷰 계층을 수집해 민감 추정 뷰(비밀번호 inputType·민감 id·hint)의 isAccessibilityDataSensitive 값과 setAccessibilityDataSensitive 호출을 30초 주기로 집계해 글자를 가리지 않은 비밀번호 입력 칸의 보호 미적용(sensitive-view-not-protected)은 취약, 글자를 가린 비밀번호 입력 칸(접근성 서비스에는 화면에 보이는 대로 점으로 전달되지만, 기기의 '비밀번호 표시' 설정이 켜져 있으면 방금 누른 글자가 잠깐 읽힐 수 있어 이 칸에도 accessibilityDataSensitive 를 권고)과 id·hint 로만 추정한 뷰의 보호 미적용(sensitive-view-unconfirmed), 뷰 계층 수집·접근성 설정 호출·Android 13 이하 API 미지원(hierarchy, a11y-setting, unsupported)은 확인필요로 1차 판정(MASTG-TEST-0403/0404). iOS 는 스크립트 미제공으로 수동 점검. 잔여 수동 단계: 스크린샷과 대조해 민감 뷰 확정, uiautomator/VoiceOver 로 접근성 트리 평문 노출 확인.
+      [판정] 시험용 접근성 서비스(isAccessibilityTool 미선언)에 비밀번호·인증번호·계좌번호·잔액이 그대로 나오거나 자동 조작만으로 송금·결제가 끝나면 취약, iOS 는 VoiceOver 가 비밀번호나 카드번호 전체를 읽으면 취약. 민감한 값이 가려지거나 전달되지 않고 송금·결제에 사람의 인증이 필요하면 양호, 민감한 값과 거래를 다루는 화면이 없으면 해당없음.
     checks:
       - name: source.grep
         params:
           mode: match_is_pass
+          support_only: true
           pass_summary: 민감 뷰 접근성 노출 제한(accessibilityDataSensitive 또는 민감 필드의 접근성 숨김) 적용 확인
           absent_status: review
           absent_summary: 민감 뷰 접근성 노출 제한 코드 없음 → 로고·장식 뷰의 접근성 제외는 인정하지 않으므로 민감 뷰가 접근성 트리에 평문으로 노출되는지 uiautomator/VoiceOver 로 확인 (MASTG-TEST-0403)
           patterns:
-            - {regex: 'accessibilityDataSensitive|setAccessibilityDataSensitive\(|ACCESSIBILITY_DATA_SENSITIVE_YES', desc: Android accessibilityDataSensitive 적용}
-            - {regex: '(importantForAccessibility\s*=\s*"no|IMPORTANT_FOR_ACCESSIBILITY_NO|setImportantForAccessibility\()[^\n]*(password|passwd|pwd|\\bpin|pin\\b|\\botp|otp\\b|card|account|acct|secret|ssn|balance|token|credential|secure)|(password|passwd|pwd|\\bpin|pin\\b|\\botp|otp\\b|card|account|acct|secret|ssn|balance|token|credential|secure)[^\n]*(importantForAccessibility\s*=\s*"no|IMPORTANT_FOR_ACCESSIBILITY_NO|setImportantForAccessibility\()', desc: 민감 필드의 Android importantForAccessibility 제한, flags: i}
-            - {regex: '(isAccessibilityElement\s*=\s*false|accessibilityElementsHidden\s*=\s*true|setIsAccessibilityElement:\s*NO|accessibilityHidden\(\s*true)[^\n]*(password|passwd|pwd|\\bpin|pin\\b|\\botp|otp\\b|card|account|acct|secret|ssn|balance|token|credential|secure)|(password|passwd|pwd|\\bpin|pin\\b|\\botp|otp\\b|card|account|acct|secret|ssn|balance|token|credential|secure)[^\n]*(isAccessibilityElement\s*=\s*false|accessibilityElementsHidden\s*=\s*true|setIsAccessibilityElement:\s*NO|accessibilityHidden\(\s*true)', desc: 민감 뷰의 iOS 접근성 요소 숨김, flags: i}
+            # no·auto(숫자 2·0)는 제한을 적용하지 않는 값이므로 세지 않고 usage_patterns 에서 알린다
+            - {regex: 'accessibilityDataSensitive(?!(?:No|Auto)\b|["'']?\s*[=:>]\s*["'']?(?:[\w.]*(?:No|Auto|_NO|_AUTO)|no|auto|0|2|0x0*[02])\b)|setAccessibilityDataSensitive\((?!(?:[^(),;\n]{0,80},)?\s*(?:[\w.]*(?:_NO|_AUTO)|0|2|0x0*[02])\s*\))|ACCESSIBILITY_DATA_SENSITIVE_YES', desc: Android accessibilityDataSensitive 적용}
+            - {regex: '(?:importantForAccessibility\s*=\s*"no|IMPORTANT_FOR_ACCESSIBILITY_NO|setImportantForAccessibility\((?!(?:(?:[^(),;\n]|\([^()\n]{0,100}\)){0,200},)?\s*(?:[01]\s*\)|I\)|[\w.]*_(?:YES|AUTO)\b)))[^\n<>;]{0,300}(?:[pP]ass(?:wor|w)d|PASSW(?:OR)?D|[pP]wd|PWD|[sS]ecret|SECRET|[sS]sn|SSN|[bB]alance|BALANCE|[tT]oken|TOKEN|[cC]redential|CREDENTIAL|[sS]ecure|SECURE|(?:pin(?<![A-Za-z]pin)|otp(?<![A-Za-z]otp)|totp(?<![A-Za-z]totp)|Pin(?<![A-Z]Pin)(?<!mapPin)(?<!dropPin)|Otp(?<![A-SU-Z]Otp)|cv[cv](?<![A-Za-z]cv[cv])|Cv[cv](?<![A-Z]Cv[cv]))(?:code|number|num|no|value|input|field|view|edit|text|box)?\d{0,2}(?![a-z])(?!_?(?:[iI]con|[iI]mg|[iI]mage|[mM]arker|[bB]oard|[bB]adge|[dD]rawable))|(?:PIN(?<![A-Z]PIN)|OTP(?<![A-SU-Z]OTP)|CV[CV](?<![A-Z]CV[CV]))(?![A-Za-z])(?!_?(?:[iI]con|[iI]mg|[iI]mage|[mM]arker|[bB]oard|[bB]adge|[dD]rawable))|(?:[cC]ard|[aA]cc(?:oun)?t)_?[nN](?:um(?:ber)?|o)(?:value|input|field|view|edit|text|box)?(?![a-z])(?!_?(?:[iI]con|[iI]mg|[iI]mage|[mM]arker|[bB]oard|[bB]adge|[dD]rawable))|(?:CARD|ACC(?:OUN)?T)_?N(?:UM(?:BER)?|O)(?![A-Za-z])(?!_?(?:[iI]con|[iI]mg|[iI]mage|[mM]arker|[bB]oard|[bB]adge|[dD]rawable)))|(?:[pP]ass(?:wor|w)d|PASSW(?:OR)?D|[pP]wd|PWD|[sS]ecret|SECRET|[sS]sn|SSN|[bB]alance|BALANCE|[tT]oken|TOKEN|[cC]redential|CREDENTIAL|[sS]ecure|SECURE|(?:pin(?<![A-Za-z]pin)|otp(?<![A-Za-z]otp)|totp(?<![A-Za-z]totp)|Pin(?<![A-Z]Pin)(?<!mapPin)(?<!dropPin)|Otp(?<![A-SU-Z]Otp)|cv[cv](?<![A-Za-z]cv[cv])|Cv[cv](?<![A-Z]Cv[cv]))(?:code|number|num|no|value|input|field|view|edit|text|box)?\d{0,2}(?![a-z])(?!_?(?:[iI]con|[iI]mg|[iI]mage|[mM]arker|[bB]oard|[bB]adge|[dD]rawable))|(?:PIN(?<![A-Z]PIN)|OTP(?<![A-SU-Z]OTP)|CV[CV](?<![A-Z]CV[CV]))(?![A-Za-z])(?!_?(?:[iI]con|[iI]mg|[iI]mage|[mM]arker|[bB]oard|[bB]adge|[dD]rawable))|(?:[cC]ard|[aA]cc(?:oun)?t)_?[nN](?:um(?:ber)?|o)(?:value|input|field|view|edit|text|box)?(?![a-z])(?!_?(?:[iI]con|[iI]mg|[iI]mage|[mM]arker|[bB]oard|[bB]adge|[dD]rawable))|(?:CARD|ACC(?:OUN)?T)_?N(?:UM(?:BER)?|O)(?![A-Za-z])(?!_?(?:[iI]con|[iI]mg|[iI]mage|[mM]arker|[bB]oard|[bB]adge|[dD]rawable)))[^\n<>;]{0,300}(?:importantForAccessibility\s*=\s*"no|IMPORTANT_FOR_ACCESSIBILITY_NO|setImportantForAccessibility\((?!(?:(?:[^(),;\n]|\([^()\n]{0,100}\)){0,200},)?\s*(?:[01]\s*\)|I\)|[\w.]*_(?:YES|AUTO)\b)))', desc: 민감 필드의 Android importantForAccessibility 제한, multiline: true}
+            - {regex: '<[\w.]+(?=\s)(?=(?:"[^"<]{0,2000}"|''[^''<]{0,2000}''|[^<>"'']){0,3000}?\s\w+:importantForAccessibility\s*=\s*"no)(?=(?:"[^"<]{0,2000}"|''[^''<]{0,2000}''|[^<>"'']){0,3000}?\s\w+:(?:id|hint)\s*=\s*"[^"]*(?:[pP]ass(?:wor|w)d|PASSW(?:OR)?D|[pP]wd|PWD|[sS]ecret|SECRET|[sS]sn|SSN|[bB]alance|BALANCE|[tT]oken|TOKEN|[cC]redential|CREDENTIAL|[sS]ecure|SECURE|(?:pin(?<![A-Za-z]pin)|otp(?<![A-Za-z]otp)|totp(?<![A-Za-z]totp)|Pin(?<![A-Z]Pin)(?<!mapPin)(?<!dropPin)|Otp(?<![A-SU-Z]Otp)|cv[cv](?<![A-Za-z]cv[cv])|Cv[cv](?<![A-Z]Cv[cv]))(?:code|number|num|no|value|input|field|view|edit|text|box)?\d{0,2}(?![a-z])(?!_?(?:[iI]con|[iI]mg|[iI]mage|[mM]arker|[bB]oard|[bB]adge|[dD]rawable))|(?:PIN(?<![A-Z]PIN)|OTP(?<![A-SU-Z]OTP)|CV[CV](?<![A-Z]CV[CV]))(?![A-Za-z])(?!_?(?:[iI]con|[iI]mg|[iI]mage|[mM]arker|[bB]oard|[bB]adge|[dD]rawable))|(?:[cC]ard|[aA]cc(?:oun)?t)_?[nN](?:um(?:ber)?|o)(?:value|input|field|view|edit|text|box)?(?![a-z])(?!_?(?:[iI]con|[iI]mg|[iI]mage|[mM]arker|[bB]oard|[bB]adge|[dD]rawable))|(?:CARD|ACC(?:OUN)?T)_?N(?:UM(?:BER)?|O)(?![A-Za-z])(?!_?(?:[iI]con|[iI]mg|[iI]mage|[mM]arker|[bB]oard|[bB]adge|[dD]rawable))))', desc: 민감 필드의 Android importantForAccessibility 제한, multiline: true, exts: ['.xml']}
+            - {regex: '(?:isAccessibilityElement\s*=\s*false|accessibilityElementsHidden\s*=\s*true|setIsAccessibilityElement:\s*NO|accessibilityHidden\(\s*true)[^\n<>;]{0,300}(?:[pP]ass(?:wor|w)d|PASSW(?:OR)?D|[pP]wd|PWD|[sS]ecret|SECRET|[sS]sn|SSN|[bB]alance|BALANCE|[tT]oken|TOKEN|[cC]redential|CREDENTIAL|[sS]ecure|SECURE|(?:pin(?<![A-Za-z]pin)|otp(?<![A-Za-z]otp)|totp(?<![A-Za-z]totp)|Pin(?<![A-Z]Pin)(?<!mapPin)(?<!dropPin)|Otp(?<![A-SU-Z]Otp)|cv[cv](?<![A-Za-z]cv[cv])|Cv[cv](?<![A-Z]Cv[cv]))(?:code|number|num|no|value|input|field|view|edit|text|box)?\d{0,2}(?![a-z])(?!_?(?:[iI]con|[iI]mg|[iI]mage|[mM]arker|[bB]oard|[bB]adge|[dD]rawable))|(?:PIN(?<![A-Z]PIN)|OTP(?<![A-SU-Z]OTP)|CV[CV](?<![A-Z]CV[CV]))(?![A-Za-z])(?!_?(?:[iI]con|[iI]mg|[iI]mage|[mM]arker|[bB]oard|[bB]adge|[dD]rawable))|(?:[cC]ard|[aA]cc(?:oun)?t)_?[nN](?:um(?:ber)?|o)(?:value|input|field|view|edit|text|box)?(?![a-z])(?!_?(?:[iI]con|[iI]mg|[iI]mage|[mM]arker|[bB]oard|[bB]adge|[dD]rawable))|(?:CARD|ACC(?:OUN)?T)_?N(?:UM(?:BER)?|O)(?![A-Za-z])(?!_?(?:[iI]con|[iI]mg|[iI]mage|[mM]arker|[bB]oard|[bB]adge|[dD]rawable)))|(?:[pP]ass(?:wor|w)d|PASSW(?:OR)?D|[pP]wd|PWD|[sS]ecret|SECRET|[sS]sn|SSN|[bB]alance|BALANCE|[tT]oken|TOKEN|[cC]redential|CREDENTIAL|[sS]ecure|SECURE|(?:pin(?<![A-Za-z]pin)|otp(?<![A-Za-z]otp)|totp(?<![A-Za-z]totp)|Pin(?<![A-Z]Pin)(?<!mapPin)(?<!dropPin)|Otp(?<![A-SU-Z]Otp)|cv[cv](?<![A-Za-z]cv[cv])|Cv[cv](?<![A-Z]Cv[cv]))(?:code|number|num|no|value|input|field|view|edit|text|box)?\d{0,2}(?![a-z])(?!_?(?:[iI]con|[iI]mg|[iI]mage|[mM]arker|[bB]oard|[bB]adge|[dD]rawable))|(?:PIN(?<![A-Z]PIN)|OTP(?<![A-SU-Z]OTP)|CV[CV](?<![A-Z]CV[CV]))(?![A-Za-z])(?!_?(?:[iI]con|[iI]mg|[iI]mage|[mM]arker|[bB]oard|[bB]adge|[dD]rawable))|(?:[cC]ard|[aA]cc(?:oun)?t)_?[nN](?:um(?:ber)?|o)(?:value|input|field|view|edit|text|box)?(?![a-z])(?!_?(?:[iI]con|[iI]mg|[iI]mage|[mM]arker|[bB]oard|[bB]adge|[dD]rawable))|(?:CARD|ACC(?:OUN)?T)_?N(?:UM(?:BER)?|O)(?![A-Za-z])(?!_?(?:[iI]con|[iI]mg|[iI]mage|[mM]arker|[bB]oard|[bB]adge|[dD]rawable)))[^\n<>;]{0,300}(?:isAccessibilityElement\s*=\s*false|accessibilityElementsHidden\s*=\s*true|setIsAccessibilityElement:\s*NO|accessibilityHidden\(\s*true)', desc: 민감 뷰의 iOS 접근성 요소 숨김, multiline: true}
+          usage_patterns:
+            - regex: '\baccessibilityDataSensitive["'']?\s*[=:>]\s*["'']?(?:[\w.]{0,60}(?:No|Auto|_NO|_AUTO)|no|auto|0|2|0x0*[02])\b|\bsetAccessibilityDataSensitive\((?:[^(),;\n]{0,80},)?\s*(?:[\w.]{0,60}(?:_NO|_AUTO)|0|2|0x0*[02])\s*\)'
+              desc: 접근성 서비스 제한을 적용하지 않는 값 (accessibilityDataSensitive no·auto)
       - name: hook.observe
         interval: 30
         timeout: 30
         params:
           scripts: [accessibility_android]
           fail_tags: [sensitive-view-not-protected]
-          review_tags: [hierarchy, a11y-setting, unsupported]
-          summary_fail: "민감 추정 뷰(비밀번호 inputType·민감 hint) {k}건 isAccessibilityDataSensitive=false → 접근성 서비스가 입력값·표시값 수집 가능"
-          summary_review: "뷰 계층 {n}개 수집(민감 여부 미확정 또는 Android 13 이하 API 미지원) → 스크린샷과 대조해 민감 뷰 확정"
+          review_tags: [sensitive-view-unconfirmed, hierarchy, a11y-setting, unsupported]
+          summary_fail: "글자를 가리지 않은 비밀번호 입력 칸 {k}건 isAccessibilityDataSensitive=false → 접근성 서비스가 입력한 비밀번호를 그대로 수집 가능"
+          summary_review: "뷰 계층·접근성 설정 관측 {k}건({apis}; {tags}) → 스크린샷과 대조해 민감 뷰 확정 (unsupported 태그는 Android 13 이하의 보호 API 미지원)"
     refs: [https://mas.owasp.org/MASWE/MASVS-PLATFORM/MASWE-0040/]

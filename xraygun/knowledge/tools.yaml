@@ -1,0 +1,60 @@
+# [수동] 저장소 안내(manual_stores.yaml)에서 쓰는 도구.
+# install: 설치 방법 (명령 또는 공식 사이트), use: 쓰는 곳, probe: PATH 에서 찾을 실행 파일 이름 (하나라도 있으면 설치된 것으로 봄)
+# adb, ssh, tar, python 처럼 다른 화면에서 이미 확인하거나 운영체제에 들어 있는 것은 적지 않는다.
+
+objection:
+  install: pip install objection
+  use: Keystore 키 속성 보기, 시험용 APK 만들고 서명하기
+  probe: [objection]
+apktool:
+  install: apktool.org
+  use: objection이 시험용 APK를 만들 때 사용
+  probe: [apktool]
+frida:
+  install: pip install frida-tools
+  use: 앱이 다루는 값을 출력하는 스크립트 실행
+  probe: [frida]
+jadx:
+  install: github.com/skylot/jadx
+  use: APK를 코드로 열어 키 설정 확인
+  probe: [jadx-gui, jadx]
+sqlcipher:
+  install: github.com/sqlcipher/sqlcipher (Windows는 sqlitebrowser.org의 DB Browser for SQLCipher)
+  use: 찾은 키로 암호화 DB 열기
+  probe: [sqlcipher]
+sqlite3:
+  install: sqlite.org
+  use: DB 파일 조회
+  probe: [sqlite3]
+protoc:
+  install: protobuf.dev
+  use: protobuf로 저장된 값 풀기
+  probe: [protoc]
+exiftool:
+  install: exiftool.org
+  use: 사진에 남은 위치 정보 읽기
+  probe: [exiftool]
+pdftotext:
+  install: poppler.freedesktop.org
+  use: PDF 본문을 글자로 출력
+  probe: [pdftotext]
+scrcpy:
+  install: github.com/Genymobile/scrcpy
+  use: 휴대폰 화면과 클립보드를 PC로 연결
+  probe: [scrcpy]
+docker:
+  install: docs.docker.com
+  use: ObjectBox 뷰어 실행
+  probe: [docker]
+brotli:
+  install: github.com/google/brotli
+  use: br로 압축한 캐시 풀기
+  probe: [brotli]
+zstd:
+  install: github.com/facebook/zstd
+  use: zstd로 압축한 캐시 풀기
+  probe: [zstd]
+pymobiledevice3:
+  install: pip install pymobiledevice3
+  use: iPhone 백업, 오류 보고서, SSH 연결, 파일 복사
+  probe: [pymobiledevice3]

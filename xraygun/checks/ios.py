@@ -2,6 +2,7 @@
 
 실기기 점검은 탈옥 없이 가능한 범위(기기 정보, 설치 앱 목록, 시스템 로그, 스크린샷)를 대상으로 한다.
 필요 도구: idevice_id, ideviceinfo, ideviceinstaller, idevicesyslog, idevicescreenshot (libimobiledevice).
+idevice_id·ideviceinfo 가 없는 PC(Windows)에서는 연결 확인과 기본 기기 정보를 usbmuxd 에 직접 묻는다 (xraygun.usbmux). 나머지는 도구가 있어야 한다.
 
 도구 버전별 출력 차이를 이 모듈에서 흡수한다.
 - idevicesyslog: 상태 줄은 master `[connected:UDID]` / 1.3.0 `[connected]`(UDID 없음) 두 형식, 로그 줄은 1.3.0 이후 기기명 없음,
@@ -22,6 +23,9 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any
+
+from .. import usbmux
+from ..proc import run_captured
 
 
 class IosError(RuntimeError):
@@ -154,25 +158,30 @@ class Ios:
 
     @property
     def description(self) -> str:
-        return f"libimobiledevice{' -u ' + self.udid if self.udid else ''}"
+        return f"{'usbmuxd' if self._missing() else 'libimobiledevice'}{' -u ' + self.udid if self.udid else ''}"
 
     def _udid_args(self) -> list[str]:
         return ["-u", self.udid] if self.udid else []
 
+    def _missing(self) -> list[str]:
+        return [t for t in self.REQUIRED if not shutil.which(t)]
+
     def available(self) -> tuple[bool, str]:
-        missing = [t for t in self.REQUIRED if not shutil.which(t)]
-        if missing:
-            return False, f"libimobiledevice 도구 없음: {', '.join(missing)} (설치 후 PATH 확인)"
+        missing = self._missing()
         try:
-            out = subprocess.run(["idevice_id", "-l"], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                 timeout=15)
+            if missing:
+                devices = list(dict.fromkeys(d.udid for d in usbmux.list_devices() if d.connection == "USB" or (self.udid and usbmux.same_udid(d.udid, self.udid))))
+            else:
+                out = run_captured(["idevice_id", "-l"], timeout=15, encoding="utf-8", errors="replace")
+                devices = [l.split()[0] for l in out.stdout.splitlines() if l.strip()]
+        except usbmux.UsbmuxError as e:
+            return False, f"libimobiledevice 도구 없음: {', '.join(missing)} (설치 후 PATH 확인), {e}"
         except (OSError, subprocess.TimeoutExpired) as e:
             return False, f"idevice_id 실행 실패: {e}"
-        devices = [l.split()[0] for l in out.stdout.splitlines() if l.strip()]
         if not devices:
             return False, "연결된 iOS 기기 없음 (USB 연결/신뢰 설정 확인)"
         if self.udid:
-            if self.udid not in devices:
+            if not any(usbmux.same_udid(self.udid, d) for d in devices):
                 return False, f"UDID {self.udid} 기기가 연결되어 있지 않음 (연결됨: {', '.join(devices)})"
         elif len(devices) > 1:
             return False, f"기기 2대 이상 연결 → target.device 에 UDID 지정 필요 (연결됨: {', '.join(devices)})"
@@ -187,8 +196,7 @@ class Ios:
             raise IosError(f"{tool} 실행 파일을 찾을 수 없음")
         cmd = [tool] + self._udid_args() + args
         try:
-            out = subprocess.run(cmd, capture_output=True, text=not binary, timeout=timeout,
-                                 **({} if binary else {"encoding": "utf-8", "errors": "replace"}))
+            out = run_captured(cmd, timeout=timeout, **({} if binary else {"encoding": "utf-8", "errors": "replace"}))
         except (OSError, subprocess.TimeoutExpired) as e:
             raise IosError(f"{tool} 실패: {e}") from e
         if out.returncode != 0 and (strict or not out.stdout):
@@ -198,6 +206,8 @@ class Ios:
 
     def info(self, key: str | None = None, domain: str | None = None) -> Any:
         """ideviceinfo. key 지정 시 값 문자열, 미지정 시 {키: 값} dict. 비정상 종료(기기 없음·lockdownd 오류)는 IosError."""
+        if not domain and not shutil.which("ideviceinfo"):
+            return self._usbmux_info(key)
         args: list[str] = []
         if domain:
             args += ["-q", domain]
@@ -215,12 +225,23 @@ class Ios:
                     result[k.strip()] = v.strip()
             return result
 
+    def _usbmux_info(self, key: str | None) -> Any:
+        """ideviceinfo 없이 lockdownd 가 페어링 전에도 주는 값 (기기 이름, 모델, 버전). 나머지 키는 빈 값이다."""
+        try:
+            udid = self.udid or next((d.udid for d in usbmux.list_devices() if d.connection == "USB"), None)
+            if udid is None:
+                raise IosError("연결된 iOS 기기 없음 (USB 연결/신뢰 설정 확인)")
+            values = usbmux.lockdown_values(usbmux.find_device(udid).device_id, None)
+        except usbmux.UsbmuxError as e:
+            raise IosError(f"기기 정보 읽기 실패: {e}") from e
+        values.setdefault("UniqueDeviceID", udid)
+        return values if key is None else str(values.get(key, ""))
+
     def installer_syntax(self) -> str:
         """ideviceinstaller 구문 판별: `--help` 출력에 "COMMANDS:" 가 있으면 1.2.0 이후 명령 구문, 아니면 1.1.x 옵션 구문. 캐시."""
         if self._installer_syntax is None:
             try:
-                out = subprocess.run(["ideviceinstaller", "--help"], capture_output=True, text=True, encoding="utf-8",
-                                     errors="replace", timeout=15)
+                out = run_captured(["ideviceinstaller", "--help"], timeout=15, encoding="utf-8", errors="replace")
                 text = (out.stdout or "") + "\n" + (out.stderr or "")
             except (OSError, subprocess.TimeoutExpired):
                 text = ""
@@ -242,6 +263,8 @@ class Ios:
         cached = self._apps_cache.get(option)
         if use_cache and cached and time.monotonic() - cached[0] < APPS_CACHE_TTL:
             return list(cached[1])
+        if not shutil.which("ideviceinstaller"):
+            raise IosError("ideviceinstaller 실행 파일을 찾을 수 없음 (설치 앱 목록 조회에 필요)")
         errors: list[str] = []
         try:
             out = self.run("ideviceinstaller", self._installer_args(option, True), timeout=60)
@@ -267,7 +290,7 @@ class Ios:
     def _capture(self, cmd: list[str], seconds: float) -> tuple[str, str, int | None]:
         """seconds 동안 명령을 실행한다. 반환: (stdout, stderr, 종료 코드; 시간 내 스스로 종료하지 않았으면 None)."""
         try:
-            out = subprocess.run(cmd, capture_output=True, timeout=seconds)
+            out = run_captured(cmd, timeout=seconds)
         except subprocess.TimeoutExpired as e:
             return _text(e.stdout), _text(e.stderr), None
         except OSError as e:

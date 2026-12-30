@@ -7,14 +7,14 @@
 // @xraygun priority: 50
 // @xraygun bridges: java
 // @xraygun params: {"rate": 20, "recent_limit": 16, "backtrace_frames": 6}
-// @xraygun description: Activity 생성·onNewIntent·getIntent 의 데이터 URI(스킴·호스트·경로·파라미터 이름) 관측, Uri 파싱 호출(parsed)과 딥링크 유래 WebView.loadUrl(webview-redirect) 상관
+// @xraygun description: Activity 생성·onNewIntent·getIntent 의 데이터 URI(스킴·호스트·경로·파라미터) 관측, Uri 파싱 호출(parsed)과 딥링크 유래 WebView.loadUrl(webview-redirect) 상관
 // @xraygun version: 1
 //
 // MASTG-TECH-0173 (monitoring deep link handlers at runtime, prescribed by MASTG-TEST-0394). Intents are read on the framework path
-// (Instrumentation.callActivityOnCreate/callActivityOnNewIntent) so activities that skip super calls are still seen; parameter values
-// are never sent (names only), and the recent deep-link URIs are kept to tag Uri parsing (parsed) and WebView loads that reuse the
-// deep-link host/path or one of its parameter values (webview-redirect). The operator fires links with
-// adb shell am start -W -a android.intent.action.VIEW -d <uri>. Nothing is altered.
+// (Instrumentation.callActivityOnCreate/callActivityOnNewIntent) so activities that skip super calls are still seen; parameters
+// are sent with their values, or names only unless mask_mode is off, and the recent deep-link URIs are kept to tag Uri parsing (parsed) and
+// WebView loads that reuse the deep-link host/path or one of its parameter values (webview-redirect). The operator fires links with adb
+// shell am start -W -a android.intent.action.VIEW -d <uri>. Nothing is altered.
 (function () {
   const P = xr.params || {};
   const RATE = Number(P.rate || 20);
@@ -50,7 +50,7 @@
       if (name) names.push(name);
       if (value.length >= 4) values.push(value);
     });
-    return { scheme: m[1].toLowerCase(), host: m[2] || "", path: m[3] || "", names: names, values: values, key: m[1].toLowerCase() + "://" + (m[2] || "") + (m[3] || "") };
+    return { scheme: m[1].toLowerCase(), host: m[2] || "", path: m[3] || "", names: names, values: values, rest: (m[4] || "") + uri.slice(m[0].length), key: m[1].toLowerCase() + "://" + (m[2] || "") + (m[3] || "") };
   }
   function remember(uri, p) {
     for (let i = 0; i < recent.length; i++) { if (recent[i].uri === uri) { recent[i].t = Date.now(); return; } }
@@ -80,7 +80,8 @@
     if (!xr.ratelimit("deeplink", RATE)) return;
     let action = "";
     try { action = xr.str(intent.getAction()); } catch (e) { action = ""; }
-    const args = [activity, "action=" + action, "scheme=" + p.scheme, "host=" + xr.maskLike(p.host), "path=" + xr.maskLike(xr.trunc(p.path, 80)), "params=" + p.names.join(",")];
+    const args = [activity, "action=" + action, "scheme=" + p.scheme, "host=" + xr.maskLike(p.host), "path=" + xr.maskLike(xr.trunc(p.path, 80))]
+      .concat(xr.mask === "off" ? xr.argList("params=", p.rest.split("&").map(function (v) { return xr.trunc(v, 160); }), "&") : ["params=" + p.names.join(",")]);
     xr.evidence(api, args, { tags: ["deeplink"], test: "MASTG-TEST-0394", items: ["PLATFORM-01"], backtrace: xr.bt(undefined, BT) });
   }
   function activityName(activity) {
@@ -137,14 +138,16 @@
     if (WebView) {
       javaHook(WebView, "loadUrl", function (args) {
         const url = args.length ? xr.str(args[0]) : "";
-        const r = matchRecent(url);
+        const r = matchRecent(xr.redact(url));     // 상관 판단은 표시 방식(mask)과 무관하게 같은 문자열로
         if (!r) return;
         const p = parts(url);
-        const shown = p ? p.scheme + "://" + xr.maskLike(p.host) + xr.maskLike(xr.trunc(p.path, 60)) : xr.maskLike(xr.trunc(url, 80));
+        const shown = xr.mask === "off" ? xr.trunc(url, 160) : p ? p.scheme + "://" + xr.maskLike(p.host) + xr.maskLike(xr.trunc(p.path, 60)) : xr.maskLike(xr.trunc(url, 80));
         xr.evidence("android.webkit.WebView.loadUrl", [shown, "source=" + xr.maskLike(xr.trunc(r.key, 80))],
           { tags: ["deeplink", "webview-redirect"], test: "MASTG-TEST-0394", items: ["PLATFORM-01"], backtrace: xr.bt(undefined, BT) });
       });
     }
+    xr.require(["android.app.Instrumentation.callActivityOnCreate", "android.app.Instrumentation.callActivityOnNewIntent", "android.app.Activity.getIntent",
+      "android.net.Uri.getQueryParameter", "android.webkit.WebView.loadUrl"]);
     xr.progress("hooked", { hooked: hooked, failed: failed });
   });
 })();

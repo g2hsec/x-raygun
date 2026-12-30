@@ -20,6 +20,7 @@ OS_NOISE_SUFFIXES: tuple[str, ...] = (
     "time-ios.apple.com", "ocsp*.apple.com", "*.mzstatic.com", "configuration.apple.com", "init.itunes.apple.com", "xp.apple.com",
     "gdmf.apple.com", "*.icloud.com", "pancake.apple.com", "token.safebrowsing.apple", "api.smoot.apple.com", "gateway.icloud.com",
     "*.apple-dns.net", "crl.apple.com", "valid.apple.com", "identity.apple.com", "setup.icloud.com",
+    "probe.invalid", "mitm.it",                             # 도구의 도달성 프로브(deviceproxy.PROBE_REQUEST)·프록시 CA 내려받기
 )
 SDK_HOST_SUFFIXES: tuple[str, ...] = (
     "app-measurement.com", "firebaselogging-pa.googleapis.com", "firebaseinstallations.googleapis.com", "firebaseremoteconfig.googleapis.com",
@@ -159,7 +160,7 @@ class TrackerList:
         if stripped.startswith(("{", "[")):
             try:
                 data = json.loads(stripped)
-            except ValueError as e:
+            except (ValueError, RecursionError) as e:
                 raise ValueError(f"추적 목록 JSON 해석 실패: {p} ({e})") from e
             return cls.from_json(data, source=str(p))
         domains = [line.split("#", 1)[0].strip() for line in text.splitlines()]

@@ -15,16 +15,20 @@ if str(ROOT) not in sys.path:
 import json
 import os
 import re
+import shutil
+import subprocess
 import time
 
 import pytest
 
 from xraygun.checklist import load_checklist
 from xraygun.hooks import bridges as B
+from xraygun.hooks import service as SVC
 from xraygun.hooks import scripts as S
 from xraygun.hooks.driver import FridaUnavailable
 
 FIXTURES = ROOT / "tests" / "fixtures" / "hooks"
+NODE = shutil.which("node")
 EMOJI = re.compile("[\U0001F300-\U0001FAFF☀-➿⭐⭕‼⁉™ℹ↔-↪⌚-⏿▪-◾]")
 POLITE = re.compile(r"[가-힣](합니다|습니다|입니다|세요|십시오)")
 FORBIDDEN_ARROWS = re.compile("[←↔⇒]")
@@ -41,6 +45,322 @@ def _real_compile():
 
 
 COMPILE = _real_compile()
+
+
+def test_java_bundle_is_served_with_the_shared_hook_correction():
+    """실기기 회귀: 스크립트마다 브리지가 따로 적재되어 같은 Java 메서드를 두 스크립트가 후킹하면 서로의 대체 메서드를 번갈아 불러 앱이 종료됐다.
+    번들 파일과 sha256 은 그대로 두고 내보내는 본문만 보정한다. 스택 포인터의 표식 두 비트를 모두 지워야 JIT 로 만든 JNI 스텁에서 종료되지 않는다."""
+    bundles = B.BridgeBundles()
+    raw = (B.vendored_dir() / "java.js").read_text(encoding="utf-8")
+    served = bundles.get("Java")
+    assert bundles.origin == "vendored" and bundles.warnings == [] and bundles.sha256("java") == B.sha256_text(raw)
+    assert served != raw and served == B.patch_java_bridge(raw) and bundles.reply_for("Java")["source"] == served
+    start = served.index("find_replacement_method_from_quick_code (gpointer method,\\n")
+    body = served[start:served.index("\\n}\\n", start)]
+    assert "while (link_managed_stack != NULL)" in body and "is_sibling_replacement (*link_top_quick_frame, method)" in body
+    assert body.count("& ~((gsize) 3)") == 1 and "return replacement_method" in body
+    helper = served[served.index("static gboolean\\nis_sibling_replacement"):start]
+    assert "a[0] == b[0] && a[2] == b[2] && (a[3] & 0xffff) == (b[3] & 0xffff)" in helper and "candidate != NULL" in helper
+    assert served.startswith(raw[:64]) and served.endswith(raw[-40:]) and served.count("\n") == raw.count("\n")   # 줄 번호 보정 유지
+    if COMPILE is not None:
+        COMPILE(served, "java.js")
+
+
+def test_java_bundle_releases_hooks_on_request_and_forgets_the_detached_env():
+    """실기기 회귀: 앱이 훅을 실행하는 중에 스크립트를 해제하면 앱이 종료됐다. 해제 전 요청에 적용의 역순으로 훅을 되돌리고, 대체 메서드는 스크립트가
+    끝날 때까지 참조를 남긴다 (지역 변수에만 두면 응답 직후 해제된다). 브리지가 해제될 때는 분리한 스레드의 JNIEnv 를 지운다."""
+    bundles = B.BridgeBundles()
+    served = bundles.get("java")
+    assert bundles.releases_java_hooks is True and served.count(B.RELEASE_HOOKS_TYPE) == 1 and served.count(B.HOOKS_RELEASED_TYPE) == 1
+    start = served.index(f'recv("{B.RELEASE_HOOKS_TYPE}"')
+    receiver = served[start:served.index("return Script.bindWeak(ti", start)]
+    assert "const t=So.released=[]" in receiver and "_patchedMethods).reverse()" in receiver
+    assert receiver.index("t.push(e._r)") < receiver.index("e.implementation=null") < receiver.index("}finally{")
+    assert "Q.dispose=function(e){W.disposed=!0,K.delete(q),!0===W.get(q)&&" in served and "t===q&&!0!==W.disposed" in served
+
+
+@pytest.mark.skipif(NODE is None, reason="node 없음 → 스레드 연결 검사 생략")
+@pytest.mark.parametrize("order", [(0, 1, 2), (2, 1, 0), (1, 0, 2)], ids=lambda order: "".join(map(str, order)))
+def test_scripts_sharing_the_bridge_thread_survive_each_others_detach(order):
+    """실기기 회귀: 브리지 스레드를 처음 VM 에 연결한 스크립트가 먼저 내려가면 스레드가 분리되고, 남은 스크립트가 저장해 둔 JNIEnv 를 써서 앱이 종료됐다
+    → 어떤 순서로 내려도 분리된 스레드의 JNIEnv 를 쓰지 않고, 마지막에는 스레드가 분리된 상태로 끝난다."""
+    served = B.BridgeBundles().get("java")
+    start = served.index("const H=Process.pointerSize,q=Process.getCurrentThreadId(),W=new Map,K=new Map;function Q(e){")
+    vm = served[start:served.index("const X=Process.pointerSize", start)]
+    script = """
+let attached = 0, generation = 0;
+const NULL = null, Process = { pointerSize: 8, getCurrentThreadId: () => 7 };
+const pointer = (v) => ({ v, equals: (o) => o.v === v, add: (n) => pointer(v + n), readPointer: () => pointer(v) });
+const Memory = { alloc: () => { const cell = { v: 0, readPointer: () => pointer(cell.v) }; return cell; } };
+class NativeFunction {
+  constructor(address) {
+    return { 32: (vm, out) => { if (attached === 0) attached = ++generation; out.v = attached; return 0; },
+             40: () => { if (attached === 0) return -1; attached = 0; return 0; },
+             48: (vm, out) => { if (attached === 0) return -2; out.v = attached; return 0; } }[address.v];
+  }
+}
+const o = (name, result) => { if (result !== 0) throw new Error(name + " " + result); };
+function f(handle) { this.handle = handle; }
+const use = (env) => { if (env.handle.v !== attached) throw new Error("unattached"); };
+function load() {
+""" + vm + """
+  const vm = new Q({ vm: { readPointer: () => pointer(0) } });
+  return { work: () => vm.perform(use), dispose: () => Q.dispose(vm) };
+}
+const scripts = [load(), load(), load()], left = new Set(scripts);
+scripts.forEach((s) => s.work());
+for (const n of """ + json.dumps(order) + """) {
+  scripts[n].work();
+  scripts[n].dispose();
+  scripts[n].work();
+  left.delete(scripts[n]);
+  left.forEach((s) => { s.work(); s.work(); });
+}
+console.log(JSON.stringify([attached, generation > 0]));
+"""
+    done = subprocess.run([NODE, "-e", script], capture_output=True, encoding="utf-8", timeout=30)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == [0, True]
+
+
+@pytest.mark.skipif(NODE is None, reason="node 없음 → 해제 준비 순서 검사 생략")
+def test_release_request_stops_later_java_work_and_runs_the_cleanups_before_reverting_hooks():
+    """실기기 회귀: 해제 요청 뒤에도 타이머가 Java.perform 으로 훅과 Runnable 을 만들어 스크립트가 내려간 다음 실행되면서 앱이 종료됐다 → 요청을 받으면
+    Java.perform 을 멈추고, 스크립트가 등록한 정리(xr.onRelease)를 부른 뒤 훅을 역순으로 되돌린다. 기동 중이라 미뤄 둔 작업도 버린다."""
+    served = B.BridgeBundles().get("java")
+    start = served.index(f'recv("{B.RELEASE_HOOKS_TYPE}"')
+    script = """
+const log = [], hook = (name) => ({ _r: { _c: new Set() }, set implementation(v) { log.push("revert " + name); } });
+let request = null;
+const recv = (type, fn) => { request = fn; }, send = (m) => log.push("reply " + m.count), xrSuspended = (fn) => fn();
+const So = { factories: [{ _patchedMethods: new Set([hook("a"), hook("b")]) }] };
+const ti = { _initialized: true, _pendingVmOps: [() => log.push("late")], vm: { perform: (fn) => fn() }, perform: (fn) => fn(), performNow: (fn) => fn() };
+globalThis.xr = { _release: [() => { throw new Error("x"); }, () => log.push("cleanup")] };
+""" + served[start:served.index("return Script.bindWeak(ti", start)] + """
+ti.perform(() => log.push("before"));
+request();
+ti.perform(() => log.push("late"));
+ti.performNow(() => log.push("late"));
+ti._pendingVmOps.forEach((fn) => fn());
+console.log(JSON.stringify(log));
+"""
+    done = subprocess.run([NODE, "-e", script], capture_output=True, encoding="utf-8", timeout=30)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == ["before", "cleanup", "revert b", "revert a", "reply 2"]
+
+
+@pytest.mark.skipif(NODE is None, reason="node 없음 → 해제 대기 검사 생략")
+@pytest.mark.parametrize("stays_ms,busy", [(300, 0), (60_000, 1)], ids=["leaves", "stays"])
+def test_release_answer_waits_until_app_threads_have_left_the_hooks(stays_ms, busy):
+    """훅 안에 오래 머무는 스레드(연결 대기, 긴 화면 초기화)가 있는데 바로 응답하면 해제된 대체 메서드로 복귀해 앱이 종료된다 → 브리지가 적어 둔
+    실행 중 스레드가 없어질 때까지 기다렸다 응답하고, 상한이 지나면 남은 수를 알린다."""
+    served = B.BridgeBundles().get("java")
+    start = served.index(f'recv("{B.RELEASE_HOOKS_TYPE}"')
+    script = f"""
+const inside = new Set([1234]), started = Date.now(), hook = (c) => ({{ _r: {{ _c: c }}, implementation: null }});
+let request = null;
+const recv = (type, fn) => {{ request = fn; }}, xrSuspended = (fn) => fn();
+const send = (m) => {{ console.log(JSON.stringify([m.count, m.busy, Date.now() - started])); process.exit(0); }};
+const So = {{ factories: [{{ _patchedMethods: new Set([hook(new Set()), hook(inside)]) }}] }};
+const ti = {{ _initialized: true, _pendingVmOps: [], vm: {{ perform: (fn) => fn() }} }};
+setTimeout(() => inside.clear(), {stays_ms});
+""" + served[start:served.index("return Script.bindWeak(ti", start)] + "\nrequest();\n"
+    done = subprocess.run([NODE, "-e", script], capture_output=True, encoding="utf-8", timeout=30)
+    assert done.returncode == 0, done.stderr
+    count, left, waited = json.loads(done.stdout)
+    assert (count, left) == (2, busy)
+    assert 250 <= waited < 1500 if not busy else 1900 <= waited < 1000 * SVC.HOOK_RELEASE_TIMEOUT
+
+
+@pytest.mark.skipif(NODE is None, reason="node 없음 → 해제 대기 검사 생략")
+@pytest.mark.parametrize("nested", [False, True], ids=["single", "nested"])
+def test_release_answer_waits_for_the_outer_call_of_a_nested_hook(nested):
+    """같은 스레드가 훅에 다시 들어갔다 나오면(콘텐츠 제공자 안의 재조회) 브리지가 실행 중 목록에서 그 스레드를 지워, 바깥 호출이 남았는데도 바로 응답했다
+    → 바깥 호출이 끝날 때만 지운다. 번들의 훅 진입 함수와 응답 코드를 그대로 실행한다."""
+    served = B.BridgeBundles().get("java")
+    entry = served[served.index("function Jo("):served.index("function Bo(e)")]
+    start = served.index(f'recv("{B.RELEASE_HOOKS_TYPE}"')
+    script = f"""
+const NULL = 0, wo = () => 1234, Ao = new Map(), No = {{ link() {{}}, unlink() {{}} }}, Script = {{ nextTick(fn) {{ fn(); }} }};
+class f {{ pushLocalFrame() {{}} popLocalFrame() {{}} throw(e) {{ throw e; }} }}
+const NativeCallback = function (fn) {{ return function () {{ return fn.apply(null, arguments); }}; }};
+{entry}
+let request = null, depth = 0;
+const recv = (type, fn) => {{ request = fn; }}, xrSuspended = (fn) => fn();
+const send = (m) => {{ console.log(JSON.stringify([m.count, m.busy, depth])); process.exit(0); }};
+const type = {{ type: "void", className: "void", isCompatible: () => true, toJni: () => 0 }};
+const body = {{ next() {{}} }};
+const hook = Jo("query", {{}}, 2, type, [], () => body.next());
+const So = {{ factories: [{{ _patchedMethods: new Set([{{ _r: hook, implementation: null }}]) }}] }};
+const ti = {{ _initialized: true, _pendingVmOps: [], vm: {{ perform: (fn) => fn() }} }};
+""" + served[start:served.index("return Script.bindWeak(ti", start)] + f"""
+const enter = (next) => {{ const outer = body.next; body.next = () => {{ depth++; next(); depth--; }}; try {{ hook(1, 2); }} finally {{ body.next = outer; }} }};
+let left = false;
+enter(() => {{
+  if ({str(nested).lower()}) enter(() => {{}});
+  request();                                     // 바깥 호출이 진행 중일 때 해제 요청 도착
+  left = hook._c.has(1234);
+}});
+if (!left) throw new Error("실행 중 목록에 바깥 호출이 없음");
+"""
+    done = subprocess.run([NODE, "-e", script], capture_output=True, encoding="utf-8", timeout=30)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert json.loads(done.stdout) == [1, 0, 0]              # 훅 안에 남은 호출 없이 응답
+
+
+@pytest.mark.skipif(NODE is None, reason="node 없음 → 코드 복원 순서 검사 생략")
+@pytest.mark.parametrize("undo", [[2, 1, 0], [0, 1, 2], [1, 2, 0], [2, 0, 1], [0, 2, 1], [1, 0, 2]], ids=lambda order: "-".join(map(str, order)))
+def test_code_patched_by_several_scripts_ends_up_as_it_was_in_any_order(undo):
+    """실기기 회귀: spawn 에서는 처음 적용한 스크립트의 훅이 맨 나중에 걸려(1, 2, 0) 적용의 역순(2, 1, 0) 해제가 실제 순서와 어긋났다. 먼저 바꾼 쪽이
+    원래 코드를 되돌린 뒤 나중 쪽이 저장해 둔 점프 코드를 다시 써서 다음 호출에서 앱이 종료됐다. 번들의 코드 교체 클래스를 그대로 실행한다."""
+    served = B.BridgeBundles().get("java")
+    patcher = served[served.index("class Rt{"):served.index("class Pt{constructor(e)")]
+    writer = served[served.index("const jt={"):served.index("function Mt(e,t,n)")]
+    script = f"""
+const X = 8, Process = {{ arch: "arm64" }}, BR = 0xd61f0200, oe = null, It = {{ arm64: 16 }}, Ct = {{ arm64: () => size }};
+let size = 0;
+const code = [1, 2, 3, 4, 5, 6], at = (i) => ({{ add: (n) => at(i + n / 4), readU32: () => code[i], i }});
+const Memory = {{ patchCode: (p, n, fn) => fn(p), dup: (p, n) => {{ const kept = code.slice(p.i, p.i + n / 4); return {{ readByteArray: () => kept }}; }} }};
+class Arm64Writer {{
+  constructor() {{ this.n = 0; this.literal = null; }}
+  putLdrRegAddress(r, a) {{ code[this.n++] = 0x58000050; this.literal = a; }} putAdrpRegAddress(r, a) {{ code[this.n++] = a; }} putBrReg() {{ code[this.n++] = BR; }}
+  putBytes(b) {{ b.forEach((w) => {{ code[this.n++] = w; }}); }} flush() {{ if (this.literal !== null) {{ code[2] = this.literal; code[3] = 0; }} }}
+}}
+const pt = {{ arm64: Arm64Writer }}, Mt = null, Oe = {{ allocateSlice: () => 100 + ++size, freeSlice() {{}} }};
+{writer}{patcher}
+Rt.prototype._allocateTrampoline = function () {{ this.redirectSize = size = code[1] === BR ? 8 : 16; this.trampoline = 7000 + count++; return {{}}; }};
+let count = 0;
+const original = JSON.stringify(code), patches = {{}};
+for (const name of [1, 2, 0]) {{ patches[name] = new Rt(at(0)); patches[name].activate({{}}); }}
+if (code[1] !== BR) throw new Error("점프 코드 미적용");
+for (const name of {undo}) patches[name].deactivate();
+console.log(JSON.stringify([original, JSON.stringify(code)]));
+"""
+    done = subprocess.run([NODE, "-e", script], capture_output=True, encoding="utf-8", timeout=30)
+    assert done.returncode == 0, done.stderr
+    original, restored = json.loads(done.stdout)
+    assert restored == original
+
+
+@pytest.mark.skipif(NODE is None, reason="node 없음 → 해제 대기 검사 생략")
+def test_release_request_waits_for_a_hook_that_is_being_installed():
+    """실기기 회귀: 앱 스레드가 훅을 거는 도중(네이티브 호출에서 JS 잠금이 풀림)에 해제 요청을 처리하면 그 훅은 아직 목록에 없어 되돌리지 못했다 → 끝나기를 기다린다."""
+    served = B.BridgeBundles().get("java")
+    start = served.index(f'recv("{B.RELEASE_HOOKS_TYPE}"')
+    script = """
+const log = [], hook = (name) => ({ _r: { _c: new Set() }, set implementation(v) { log.push("revert " + name); } });
+let request = null, slept = 0;
+const recv = (type, fn) => { request = fn; }, send = (m) => log.push("reply " + m.count), xrSuspended = (fn) => fn();
+const patched = new Set([hook("a")]), So = { installing: 1, factories: [{ _patchedMethods: patched }] };
+const ti = { _initialized: true, _pendingVmOps: [], vm: { perform: (fn) => fn() } };
+const Thread = { sleep() { if (++slept === 3) { patched.add(hook("b")); So.installing = 0; } if (slept > 1000) throw new Error("끝나지 않는 대기"); } };
+""" + served[start:served.index("return Script.bindWeak(ti", start)] + """
+request();
+log.push("slept " + slept);
+So.installing = 1; slept = 10; patched.clear();
+request();                                       // 끝나지 않는 설치: 상한까지만 기다리고 응답
+console.log(JSON.stringify([log, slept]));
+"""
+    done = subprocess.run([NODE, "-e", script], capture_output=True, encoding="utf-8", timeout=30)
+    assert done.returncode == 0, done.stderr
+    log, slept = json.loads(done.stdout)
+    assert log == ["revert b", "revert a", "reply 2", "slept 3", "reply 0"] and 50 <= slept <= 200
+
+
+@pytest.mark.skipif(NODE is None, reason="node 없음 → 훅 설치 표시 검사 생략")
+def test_hook_setter_marks_the_time_a_hook_is_being_installed():
+    served = B.BridgeBundles().get("java")
+    start = served.index("set(e){const t=this._p,n=t[1];")
+    setter = served[start:served.index(",returnType:{", start)][:-1]                       # 끝의 } 하나는 속성 정의의 것
+    script = """
+const seen = [], No = null, Lo = null, So = {}, Jo = () => ({}), patched = new Set();
+let fail = false;
+const bo = () => ({ replace() { seen.push(So.installing); if (fail) throw new Error("x"); } });
+const target = { _p: ["m", { $f: { _patchedMethods: patched } }, 2, null, null, []], """ + setter.replace("set(e)", "set implementation(e)", 1) + """ };
+target.implementation = () => 0;
+seen.push(So.installing, patched.size);
+fail = true;
+const other = Object.create(target, { _r: { value: undefined, writable: true } });
+try { other.implementation = () => 0; } catch (e) { seen.push(e.message); }
+seen.push(So.installing);
+So.released = [];
+other._r = undefined;
+other.implementation = () => 0;
+seen.push(patched.size);
+console.log(JSON.stringify(seen));
+"""
+    done = subprocess.run([NODE, "-e", script], capture_output=True, encoding="utf-8", timeout=30)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == [1, 0, 1, 1, "x", 0, 1]
+
+
+@pytest.mark.skipif(NODE is None, reason="node 없음 → 훅 순서 알림 검사 생략")
+def test_java_bundle_reports_when_postponed_hooks_are_installed():
+    """spawn 에서는 Java.perform 본문이 앱 재개 뒤로 미뤄져 적용 순서와 다르게 실행된다(처음 적용한 스크립트가 마지막) → 실행을 시작할 때 호스트에 알린다."""
+    served = B.BridgeBundles().get("java")
+    start = served.index("_performPendingVmOps(){")
+    method = served[start:served.index("use(e,t){return this.classFactory.use(e,t)}", start)]
+    script = "const log = [], send = (m) => log.push(m.type);\nconst ti = { vm: { perform: (fn) => fn() }, _pendingVmOps: [() => log.push('a'), () => log.push('b')], " + method + """ };
+ti._performPendingVmOps();
+ti._performPendingVmOps();
+console.log(JSON.stringify(log));
+"""
+    done = subprocess.run([NODE, "-e", script], capture_output=True, encoding="utf-8", timeout=30)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == [B.HOOKS_STARTED_TYPE, "a", "b"]
+
+
+def test_java_bundle_installs_no_hook_after_the_release_request():
+    """해제 응답 뒤에 다른 스레드의 훅 콜백이 훅을 새로 걸면 되돌릴 기회 없이 스크립트가 내려간다."""
+    served = B.BridgeBundles().get("java")
+    assert served.count("if(null!==e&&!So.released){So.installing=(So.installing||0)+1;try{const[r,o,i,a,s,l]=t,c=Jo(") == 1 and "if(null!==e){const[r,o,i,a,s,l]=t,c=Jo(" not in served
+
+
+def test_java_bundle_changes_running_code_only_while_app_threads_are_suspended():
+    """실기기 회귀: 앱 스레드가 지나는 중에 ART 진입 코드 16 바이트를 바꾸면 절반만 바뀐 코드를 실행해 앱이 종료됐다 → 훅 적용·해제의 코드 교체를
+    모두 ART 스레드 일시 정지 안에서 하고, 겹쳐 부르면 한 번만 멈춘다 (두 번 멈추면 교착)."""
+    served = B.BridgeBundles().get("java")
+    calls = [m.start() for m in re.finditer(r"\.(?:de)?activate\((?:e|r)?\)", served)]
+    assert len(calls) == 4 and all("xrSuspended(()=>{" in served[at - 130:at] for at in calls)
+    end = served.index("function it(e){")
+    helper = served[served.rindex("let xr", 0, end):end]
+    assert served.count("xrSuspended(()=>{So.factories.forEach(") == 1
+    if NODE is None:
+        pytest.skip("node 없음 → 정지 순서 검사 생략")
+    # 정지 요청이 끝나기를 기다리는 사이(JS 잠금이 풀린다) 앱 스레드가 훅 콜백에서 또 훅을 거는 상황: 그 스레드도 정지된 뒤에만 바꾼다
+    script = """
+let thread = 1, stopped = 0, requests = 0, meanwhile = null;
+const log = [], Process = { getCurrentThreadId: () => thread }, api = { "art::ThreadList::SuspendAll": 1, "art::ThreadList::ResumeAll": 1, artThreadList: 1 };
+const Fe = () => api;
+function it(change) {
+  requests++;
+  if (meanwhile !== null) { const other = meanwhile; meanwhile = null; thread = 2; other(); thread = 1; }
+  stopped++;
+  try { change(); } finally { stopped--; }
+}
+""" + helper + """
+const patch = (name) => () => log.push(name + ":" + stopped);
+meanwhile = () => xrSuspended(patch("app"));
+xrSuspended(() => { patch("frida")(); xrSuspended(patch("nested")); });
+try { xrSuspended(() => { throw new Error("x"); }); } catch (e) { xrSuspended(patch("after-error")); }
+const withApi = requests;
+delete api["art::ThreadList::SuspendAll"];
+xrSuspended(patch("unsupported"));
+console.log(JSON.stringify([log, withApi, requests]));
+"""
+    done = subprocess.run([NODE, "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == [["app:1", "frida:1", "nested:1", "after-error:1", "unsupported:0"], 4, 4]
+
+
+def test_java_bundle_of_another_layout_is_served_as_is_with_a_warning(tmp_path):
+    other = "var bridge = {};\n"
+    for name in ("java", "objc", "swift"):
+        (tmp_path / f"{name}.js").write_text(other, encoding="utf-8")
+    bundles = B.BridgeBundles(str(tmp_path))
+    assert bundles.origin == "config"
+    assert B.patch_java_bridge(other) is None and bundles.get("java") == other and bundles.sha256("java") == B.sha256_text(other)
+    assert bundles.warnings == [B.SHARED_HOOK_UNPATCHED] and bundles.releases_java_hooks is False
 FULL_HEADER = """// @xraygun name: full_script
 // @xraygun platforms: android, ios
 // @xraygun mode: probe

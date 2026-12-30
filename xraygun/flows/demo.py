@@ -3,7 +3,7 @@
 run() 시 운영자 세션 cap-demo(ca_trust=system, tls_floor_lowered=true, auto=false)를 열고 xraygun/demo/traffic/<platform>.har 를
 현재 − 10분으로 시각을 옮겨 가져온 뒤 <platform>_events.jsonl (xraygun.flow/1 이벤트: pinned.demo.test TLS 실패, TLSv1.3/TLSv1.0 협상,
 telemetry.demo.test:8081 평문 TCP)을 재생한다. 이후 20초마다 GET https://api.demo.test/v1/feed 1건과 이벤트 파일의 다음 이벤트 1건을
-재생해 패널이 움직이게 한다. 모든 값은 가상(마스킹 파이프라인을 그대로 통과)이며 시각은 주입한 clock 으로 결정된다.
+재생해 패널이 움직이게 한다. 모든 값은 가상(실제 수집과 같은 파이프라인 통과)이며 시각은 주입한 clock 으로 결정된다.
 재시작 시 FlowService 와 같이 이전 기록(플로우·캡처 세션·마커·가져오기 기록)을 복원하고 cap-demo 를 재개한다: 초기 HAR 가져오기·이벤트
 재생은 cap-demo 가 처음 만들어질 때만 수행하고, 피드 재생 번호는 복원된 피드 플로우 다음부터 이어진다 (E2E-10).
 """
@@ -26,7 +26,7 @@ DEMO_TOOL_VERSION = "1"
 DEMO_SESSION_NAME = "시뮬레이션 캡처 (시스템 저장소 CA, TLS 최소 버전 하향)"
 DEMO_FEED_HOST = "api.demo.test"
 DEMO_USER_AGENT = {"android": "DemoApp/3.2.0 (Android 14; Pixel 7) okhttp/4.12.0", "ios": "DemoApp/3.2.0 CFNetwork/1494.0.7 Darwin/23.4.0"}
-# 피드 요청의 가상 Bearer 토큰 (alg=HS256, exp 미래, 서명은 임의 값) → 수집 시 JWT 정보만 남기고 마스킹된다
+# 피드 요청의 가상 Bearer 토큰 (alg=HS256, exp 미래, 서명은 임의 값) → 저장 방식은 traffic.mask_mode 기준
 DEMO_FEED_TOKEN = ("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJkZW1vLXVzZXItMDAxIiwiYXVkIjoiZGVtby1hcHAiLCJpYXQiOjE3OTQ1"
                    "MDAwMDAsImV4cCI6MTc5NzA5MjAwMH0.ZGVtby1zaWduYXR1cmUtbm90LXJlYWw")
 DEMO_RESTORE_LOG = ("시뮬레이션 기록 복원: 플로우 {flows}건, 캡처 세션 {sessions}개 → cap-demo 재개, 초기 HAR·이벤트 재생 생략 "

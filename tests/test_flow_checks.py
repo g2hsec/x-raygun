@@ -141,7 +141,7 @@ def test_cleartext_allowed_low_attribution_and_pass():
     low = FakeFlowService(flows=[make_flow(scheme="http", host="x.other.test", attribution="weak"), make_flow()], sessions=[sess("cap-demo")])
     low_result = run("flow.cleartext", "NETWORK-03", low)
     assert low_result.status == "review" and low_result.summary == "평문 플로우 1건 관측, 귀속 신뢰도 낮음 → OS·타 앱 트래픽 가능성, 호스트별 수동 확인"
-    clean = run("flow.cleartext", "NETWORK-03", FakeFlowService(flows=[make_flow(), make_flow(path="/b")], sessions=[sess("cap-demo")]))
+    clean = run("flow.cleartext", "NETWORK-03", FakeFlowService(flows=[make_flow(), make_flow(path="/b")], sessions=[sess("cap-demo")]), {"min_flows": 2})
     assert clean.status == "pass" and clean.summary == "앱 귀속 플로우 2건 전부 TLS → 평문 전송 없음"
 
 
@@ -154,8 +154,8 @@ def test_cleartext_excludes_pki_distribution_requests():
                         response={"status": 200, "headers": [["content-type", "application/ocsp-response"]], "body": make_body(content_type="application/ocsp-response")})
     tls = make_flow()
     svc = FakeFlowService(flows=[ocsp_host, crl_path, by_type, tls], sessions=[sess("cap-demo")])
-    result = run("flow.cleartext", "NETWORK-03", svc)
-    assert result.status == "pass" and result.summary == "앱 귀속 플로우 4건 전부 TLS → 평문 전송 없음"
+    result = run("flow.cleartext", "NETWORK-03", svc, {"min_flows": 1})
+    assert result.status == "pass" and result.summary == "앱 귀속 플로우 1건 전부 TLS → 평문 전송 없음"       # 평문인 PKI 3건은 TLS 로 세지 않는다
     assert result.data["counts"]["pki"] == 3 and result.data["counts"]["cleartext"] == 0
     assert any(line.startswith("PKI 배포 평문 요청 3건 판정 제외 (OCSP·CRL·인증서 배포: 설계상 HTTP, 응답은 서명 검증; 호스트 crl3.digicert.com, "
                                "ocsp.pki.goog, status.example-ca.test)") for line in result.evidence)
@@ -194,7 +194,9 @@ def test_tls_not_lowered_weak_ciphers_pass_and_strict_minimum():
     weak = run("flow.tls", "NETWORK-03", FakeFlowService(flows=[tls_ok("api.demo.test", "cap-l", "TLSv1.2", "ECDHE-RSA-DES-CBC3-SHA")], sessions=lowered))
     assert weak.status == "review" and weak.summary == "취약 암호군 협상 1건 (ECDHE-RSA-DES-CBC3-SHA) → 레거시 암호군 허용"
     ok = run("flow.tls", "NETWORK-03", FakeFlowService(flows=[tls_ok("api.demo.test", "cap-l", "TLSv1.2")], sessions=lowered))
-    assert ok.status == "pass" and ok.summary == "프록시 최소 버전 하향 상태에서도 전 플로우 TLS1.2 이상 협상 → 레거시 TLS 미허용 (세션 cap-l)"
+    assert ok.status == "pass" and ok.data["support_only"] is True                  # 수락 여부는 최대 버전 제한 시험이 정한다
+    assert ok.summary == ("프록시 최소 버전 하향 상태에서 협상 1건 전부 TLS1.2 이상 → 취약 버전 사용 미관측, 앱의 TLS1.0/1.1 수락 여부는 프록시 최대 버전 제한"
+                          "(mitmdump --set tls_version_client_max=TLS1_1) 시험으로 확정 (세션 cap-l)")
     strict = run("flow.tls", "NETWORK-03", FakeFlowService(flows=[tls_ok("api.demo.test", "cap-l", "TLSv1.2")], sessions=lowered),
                  {"min_version": "TLSv1.3"})
     assert strict.status == "fail" and "클라이언트 구간 TLSv1.2 협상 1건" in strict.summary
@@ -217,7 +219,7 @@ def pin_svc(column: str, obs: str, *, host: str = "api.demo.test", extra_flows=(
         flows.append(make_flow(host=host, session=sid, ca_trust=column))
     if obs in ("B", "C"):
         flows.append(tls_failed(host, sid))
-    if obs == "D":
+    if obs == "D" or (obs == "B" and column == "system"):          # system 열의 B: 프록시 CA 가 신뢰된다는 대조군(다른 호스트 복호화)
         flows.append(make_flow(host="graph.facebook.com", session=sid, host_class="third_party_sdk"))
     return FakeFlowService(flows=flows, sessions=[sess(sid, column)], **kw)
 
@@ -294,6 +296,7 @@ def test_pinning_mixed_hosts_ambiguous_failures_and_custom_patterns():
     assert amb.status == "review" and "비프록시 스택(Flutter/Cronet) 여부 확인 (MASTG-TECH-0109/0110)" in amb.summary
     custom = FakeFlowService(flows=[tls_failed("pinned.demo.test", "cap-s", msg="peer rejected certificate chain")], sessions=[sess("cap-s", "system")])
     assert run("flow.pinning", "NETWORK-06", custom).status == "review"
+    custom.add_flow(host="graph.facebook.com", session="cap-s", host_class="third_party_sdk")           # 대조군: 같은 세션의 복호화 플로우
     assert run("flow.pinning", "NETWORK-06", custom, {"pin_failure_patterns": ["rejected certificate"]}).status == "pass"
     assert run("flow.pinning", "NETWORK-06", custom, {"pin_failure_patterns": ["(unclosed"]}).status == "error"
 
@@ -301,9 +304,10 @@ def test_pinning_mixed_hosts_ambiguous_failures_and_custom_patterns():
 def test_pinning_unknown_trust_and_require_known():
     svc = FakeFlowService(flows=[make_flow(session="cap-u")], sessions=[sess("cap-u", "unknown")])
     result = run("flow.pinning", "NETWORK-06", svc)
-    assert result.status == "review" and result.summary.startswith(F.PIN_UNKNOWN)
+    unknown = "CA 신뢰 상태 미확인(unknown) → xraygun flows session update --ca-trust auto 실행"
+    assert result.status == "review" and result.summary.startswith(unknown)
     explicit = run("flow.pinning", "NETWORK-06", svc, {"session": "cap-u"})
-    assert explicit.status == "review" and explicit.summary.startswith(F.PIN_UNKNOWN)
+    assert explicit.status == "review" and explicit.summary.startswith(unknown)
     relaxed = run("flow.pinning", "NETWORK-06", svc, {"require_ca_trust_known": False})
     assert relaxed.status == "fail" and any("require_ca_trust_known: false" in line for line in relaxed.evidence)
 
@@ -362,12 +366,13 @@ def test_pinning_ladder_scenario_keeps_each_phase_verdict():
     flows = [tls_failed("api.demo.test", "cap-20261113-090000", ts=NOW - 900),
              tls_failed("api.demo.test", "cap-20261113-091000", ts=NOW - 500),
              make_flow(host="api.demo.test", session="cap-20261113-092000", ts=NOW - 100)]
-    sessions = [sess("cap-20261113-090000", "none", ended=True, age=1000), sess("cap-20261113-091000", "user", ended=True, age=600),
+    sessions = [sess("cap-20261113-090000", "none", ended=True, age=1000),
+                sess("cap-20261113-091000", "user", ended=True, age=600, ca_hash="0a1b2c3d"),       # ca check 로 사용자 저장소 설치 확인
                 sess("cap-20261113-092000", "system", age=200)]
     svc = FakeFlowService(flows=flows, sessions=sessions, active="cap-20261113-092000")
-    n04 = run("flow.pinning", "NETWORK-04", svc)
-    n05 = run("flow.pinning", "NETWORK-05", svc)
-    n06 = run("flow.pinning", "NETWORK-06", svc)
+    n04 = run("flow.pinning", "NETWORK-04", svc, {"min_flows": 1})
+    n05 = run("flow.pinning", "NETWORK-05", svc, {"min_flows": 1})
+    n06 = run("flow.pinning", "NETWORK-06", svc, {"min_flows": 1})
     assert (n04.status, n05.status, n06.status) == ("pass", "pass", "fail")
     assert n04.summary == "미신뢰 CA 상태에서 api.demo.test 핸드셰이크 실패 1건 → 인증서 검증 정상 (세션 cap-20261113-090000)"
     assert n05.summary == "사용자 CA 상태에서 api.demo.test 핸드셰이크 실패 → 시스템 앵커만 신뢰 (세션 cap-20261113-091000)"
@@ -398,7 +403,9 @@ def test_sensitive_review_counts_names_and_pass():
                 {"fail_on_third_party": True})
     assert third.status == "fail" and third.summary == "제3자 호스트 app-measurement.com 요청에 입력 개인정보 마커 1건 → 미선언 제3자 공유 가능성"
     clean = run("flow.sensitive", "PRIVACY-09", FakeFlowService(flows=[make_flow()], sessions=[sess("cap-demo")]), {"pii_markers": ["a@b.test", "c@d.test"]})
-    assert clean.status == "pass" and clean.summary == "앱 귀속 플로우 1건에서 개인정보·자격증명 패턴 미검출(마커 2개 미발견) → 전송 데이터 노출 없음(기능 범위 확인)"
+    assert clean.status == "pass" and clean.data["support_only"] is True
+    assert clean.summary == ("내용 확인 플로우 1건에서 개인정보·자격증명 패턴 미검출(마커 2개 미발견), 서로 다른 요청 1종(기준 20종 미만), 파라미터 마커 2개는 "
+                             "저장값만 대조 → 전송 노출 미관측, 마커 값을 입력한 기능 수행 후 재평가")
     evidence = run("flow.sensitive", "PRIVACY-04", svc, {"evidence_only": True})
     assert evidence.status == "review"
 
@@ -415,7 +422,7 @@ def test_sensitive_fail_on_url_or_cleartext_markers_but_not_binary_only():
     assert bin_result.status == "review" and "바이너리 추출 1건" in bin_result.summary
     no_binary = run("flow.sensitive", "PRIVACY-09", FakeFlowService(flows=[make_flow(sensitive_hits=["[x] 요청 본문: a (binary 추출)"])],
                                                                      sessions=[sess("cap-demo")]), {"scan_binary": False, "pii_markers": ["a@b.test"]})
-    assert no_binary.status == "pass"
+    assert no_binary.status == "review" and "바이너리 추출 검출 1건(scan_binary: false 로 제외)" in no_binary.summary     # 있던 검출을 설정으로 뺀 상태
 
 
 def test_sensitive_without_configured_markers_is_review_not_pass():
@@ -441,7 +448,7 @@ def test_sensitive_response_scan_toggle_and_custom_patterns():
     custom = make_flow(response={"status": 200, "headers": [], "body": make_body(preview='{"employee_no": "E-123456"}')})
     custom_svc = FakeFlowService(flows=[custom], sessions=[sess("cap-demo")])
     hit = run("flow.sensitive", "PRIVACY-09", custom_svc, {"patterns": [{"regex": r"E-\d{6}", "desc": "사번"}]})
-    assert hit.status == "review" and "패턴 사번" in hit.summary and "E-123456" not in "\n".join(hit.evidence)
+    assert hit.status == "review" and "패턴 사번" in hit.summary and '{"employee_no": "E-123456"}' in "\n".join(hit.evidence)       # 증적은 저장값 그대로
     marker_param = run("flow.sensitive", "PRIVACY-09", custom_svc, {"pii_markers": ["E-123456"]})
     assert marker_param.status == "review" and "입력 마커 일치 1건" in marker_param.summary
     bad = run("flow.sensitive", "PRIVACY-09", custom_svc, {"patterns": [{"regex": "(", "desc": "x"}]})
@@ -466,7 +473,8 @@ def test_session_token_in_url_and_unsigned_jwt_fail():
     alg = run("flow.session", "AUTH-02", FakeFlowService(flows=[unsigned], sessions=[sess("cap-demo")]))
     assert alg.status == "fail" and alg.summary == "JWT alg=none 또는 서명 없는 토큰 수락 1건 → 토큰 위조 가능"
     rejected = make_flow(jwt=[jwt_entry(alg="none", signed=False)], status=401)
-    assert run("flow.session", "AUTH-02", FakeFlowService(flows=[rejected], sessions=[sess("cap-demo")])).status == "pass"
+    refused = run("flow.session", "AUTH-02", FakeFlowService(flows=[rejected], sessions=[sess("cap-demo")]))
+    assert refused.status == "review" and refused.summary.startswith("토큰 전송 관측(Bearer 1건, JWT 1건)")
     custom = make_flow(path="/v1/me?sessionkey=<masked:8>", tags=["decrypted"])
     custom.request["query"] = [["sessionkey", "<masked:8>"]]
     assert run("flow.session", "AUTH-02", FakeFlowService(flows=[custom], sessions=[sess("cap-demo")]), {"token_params": "sessionkey"}).status == "fail"
@@ -484,12 +492,14 @@ def test_session_reviews_cookies_basic_jwt_age_no_store_and_pass():
     no_exp = make_flow(path="/x", jwt=[jwt_entry(exp=None, age_hours=None)], tags=["decrypted", "jwt", "jwt_no_exp"])
     age = run("flow.session", "AUTH-02", FakeFlowService(flows=[long_lived, no_exp], sessions=[sess("cap-demo")]))
     assert age.status == "review" and age.summary == "JWT exp 부재 1건 또는 수명 24시간 초과 1건 → 장기 토큰, 서버 측 무효화 수단 확인"
-    assert run("flow.session", "AUTH-02", FakeFlowService(flows=[long_lived], sessions=[sess("cap-demo")]), {"jwt_max_age_hours": 1000}).status == "pass"
+    within = run("flow.session", "AUTH-02", FakeFlowService(flows=[long_lived], sessions=[sess("cap-demo")]), {"jwt_max_age_hours": 1000})
+    assert within.status == "review" and within.summary.startswith("토큰 전송 관측(Bearer 1건, JWT 1건)")          # 수명 지적은 사라진다
     cache = make_flow(tags=["decrypted", "no_store_missing"])
     assert run("flow.session", "AUTH-02", FakeFlowService(flows=[cache], sessions=[sess("cap-demo")])).summary == \
         "인증 응답에 Cache-Control: no-store 부재 1건 → URLCache/HTTP 캐시 디스크 저장 가능"
     good = run("flow.session", "AUTH-02", FakeFlowService(flows=[make_flow()], sessions=[sess("cap-demo")]))
-    assert good.status == "pass" and good.summary == "Bearer 헤더 전송, 쿼리 토큰·취약 쿠키 속성·만료 없는 JWT 미관측 → 세션 토큰 전송 방식 적정"
+    assert good.status == "review" and good.summary == ("토큰 전송 관측(Bearer 1건, JWT 0건), 쿼리 토큰·취약 쿠키 속성·만료 없는 JWT 미관측 → 전송 방식만 확인, "
+                                                        "서버 측 인가는 계정 교차 시험·토큰 제거 요청으로 확정")
     anonymous = make_flow()
     anonymous.request["headers"] = [["user-agent", "DemoApp"]]
     none = run("flow.session", "AUTH-02", FakeFlowService(flows=[anonymous], sessions=[sess("cap-demo")]))
@@ -530,9 +540,13 @@ def test_hosts_inventory_review_and_ios_tracker_verdicts(tmp_path):
                                                                  "추적 목록 미제공 시 tracker_list 지정")
     tds = tmp_path / "tds.json"
     tds.write_text(json.dumps({"trackers": {"app-measurement.com": {"owner": {"name": "Google"}}}, "domains": {}}), encoding="utf-8")
-    fail = run("flow.hosts", "PRIVACY-10", hosts_svc(), {"tracker_list": str(tds)}, platform="ios")
-    assert fail.status == "fail" and fail.summary == "알려진 추적 도메인 app-measurement.com 접속 1건, NSPrivacyTrackingDomains 미선언 → 추적 도메인 선언 누락"
-    declared = run("flow.hosts", "PRIVACY-10", hosts_svc(), {"tracker_list": str(tds), "declared_domains": ["app-measurement.com"]}, platform="ios")
+    undeclared = run("flow.hosts", "PRIVACY-10", hosts_svc(), {"tracker_list": str(tds), "declared_domains": []}, platform="ios")
+    assert undeclared.status == "review" and undeclared.summary == ("추적 목록의 도메인 app-measurement.com 접속 1건, NSPrivacyTrackingDomains 미선언 → 추적 용도의 통신인지 "
+                                                                    "확인 후 앱·SDK 선언 파일의 NSPrivacyTrackingDomains 와 대조")
+    unread = run("flow.hosts", "PRIVACY-10", hosts_svc(), {"tracker_list": str(tds)}, platform="ios")
+    assert unread.status == "review" and "앱의 선언 파일 미확인" in unread.summary and "미선언" not in unread.summary + "".join(unread.evidence)
+    declared = run("flow.hosts", "PRIVACY-10", hosts_svc(), {"tracker_list": str(tds), "declared_domains": ["app-measurement.com"], "min_flows": 4},
+                   platform="ios")
     assert declared.status == "pass" and declared.summary == F.HOSTS_PASS
     android = run("flow.hosts", "PRIVACY-07", hosts_svc(), {"tracker_list": str(tds)})
     assert android.status == "review" and android.data["counts"]["trackers"] == 1
@@ -540,7 +554,7 @@ def test_hosts_inventory_review_and_ios_tracker_verdicts(tmp_path):
     assert missing.status == "error" and missing.summary.startswith("추적 목록 읽기 실패")
     exodus = tmp_path / "exodus.json"
     exodus.write_text(json.dumps({"trackers": [{"name": "Firebase Analytics", "network_signature": r"app-measurement\.com"}]}), encoding="utf-8")
-    assert run("flow.hosts", "PRIVACY-10", hosts_svc(), {"tracker_list": str(exodus)}, platform="ios").status == "fail"
+    assert run("flow.hosts", "PRIVACY-10", hosts_svc(), {"tracker_list": str(exodus), "declared_domains": []}, platform="ios").data["counts"]["undeclared_trackers"] == 1
 
 
 def test_hosts_consent_marker_review():
@@ -574,6 +588,20 @@ def test_update_presence_absence_and_wait():
     short = run("flow.update", "CODE-04", FakeFlowService(flows=[make_flow()], sessions=[sess("cap-demo", age=30)]))
     assert short.status == "review" and "기준 120초 미만) → 세션 지속 후 재평가" in short.summary
     assert run("flow.update", "CODE-04", svc, {"version_fields": "["}).status == "error"
+
+
+def test_update_fields_are_the_same_when_a_long_token_pushes_keys_out_of_the_raw_preview():
+    """mask_mode off: 긴 토큰 뒤의 버전 필드가 원문 미리보기 밖에 있어도 full 과 같은 필드·판정."""
+    from xraygun.flows import masking
+    results = []
+    for mode in ("off", "full"):
+        def stored(doc, side):
+            return masking.process_body({"present": True, "content_type": "application/json", "text": json.dumps(doc)}, side=side, mode=mode)[0]
+        flow = make_flow(method="POST", path="/v1/app/config", response={"status": 200, "headers": [], "body": stored({"access_token": "t" * 5000, "min_version": "3.0"}, "응답")})
+        flow.request["body"] = stored({"attestation_token": "t" * 5000, "app_version": "1.0"}, "요청")
+        results.append(run("flow.update", "CODE-04", FakeFlowService(flows=[flow], sessions=[sess("cap-demo")])))
+    assert results[0].status == results[1].status == "pass" and results[0].summary == results[1].summary
+    assert "요청 필드 app_version, 응답 필드 min_version" in results[0].summary
 
 
 def test_update_pass_requires_an_update_response_field():
@@ -696,6 +724,29 @@ def test_session_counts_header_url_tokens_and_marker_query_values():
     assert out.status == "fail" and "(auth)" in out.summary
 
 
+def test_raw_stored_url_values_are_judged_from_the_derived_extra():
+    """mask_mode off: 저장된 쿼리 값에 자리표시자가 없어도 수집 때 남긴 extra.url_secret_params·url_markers 로 같은 판정을 낸다.
+    근거가 없는 같은 이름의 쿼리 키(값이 비밀값으로 판정되지 않음)는 세지 않는다."""
+    def session(path, query, extra=None, params=None):
+        flow = make_flow(path=path, tags=["decrypted", "token_in_url"])
+        flow.request["query"] = query
+        flow.extra = extra or {}
+        return run("flow.session", "AUTH-02", FakeFlowService(flows=[flow], sessions=[sess("cap-demo")]), params)
+    raw = session("/v1/me?access_token=raw-token-0123", [["access_token", "raw-token-0123"], ["lang", "ko"]], {"url_secret_params": ["access_token"]})
+    old = session("/v1/me?access_token=<masked:14>", [["access_token", "<masked:14>"], ["lang", "ko"]])
+    assert (raw.status, raw.summary) == (old.status, old.summary) and raw.status == "fail" and "(access_token)" in raw.summary
+    assert "(access_token)" not in session("/v1/me?access_token=", [["access_token", ""]]).summary
+
+    def sensitive(path, extra):
+        flow = make_flow(host="www.google-analytics.com", host_class="third_party_sdk", path=path, tags=["decrypted", "marker"], markers=["marker:1"],
+                         sensitive_hits=[f"[마커 marker:1] URL 쿼리: {path}"])
+        flow.extra = extra
+        return run("flow.sensitive", "PRIVACY-09", FakeFlowService(flows=[flow], sessions=[sess("cap-demo")]))
+    raw_url, old_url = sensitive("/collect?uid=alice@demo.test", {"url_markers": ["marker:1"]}), sensitive("/collect?uid=<marker:1>", {})
+    assert (raw_url.status, raw_url.summary) == (old_url.status, old_url.summary)
+    assert "alice@demo.test" in "\n".join(raw_url.evidence)
+
+
 def test_session_third_party_keys_oauth_codes_and_public_keys_are_review_not_fail():
     """SEM-07: 제3자 호스트의 쿼리 키(Firebase ?key=, Mapbox ?access_token=), OAuth 인가 코드(?code=&state=, 인가·콜백 경로), 공개 API 키 형식 값
     (extra.public_key_params)은 AUTH-02 의 '세션 토큰 URL 전달' fail 이 아니라 review 관찰이다; 1차 도메인의 세션 토큰은 그대로 fail."""
@@ -735,8 +786,8 @@ def test_pinning_excludes_flows_accepted_under_another_trust_state():
     알린다; 미확인(unknown) 으로 수락된 플로우는 세션 값으로 평가한다 (서비스가 갱신 시 기록)."""
     stale = make_flow(host="api.demo.test", session="cap-s", ca_trust="system")                 # 시스템 단계에서 복호화된 플로우
     now_failed = tls_failed("api.demo.test", "cap-s", ca_trust="user")                            # 사용자 단계: 핸드셰이크 실패
-    svc = FakeFlowService(flows=[stale, now_failed], sessions=[sess("cap-s", "user")])
-    result = run("flow.pinning", "NETWORK-05", svc)
+    svc = FakeFlowService(flows=[stale, now_failed], sessions=[sess("cap-s", "user", ca_hash="0a1b2c3d")])
+    result = run("flow.pinning", "NETWORK-05", svc, {"min_flows": 1})
     assert result.status == "pass" and result.summary.startswith("사용자 CA 상태에서 api.demo.test 핸드셰이크 실패 → 시스템 앵커만 신뢰")
     line = next(l for l in result.evidence if l.startswith("수락 시 CA 신뢰 상태"))
     assert line == ("수락 시 CA 신뢰 상태 시스템 저장소 플로우 1건 판정 제외 (세션 cap-s 의 ca_trust=user 와 불일치) → 같은 단계 플로우면 "
@@ -747,7 +798,7 @@ def test_pinning_excludes_flows_accepted_under_another_trust_state():
     unknown_ok = run("flow.pinning", "NETWORK-05", FakeFlowService(flows=[make_flow(host="api.demo.test", session="cap-s", ca_trust="unknown")],
                                                                   sessions=[sess("cap-s", "user")]))
     assert unknown_ok.status == "fail" and not any("판정 제외" in l for l in unknown_ok.evidence)
-    history = run("flow.pinning", "NETWORK-06", FakeFlowService(flows=[stale, now_failed], sessions=[sess("cap-s", "user")]))
+    history = run("flow.pinning", "NETWORK-06", FakeFlowService(flows=[stale, now_failed], sessions=[sess("cap-s", "user", ca_hash="0a1b2c3d")]), {"min_flows": 1})
     assert history.data["pinning_by_session"] == {"cap-s": {"api.demo.test": "pass"}}              # 세션별 요약(NETWORK-05 열)도 같은 제외 규칙
 
 

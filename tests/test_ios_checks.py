@@ -14,8 +14,9 @@ from pathlib import Path
 
 import pytest
 
+from xraygun import known
 from xraygun.checks import REGISTRY
-from xraygun.checks.base import CheckContext
+from xraygun.checks.base import CheckContext, is_support_only
 from xraygun.checks.ios import (
     APPS_CACHE_TTL, DemoIos, Ios, IosError, filter_syslog, is_syslog_status_line, make_ios, parse_installer_text,
     syslog_process,
@@ -590,7 +591,7 @@ def test_privacy_manifest_detects_tracking_inconsistencies(tmp_path: Path):
 def test_binary_protections_fail_on_demo(demo_target: Target):
     r = run("ios.binary_protections", demo_target)
     assert r.status == "fail"
-    assert "PIE 미적용" in r.summary and "스택 카나리" in r.summary
+    assert "PIE 미적용" in r.summary and "카나리" not in r.summary and any("스택 카나리 심볼 없음" in e for e in r.evidence)
     assert r.data["arches"][0]["arch"] == "arm64" and r.data["arches"][0]["cryptid"] == 0
     assert any("__RESTRICT 세그먼트 없음" in e for e in r.evidence)
 
@@ -635,7 +636,137 @@ def test_binary_protections_not_macho_and_missing(tmp_path: Path):
         parse_macho(b"\xca\xfe\xba\xbe\x00\x00\x00\x00")
 
 
+def add_framework(app: Path, name: str, bundle_id: str | None, **macho) -> str:
+    """app/Frameworks 에 프레임워크를 만들고 라벨을 돌려준다. 실제 dylib 처럼 MH_PIE 는 없다."""
+    folder = app / "Frameworks" / f"{name}.framework"
+    folder.mkdir(parents=True)
+    if bundle_id:
+        write_plist(folder / "Info.plist", {"CFBundleIdentifier": bundle_id, "CFBundleExecutable": name})
+    (folder / name).write_bytes(clean_binary(**{"seed": name, "pie": False, "filetype": mk.MH_DYLIB, **macho}))
+    return f"Frameworks/{name}.framework/{name}"
+
+
+def framework_result(app: Path, tmp_path: Path):
+    return run("ios.binary_protections", target_for(app, tmp_path))
+
+
+SWIFT_ONLY = {"arc": False, "symbols": ("_swift_release", "_swift_retain")}
+
+
+@pytest.mark.parametrize("name,bundle_id,macho,reason", [
+    ("CleanCore", "com.example.clean.core", {"canary": False}, "스택 카나리 심볼 없음"),
+    ("CleanCore", "com.example.clean.core", {"arc": False}, "ARC 심볼 없음"),
+    ("CleanCore", "com.example.clean.core", {"canary": False, **SWIFT_ONLY}, "스택 카나리 심볼 없음 (Swift 전용)"),
+    ("AcmePay", "org.cocoapods.AcmePay", {"canary": False}, "스택 카나리 심볼 없음"),
+    ("NoInfo", None, {"canary": False}, "스택 카나리 심볼 없음"),
+    ("UnityFramework", "com.unity3d.framework", {"canary": False}, "스택 카나리 심볼 없음"),
+], ids=["canary", "arc", "swift-only", "unknown-pod", "no-info", "unity"])
+def test_binary_protections_of_app_frameworks_without_protection_are_review(tmp_path: Path, name, bundle_id, macho, reason):
+    """자체 모듈과 출처를 알 수 없는 프레임워크에 보호 기능이 보이지 않으면 이름을 밝히고 확인필요. 취약으로는 올리지 않는다."""
+    app = make_clean_app(tmp_path)
+    label = add_framework(app, name, bundle_id, **macho)
+    r = framework_result(app, tmp_path)
+    assert r.status == "review" and f"{label} arm64 {reason}" in r.summary, r.summary
+    lines = [e for e in r.evidence if label in e]
+    assert lines and not any("PIE" in e for e in lines)                 # PIE 는 실행파일의 옵션
+    assert r.data["frameworks"][label]["origin"] in ("app", "unknown")
+
+
+def test_binary_protections_cover_frameworks_inside_extensions(tmp_path: Path):
+    """앱 확장 내부의 프레임워크도 주 번들 기준 라벨로 판정에 들어간다."""
+    app = make_clean_app(tmp_path)
+    ext = app / "PlugIns" / "Share.appex"
+    write_plist(ext / "Info.plist", {"CFBundleIdentifier": "com.example.clean.share", "CFBundleExecutable": "Share"})
+    (ext / "Share").write_bytes(clean_binary(seed="Share"))
+    add_framework(ext, "Kit", "com.example.clean.kit", canary=False)
+    r = framework_result(app, tmp_path)
+    assert r.status == "review" and "PlugIns/Share.appex/Frameworks/Kit.framework/Kit arm64 스택 카나리 심볼 없음" in r.summary
+
+
+def test_binary_protections_unread_framework_is_review(tmp_path: Path):
+    """해석되지 않는 프레임워크와 실행파일이 없는 프레임워크는 이름을 밝히고 확인필요."""
+    broken = make_clean_app(tmp_path / "broken")
+    label = add_framework(broken, "CleanCore", "com.example.clean.core")
+    (broken / label).write_bytes(b"!<arch>\nstatic archive, not a mach-o image")
+    r = framework_result(broken, tmp_path)
+    assert r.status == "review" and f"{label} (Mach-O 해석 실패)" in r.summary and "보호 옵션 미확인" in r.summary
+    gone = make_clean_app(tmp_path / "gone")
+    (gone / add_framework(gone, "CleanCore", "com.example.clean.core")).unlink()
+    r = framework_result(gone, tmp_path)
+    assert r.status == "review" and "Frameworks/CleanCore.framework (실행파일 없음)" in r.summary
+
+
+def test_binary_protections_control_protected_frameworks_pass(tmp_path: Path):
+    """대조군: 자체 모듈의 보호 기능이 확인되면 양호의 근거가 된다. ObjC 런타임을 링크하지 않는 C 모듈은 ARC 대상이 아니다."""
+    app = make_clean_app(tmp_path)
+    labels = [add_framework(app, "CleanCore", "com.example.clean.core"),
+              add_framework(app, "CleanUI", "com.example.clean.ui", **SWIFT_ONLY),
+              add_framework(app, "CleanCodec", "com.example.clean.codec", arc=False, symbols=(), dylibs=("/usr/lib/libSystem.B.dylib",))]
+    r = framework_result(app, tmp_path)
+    assert r.status == "pass" and not is_support_only(r) and "PIE·스택 카나리·ARC 적용" in r.summary
+    for label in labels:
+        assert any(e.startswith(f"내장 프레임워크 {label} (자체 모듈) arm64: 스택 카나리(___stack_chk_fail) 있음") for e in r.evidence)
+
+
+def test_binary_protections_known_libraries_are_listed_without_deciding(tmp_path: Path):
+    """알려진 외부 라이브러리, Apple Swift 런타임, Flutter 의 Dart AOT 코드는 증적에 남기고 판정에는 쓰지 않는다."""
+    app = make_clean_app(tmp_path)
+    labels = [add_framework(app, "FirebaseCore", "com.google.firebase.core", canary=False),
+              add_framework(app, "Alamofire", "org.cocoapods.Alamofire", canary=False, **SWIFT_ONLY),
+              add_framework(app, "Flutter", "io.flutter.flutter", canary=False),
+              add_framework(app, "App", "io.flutter.flutter.app", canary=False, arc=False, symbols=("_kDartVmSnapshotInstructions",)),
+              add_framework(app, "openssl", "org.openssl.ios", canary=False)]
+    (app / "Frameworks" / "libswiftCore.dylib").write_bytes(clean_binary(canary=False, pie=False, filetype=mk.MH_DYLIB, seed="swiftCore"))
+    (app / labels[-1]).write_bytes(b"not a mach-o image, only text")
+    r = framework_result(app, tmp_path)
+    assert r.status == "pass" and not is_support_only(r), r.summary
+    assert "카나리 심볼 없는 외부 라이브러리 4개" in r.summary and "FirebaseCore" in r.summary
+    for label in [*labels, "Frameworks/libswiftCore.dylib"]:
+        assert any(label in e for e in r.evidence), label
+    assert any(e.startswith(f"내장 프레임워크 {labels[3]} ") and "Dart AOT" in e for e in r.evidence)
+
+
+def test_binary_protections_main_executable_still_decides_a_fail(tmp_path: Path):
+    """실행파일의 PIE·카나리 미적용은 프레임워크 상태와 관계없이 취약이고 프레임워크 결과는 증적에 남는다."""
+    app = make_clean_app(tmp_path, binary=clean_binary(pie=False))
+    label = add_framework(app, "CleanCore", "com.example.clean.core", canary=False)
+    r = framework_result(app, tmp_path)
+    assert r.status == "fail" and "PIE 미적용" in r.summary and label not in r.summary
+    assert any(label in e and "스택 카나리 심볼 없음" in e for e in r.evidence)
+
+
 # --- ios.binary_strings -----------------------------------------------------------------
+
+@pytest.mark.parametrize("where", ["main", "extension", "own-framework"])
+def test_binary_strings_names_found_are_supporting_evidence(tmp_path: Path, where: str):
+    """match_is_pass 의 일치는 정적 링크된 SDK 의 문자열일 수 있으므로 위치와 관계없이 보조 근거이고, 이유를 증적에 적는다."""
+    marker = ("_task_get_exception_ports",)
+    app = make_clean_app(tmp_path, binary=clean_binary(extra_strings=marker if where == "main" else ()))
+    if where == "extension":
+        ext = app / "PlugIns" / "Share.appex"
+        write_plist(ext / "Info.plist", {"CFBundleIdentifier": "com.example.clean.share", "CFBundleExecutable": "Share"})
+        (ext / "Share").write_bytes(clean_binary(extra_strings=marker, seed="Share"))
+    elif where == "own-framework":
+        add_framework(app, "CleanCore", "com.example.clean.core", extra_strings=marker)
+    params = {"mode": "match_is_pass", "pass_summary": "디버거 탐지 구현 흔적", "patterns": [{"regex": "task_get_exception_ports", "desc": "디버거 탐지"}]}
+    r = run("ios.binary_strings", target_for(app, tmp_path), params)
+    assert r.status == "pass" and is_support_only(r) and r.data["framework_hits"] == 0
+    assert any("정적 링크된 SDK" in e for e in r.evidence) and r.evidence[0].startswith("[디버거 탐지] ")
+
+
+def test_binary_strings_control_searched_absence_is_still_proof(tmp_path: Path):
+    """대조군: 모든 바이너리를 읽은 미발견은 그대로 양호의 근거가 된다. 실행파일이 없는 프레임워크가 있으면 확인필요."""
+    params = {"patterns": [{"regex": "kSecAttrAccessibleAlways", "desc": "상시 접근 키체인"}]}
+    app = make_clean_app(tmp_path)
+    label = add_framework(app, "CleanCore", "com.example.clean.core")
+    r = run("ios.binary_strings", target_for(app, tmp_path), params)
+    assert r.status == "pass" and not is_support_only(r)
+    (app / label).unlink()
+    r = run("ios.binary_strings", target_for(app, tmp_path), params)
+    assert r.status == "review" and any("Frameworks/CleanCore.framework (실행파일 없음)" in e for e in r.evidence)
+    main = run("ios.binary_strings", target_for(app, tmp_path), {**params, "scope": "main"})
+    assert main.status == "pass" and not is_support_only(main)
+
 
 def test_binary_strings_match_is_fail(demo_target: Target):
     r = run("ios.binary_strings", demo_target, {
@@ -658,7 +789,7 @@ def test_binary_strings_scans_frameworks(demo_target: Target):
 def test_binary_strings_modes(demo_target: Target):
     present = [{"regex": "ptrace", "desc": "디버거 탐지"}]
     absent = [{"regex": "DCAppAttestService", "desc": "App Attest"}]
-    assert run("ios.binary_strings", demo_target, {"mode": "match_is_pass", "patterns": present}).status == "pass"
+    assert is_support_only(run("ios.binary_strings", demo_target, {"mode": "match_is_pass", "patterns": present}))
     r = run("ios.binary_strings", demo_target, {"mode": "match_is_pass", "patterns": absent, "absent_summary": "미구현 → 확인"})
     assert r.status == "review" and r.summary == "미구현 → 확인"
     assert run("ios.binary_strings", demo_target, {"mode": "match_is_pass", "patterns": absent, "absent_status": "fail"}).status == "fail"
@@ -731,7 +862,7 @@ def test_binary_strings_match_is_pass_absent_handling_is_unchanged(demo_target: 
     assert plain.summary == "흔적 없음 → 미구현 가능성, 동적 점검으로 확인"
     present = run("ios.binary_strings", demo_target, {"mode": "match_is_pass", "patterns": PRESENT_PATTERNS, "pass_summary": "디버거 탐지 구현",
                                                       "absent_status": "fail"})
-    assert present.status == "pass" and present.summary.startswith("디버거 탐지 구현 (")
+    assert is_support_only(present) and present.summary.startswith("디버거 탐지 구현 (")
     assert present.summary.endswith("건) → 실제 동작은 동적 점검으로 확인") and present.evidence[-1] == DEMO_SCOPE_ALL
 
 
@@ -772,12 +903,20 @@ def test_bundle_inventory_on_demo(demo_target: Target):
     joined = "\n".join(r.evidence)
     assert "Example Corp" in joined and "UIFileSharingEnabled" in joined and "@rpath/DemoAnalytics" in joined
     assert "PlugIns 1개: DemoShare.appex (com.example.demoapp.share, 실행파일 DemoShare, com.apple.share-services, Frameworks 0개)" in joined
-    assert "00008110-000000000000001E" not in joined  # UDID 마스킹
+    assert "00008110-000000000000001E" in joined
 
 
 def test_bundle_inventory_app_store_profile(clean_target: Target):
     r = run("ios.bundle_inventory", clean_target)
     assert r.status == "review" and r.data["profile_type"] == "App Store" and r.data["debug_files"] == []
+
+
+def test_bundle_inventory_reviews_a_documents_folder_opened_to_others(demo_target: Target, clean_target: Target):
+    """MASTG-TEST-0303: 공개 설정은 확인할 곳이다. 설정이 없다는 것도 단독으로는 양호가 아닌 보조 근거이다."""
+    r = run("ios.bundle_inventory", demo_target, {"file_sharing": True})
+    assert r.status == "review" and "UIFileSharingEnabled" in r.data["keys"] and "Documents" in r.summary, (r.summary, r.evidence)
+    r = run("ios.bundle_inventory", clean_target, {"file_sharing": True})
+    assert r.status == "pass" and r.data["support_only"] is True and "없음" in r.summary, (r.summary, r.data)
 
 
 def test_profile_type_rules():
@@ -803,7 +942,7 @@ def test_device_info(demo_target: Target):
     r = run("ios.device_info", demo_target, ios=ios)
     assert r.status == "review" and r.data["app"]["CFBundleIdentifier"] == "com.example.demoapp"
     joined = "\n".join(r.evidence)
-    assert "ProductVersion=16.7.10" in joined and "00008110-000000000000001E" not in joined and "UniqueDeviceID=0000" in joined
+    assert "ProductVersion=16.7.10" in joined and "UniqueDeviceID=00008110-000000000000001E" in joined
     stub = StubIos(apps=[SILEO_ENTRY])
     r2 = run("ios.device_info", target_for(DEMO_APP, Path("/tmp"), package="com.example.clean"), ios=stub)
     assert r2.status == "review" and "미설치" in r2.summary and r2.data["app"] is None
@@ -822,7 +961,7 @@ def test_syslog_sensitive_cumulative_state(tmp_path: Path):
     assert r.status == "fail" and r.data["new"] == 1 and r.data["total"] == 1
     assert state["total_hits"] == 1 and state["scanned"] == 1 and state["process"] == "CleanApp"
     assert stub.syslog_calls == ["CleanApp"]
-    assert any("[비밀번호]" in e for e in r.evidence) and "Secret123" not in "\n".join(r.evidence)
+    assert any("[비밀번호]" in e and "password=Secret123" in e for e in r.evidence)
     stub.syslog = "Nov 08 10:00:01 iphone CleanApp[412] <Notice>: viewDidAppear\n"
     r2 = run("ios.syslog_sensitive", target, {"seconds": 1, "keep": 5}, ios=stub, state=state)
     assert r2.status == "fail" and r2.data["new"] == 0 and r2.data["total"] == 1 and state["scanned"] == 2 and state["samples"] == 2
@@ -831,6 +970,50 @@ def test_syslog_sensitive_cumulative_state(tmp_path: Path):
     custom = run("ios.syslog_sensitive", target, {"patterns": [{"regex": r"otp=\d{6}", "desc": "OTP"}]},
                  ios=StubIos(syslog="CleanApp[1] <Notice>: otp=123456\n"))
     assert custom.status == "fail" and custom.evidence[0].startswith("집계 시작 ") and "[OTP]" in custom.evidence[2]
+
+
+def test_removed_value_leaves_the_syslog_result(tmp_path: Path):
+    """등록한 값을 빼면 그 값 때문에 센 줄과 건수도 누적에서 빠진다. 다른 까닭으로 찾은 줄은 남는다."""
+    target, state = target_for(make_clean_app(tmp_path), tmp_path), {}
+    head = "Nov 08 10:00:00 iphone CleanApp[412] <Notice>: "
+    stub = StubIos(syslog=f"{head}sent blue-river-7 ok\n{head}login password=Secret123 ok\n")
+    keeper = known.Keeper(None, [])
+    keeper.fill()
+    try:
+        row = keeper.add("blue-river-7", "비밀번호")
+        assert run("ios.syslog_sensitive", target, {"seconds": 1}, ios=stub, state=state).data["total"] == 2
+        keeper.remove(row.id)
+        stub.syslog = f"{head}viewDidAppear\n"
+        res = run("ios.syslog_sensitive", target, {"seconds": 1}, ios=stub, state=state)
+        assert res.data["total"] == 1 and "blue-river-7" not in "\n".join(res.evidence) and any("Secret123" in e for e in res.evidence)
+    finally:
+        keeper.release()
+
+
+def test_marking_a_value_judges_the_syslog_lines_already_read_again(tmp_path: Path):
+    """시스템 로그는 다시 읽을 수 없으므로 확인할 줄도 남겨 두고, 그 값을 민감하다고 표시하거나 표시를 지우면 다시 판정한다."""
+    target, state = target_for(make_clean_app(tmp_path), tmp_path), {}
+    head, mail = "Nov 08 10:00:00 iphone CleanApp[412] <Notice>: ", "kim.demo@example.test"
+    stub = StubIos(syslog=f"{head}open {mail}\n")
+    keeper = known.Keeper(None, [])
+    keeper.fill()
+    judge = lambda: run("ios.syslog_sensitive", target, {"seconds": 1}, ios=stub, state=state)
+    try:
+        keeper.add(mail, "이메일")
+        res = judge()
+        assert res.status == "review" and any(mail in e for e in res.evidence), (res.summary, res.evidence)
+        stub.syslog = f"{head}viewDidAppear\n"
+        row = keeper.add(mail, marked=True)
+        for _ in range(2):
+            res = judge()
+            assert res.status == "fail" and res.data["total"] == 1 and sum(known.BY_TESTER in e for e in res.evidence) == 1, (res.summary, res.evidence)
+        keeper.remove(row.id)
+        res = judge()
+        assert res.status == "review" and res.data["total"] == 0 and not any(known.BY_TESTER in e for e in res.evidence), (res.summary, res.evidence)
+        keeper.remove(row.id)
+        assert not any(mail in e for e in judge().evidence)
+    finally:
+        keeper.release()
 
 
 def test_syslog_sensitive_on_demo_backend(demo_target: Target):
@@ -867,7 +1050,7 @@ def test_jailbreak_detection_paths(tmp_path: Path):
     target = target_for(app, tmp_path)
     log = "Nov 08 10:00:00 iphone CleanApp[412] <Notice>: started\n"
     r = run("ios.jailbreak_detection", target, ios=StubIos(apps=[DEMO_APP_ENTRY, SILEO_ENTRY], syslog=log))
-    assert r.status == "fail" and r.data == {"jailbroken": True, "active": True, "sideload": []}
+    assert r.status == "review" and r.data == {"jailbroken": True, "active": True, "sideload": []}           # 로그는 앱이 실행됐다는 뜻일 뿐이다
     assert any("org.coolstar.SileoStore (Sileo 2.4)" in e for e in r.evidence)
     r2 = run("ios.jailbreak_detection", target, ios=StubIos(apps=[SILEO_ENTRY], syslog=""))
     assert r2.status == "review" and r2.data == {"jailbroken": True, "active": False, "sideload": []}
@@ -876,7 +1059,7 @@ def test_jailbreak_detection_paths(tmp_path: Path):
     assert run("ios.jailbreak_detection", target, ios=StubIos(raise_apps=True)).status == "error"
     demo = DemoIos(seed=3)
     demo.started = time.time()
-    assert run("ios.jailbreak_detection", demo_project("ios").target, ios=demo).status == "fail"
+    assert run("ios.jailbreak_detection", demo_project("ios").target, ios=demo).data["active"] is True
 
 
 def test_jailbreak_indicators_matching():
@@ -990,12 +1173,12 @@ def test_jailbreak_detection_log_failure_is_distinguished(tmp_path: Path):
     # 프로세스명은 기기 설치 앱 목록에서 확정 (번들 없음) → 활성 판정 가능
     stub = StubIos(apps=[DEMO_APP_ENTRY, SILEO_ENTRY], syslog="Nov 08 10:00:00 iphone CleanApp[412] <Notice>: started\n")
     r2 = run("ios.jailbreak_detection", Target(platform="ios", package="com.example.clean", device="x"), ios=stub)
-    assert r2.status == "fail" and stub.syslog_calls == ["CleanApp"]
+    assert r2.status == "review" and r2.data["active"] is True and stub.syslog_calls == ["CleanApp"]
     assert any("프로세스 CleanApp" in e for e in r2.evidence)
 
 
-def test_device_info_data_is_allow_listed_and_masked(tmp_path: Path):
-    """IOS-05: 결과 data 에는 허용 목록 키와 마스킹한 식별자만 남는다 (state.json·API·리포트로 전파되므로)."""
+def test_device_info_data_is_allow_listed(tmp_path: Path):
+    """IOS-05: 결과 data 에는 허용 목록 키만 남는다 (state.json·API·리포트로 전파되므로)."""
     import json
     info = {"ProductType": "iPhone14,2", "ProductVersion": "17.5.1", "PhoneNumber": "+82 10-1234-5678",
             "InternationalMobileEquipmentIdentity": "356789012345678", "IntegratedCircuitCardIdentity": "89820000000000000001",
@@ -1006,11 +1189,10 @@ def test_device_info_data_is_allow_listed_and_masked(tmp_path: Path):
     r = run("ios.device_info", Target(platform="ios", package="com.example.clean", device="x"), ios=StubIos(info=info, apps=[app]))
     assert r.status == "review" and r.summary == "기기 정보·앱 설치 상태 수집 완료 → 판정 없음 (정보 항목)"
     dumped = json.dumps(r.to_dict(), ensure_ascii=False)
-    for secret in ("+82 10-1234-5678", "356789012345678", "89820000000000000001", "00008110-000000000000001E", "aa:bb:cc:dd:ee:ff",
-                   "F2LDEMO0001E", "/private/var/containers"):
+    for secret in ("+82 10-1234-5678", "356789012345678", "89820000000000000001", "/private/var/containers"):
         assert secret not in dumped, secret
     assert r.data["device"]["ProductType"] == "iPhone14,2" and r.data["device"]["PasswordProtected"] == "true"
-    assert r.data["device"]["UniqueDeviceID"] == "0000*****************001E" and "PhoneNumber" not in r.data["device"]
+    assert r.data["device"]["UniqueDeviceID"] == "00008110-000000000000001E" and "PhoneNumber" not in r.data["device"]
     assert r.data["app"] == {"CFBundleIdentifier": "com.example.clean", "CFBundleShortVersionString": "2.0.0", "CFBundleExecutable": "CleanApp"}
 
 
@@ -1426,10 +1608,10 @@ def test_ios_wrapper_quiet_app_is_review_and_real_device_flow(fake_tools: Path, 
     assert r.status == "review" and "0라인" in r.summary and state["process"] == "FooBank"
     monkeypatch.delenv("FAKE_MODE")
     r2 = run("ios.syslog_sensitive", target, {"seconds": 0.8}, ios=ios, state=state)
-    assert r2.status == "fail" and r2.data["new"] == 1 and "Secret123" not in "\n".join(r2.evidence)
+    assert r2.status == "fail" and r2.data["new"] == 1 and "password=Secret123" in "\n".join(r2.evidence)
     assert _argv_lines(fake_tools)[-1] == "idevicesyslog -u 00008110-000000000000001E -p FooBank"
     r3 = run("ios.jailbreak_detection", target, {"seconds": 0.8}, ios=ios)
-    assert r3.status == "fail" and any("Sileo" in e for e in r3.evidence) and any("프로세스 FooBank" in e for e in r3.evidence)
+    assert (r3.status, r3.data["jailbroken"], r3.data["active"]) == ("review", True, True) and any("Sileo" in e for e in r3.evidence) and any("프로세스 FooBank" in e for e in r3.evidence)
 
 
 def test_ios_wrapper_screenshot_error_message_is_kept(fake_tools: Path, monkeypatch, tmp_path: Path):
@@ -1473,8 +1655,8 @@ def test_binary_strings_scope_main_excludes_framework_binaries(demo_target: Targ
     assert bad.status == "error" and "scope" in bad.summary and "→" in bad.summary
 
 
-def test_binary_strings_evidence_masks_secret_values_but_keeps_api_names(tmp_path: Path):
-    """증적 발췌문의 시크릿 값(키·토큰·자격증명)은 마스킹되고, API 이름·포맷 문자열·키 이름은 원문으로 남는다."""
+def test_binary_strings_evidence_shows_secret_values_and_api_names(tmp_path: Path):
+    """증적 발췌문은 시크릿 값(키·토큰·자격증명)과 API 이름·포맷 문자열을 모두 원문으로 싣는다."""
     jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456ghi789"
     google_key = "AIzaSyA0123456789abcdefghijklmnopqrstuv"
     strings = ["aws_access_key_id=AKIAIOSFODNN7EXAMPLE", "Authorization: Basic dXNlcjpzdXBlcnNlY3JldA==", jwt,
@@ -1492,14 +1674,14 @@ def test_binary_strings_evidence_masks_secret_values_but_keeps_api_names(tmp_pat
     assert r.status == "fail" and r.data["counts"]["비밀번호 문자열"] == 2
     joined = "\n".join(r.evidence)
     for raw in ("AKIAIOSFODNN7EXAMPLE", "dXNlcjpzdXBlcnNlY3JldA==", jwt, "hunter22", "Secr3tPass", google_key):
-        assert raw not in joined, raw
-    assert "[AWS Access Key ID] CleanApp: aws_access_key_id=AK****************LE" in r.evidence     # 키 이름 유지, 값만 마스킹
+        assert raw in joined, raw
+    assert "[AWS Access Key ID] CleanApp: aws_access_key_id=AKIAIOSFODNN7EXAMPLE" in r.evidence
     assert any(e.startswith("[하드코딩 Basic 인증 헤더] CleanApp: Authorization: Basic dXNl") for e in r.evidence)
-    assert "[비밀번호 문자열] CleanApp: password=h******2" in r.evidence
+    assert "[비밀번호 문자열] CleanApp: password=hunter22" in r.evidence
     assert "[비밀번호 문자열] CleanApp: login user=%@ password=%@" in r.evidence                   # 포맷 자리표시자 유지
     assert "[접근성 클래스] CleanApp: kSecAttrAccessibleAlways" in r.evidence                       # API 이름 유지
     assert any(e.startswith("[URL 자격증명] CleanApp: https://svc:S") and "@legacy.example.com/api" in e for e in r.evidence)
-    assert any(e.startswith("[JWT] CleanApp: eyJh") and e.count("*") > 40 for e in r.evidence)
+    assert any(e.startswith("[JWT] CleanApp: eyJh") for e in r.evidence)
     assert all(len(e) < 260 for e in r.evidence)
 
 
@@ -1848,7 +2030,7 @@ def test_syslog_sensitive_private_masking_tokens_are_not_hits(tmp_path: Path):
     r2 = run("ios.syslog_sensitive", target, {"seconds": 1}, ios=StubIos(syslog=mixed), state=state)
     assert r2.status == "fail" and r2.data["new"] == 2 and r2.data["private"] == 8 and state["total_hits"] == 2
     joined = "\n".join(r2.evidence)
-    assert "hunter22" not in joined and "비공개(<private>) 마스킹 8건" in joined and "password=<private>" not in joined.split("마스킹 8건")[0]
+    assert "password=<private>hunter22" in joined and "비공개(<private>) 마스킹 8건" in joined and "user=<private>" not in joined
     # 체크리스트 패턴(\S{8,} 류)도 같은 규칙
     crypto = [{"regex": r"(?i)(encrypt|decrypt|cipher)[^\n]{0,40}\b(key|iv)\s*[:=]\s*\S{8,}", "desc": "암복호화 로그에 키/IV 포함"}]
     r3 = run("ios.syslog_sensitive", target, {"seconds": 1, "patterns": crypto},
@@ -1863,8 +2045,11 @@ def test_scan_syslog_sensitive_unit():
     hits, private = scan_syslog_sensitive(["password=<private>", "password=<private>,", "password=<private>abc",
                                             "api_key: '<mask.hash: 'abc=='>'", "card=1234-5678-9012-3456", "x normal"])
     assert private == 3 and len(hits) == 2
-    assert hits[0].startswith("[비밀번호] password=<") and "abc" not in hits[0]
+    assert hits[0].startswith("[비밀번호] password=<private>abc")
     assert hits[1].startswith("[카드번호] ")
+    # 배열은 전체가 한 건이고(adb.scan_sensitive 와 같은 형식), iOS 가 숨긴 자리(<private>)도 그대로 보인다
+    hits, _p = scan_syslog_sensitive(['App[12] <Notice>: {"password": ["first-pass-1", "<private>", "third-pass-3"], "id": ["kept"]}'])
+    assert len(hits) == 1 and "first-pass-1" in hits[0] and "third-pass-3" in hits[0] and '"<private>"' in hits[0] and '["kept"]' in hits[0]
     assert scan_syslog_sensitive([]) == ([], 0)
     many, _p = scan_syslog_sensitive([f"password=secret{i}" for i in range(40)], max_hits=5)
     assert len(many) == 5
@@ -1878,7 +2063,7 @@ def test_jailbreak_detection_counts_only_real_log_lines_as_active(tmp_path: Path
     assert r.status == "review" and r.data["active"] is False and "미관측" in r.summary
     r2 = run("ios.jailbreak_detection", target, ios=StubIos(apps=[DEMO_APP_ENTRY, SILEO_ENTRY],
                                                            syslog="[connected]\nNov  8 10:00:00 CleanApp[412] <Notice>: up\n"))
-    assert r2.status == "fail" and r2.data["active"] is True
+    assert r2.status == "review" and r2.data["active"] is True
     # 다른 프로세스의 줄(접두 일치로 섞인 Clean)은 활성 근거가 아니다
     r3 = run("ios.jailbreak_detection", target, ios=StubIos(apps=[DEMO_APP_ENTRY, SILEO_ENTRY],
                                                            syslog="Nov  8 10:00:00 Clean[412] <Notice>: up\n"))
@@ -1913,7 +2098,7 @@ def test_jailbreak_detection_trollstore_is_not_a_jailbreak(tmp_path: Path):
     assert "탈옥 흔적 없음" in r.summary and any(e.startswith("사이드로드 도구(비탈옥): com.opa334.TrollStore") for e in r.evidence)
     assert any("사이드로드 도구 1개는 탈옥 지표에서 제외" in e for e in r.evidence)
     r2 = run("ios.jailbreak_detection", target, ios=StubIos(apps=[DEMO_APP_ENTRY, troll, SILEO_ENTRY], syslog=log))
-    assert r2.status == "fail" and r2.data["sideload"] == ["com.opa334.TrollStore"] and r2.data["jailbroken"] is True
+    assert r2.status == "review" and r2.data["sideload"] == ["com.opa334.TrollStore"] and r2.data["jailbroken"] is True
 
 
 def test_plist_ats_arbitrary_loads_is_ignored_on_ios10_plus_when_specific_keys_exist(tmp_path: Path):
@@ -2001,7 +2186,7 @@ def test_app_extensions_are_scanned_and_aggregated(tmp_path: Path):
 
 
 def test_app_extension_without_findings_keeps_main_verdict(tmp_path: Path):
-    """확장이 양호하면 주 번들 판정을 유지하고 확장 증적만 덧붙는다; entitlements 미추출 확장은 상태를 바꾸지 않는다."""
+    """확장이 양호하면 주 번들 판정을 유지하고 확장 증적만 덧붙는다; entitlements 를 추출하지 못한 확장이 있으면 확인필요."""
     app = make_clean_app(tmp_path)
     ext = app / "PlugIns" / "Widget.appex"
     write_plist(ext / "Info.plist", {"CFBundleIdentifier": "com.example.clean.widget", "CFBundleExecutable": "Widget", "MinimumOSVersion": "15.0"})
@@ -2011,7 +2196,8 @@ def test_app_extension_without_findings_keeps_main_verdict(tmp_path: Path):
     bp = run("ios.binary_protections", target)
     assert bp.status == "pass" and "PlugIns/Widget.appex/Widget" in bp.data["extensions"]
     ent = run("ios.entitlements", target, {"check": "get-task-allow"})
-    assert ent.status == "pass" and "extensions" not in ent.data and any("PlugIns/Widget.appex: entitlements 미추출" in e for e in ent.evidence)
+    assert ent.status == "review" and "PlugIns/Widget.appex" in ent.summary and "미추출" in ent.summary
+    assert "extensions" not in ent.data and any("PlugIns/Widget.appex: entitlements 미추출" in e for e in ent.evidence)
     # 매니페스트가 없는 주 앱 + Required Reason API 를 쓰는 확장 → 취약 (선언이 어디에도 없음)
     (ext / "Widget").write_bytes(clean_binary(seed="Widget", extra_strings=["NSFileCreationDate"]))
     (app / "PrivacyInfo.xcprivacy").unlink()
@@ -2038,16 +2224,17 @@ def test_demo_extension_fixture_is_reflected_in_static_verdicts(demo_target: Tar
 
 
 def test_binary_protections_swift_only_canary_absence_is_review(tmp_path: Path):
-    """D8: Swift 전용 바이너리(ObjC 런타임 참조 없음)의 스택 카나리 심볼 부재는 언어 특성 → 확인필요; ObjC 혼재는 취약 유지."""
+    """D8: Swift 전용 바이너리(ObjC 런타임 참조 없음)의 스택 카나리 심볼 부재는 언어 특성 → 확인필요.
+    ObjC 가 섞인 실행파일도 스택에 배열을 두는 코드가 없으면 심볼이 없으므로 확인필요이고, PIE 부재만 취약이다."""
     swift = make_clean_app(tmp_path / "swift", binary=clean_binary(canary=False, arc=False, symbols=("_main", "_swift_release", "_swift_retain")))
     r = run("ios.binary_protections", target_for(swift, tmp_path))
     assert r.status == "review" and r.summary.startswith("arm64 Swift 전용 바이너리에 스택 카나리 심볼 없음 → 언어 특성으로 추정")
     assert any("브리징 헤더" in e for e in r.evidence) and r.data["arches"][0]["swift"] is True
     mixed = make_clean_app(tmp_path / "mixed", binary=clean_binary(canary=False, arc=True, symbols=("_main", "_swift_release")))
     r2 = run("ios.binary_protections", target_for(mixed, tmp_path))
-    assert r2.status == "fail" and "스택 카나리 심볼 없음 → 스택 버퍼 오버플로 보호 부재" in r2.summary
+    assert r2.status == "review" and "스택 카나리 심볼 없음" in r2.summary and "빌드 설정" in r2.summary
     objc = make_clean_app(tmp_path / "objc", binary=clean_binary(canary=False, arc=True))
-    assert run("ios.binary_protections", target_for(objc, tmp_path)).status == "fail"
+    assert run("ios.binary_protections", target_for(objc, tmp_path)).status == "review"
     # Swift 전용이라도 PIE 미적용은 취약
     nopie = make_clean_app(tmp_path / "nopie", binary=clean_binary(pie=False, canary=False, arc=False, symbols=("_main", "_swift_release")))
     r3 = run("ios.binary_protections", target_for(nopie, tmp_path))
@@ -2070,3 +2257,70 @@ def test_demo_ios_screenshot_is_a_decodable_png(tmp_path: Path):
     assert [tag for tag, _body in chunks] == [b"IHDR", b"IDAT", b"IEND"]
     width, height = struct.unpack(">II", chunks[0][1][:8])
     assert width >= 1 and height >= 1 and zlib.decompress(chunks[1][1])
+
+
+# ---------------------------------------------------------------- idevice* 도구가 없는 PC (usbmuxd 에 직접 물음)
+@pytest.fixture
+def no_tools(monkeypatch):
+    """no_tools(기기, …): iOS 도구가 하나도 없고 usbmuxd 만 답하는 PC."""
+    from test_usbmux import FakeUsbmuxd
+    from xraygun import usbmux
+    from xraygun.checks import ios as ios_mod
+    monkeypatch.setattr(ios_mod.shutil, "which", lambda name, *a, **kw: None)
+    opened = []
+
+    def start(*devices):
+        opened.append(FakeUsbmuxd(*devices))
+        monkeypatch.setenv(usbmux.ADDRESS_ENV, opened[-1].address)
+        return opened[-1]
+    yield start
+    for fake in opened:
+        fake.close()
+
+
+def test_without_tools_the_connection_and_basic_info_come_from_usbmuxd(no_tools):
+    from test_usbmux import UDID, VALUES
+    no_tools({"values": {**VALUES, "PasswordProtected": False, "DevicePublicKey": b"key"}})
+    ios = Ios(None)
+    assert ios.available() == (True, "ok") and ios.description == "usbmuxd"
+    assert ios.info("ProductVersion") == "16.7.10" and ios.info("NoSuchKey") == ""
+    assert ios.info()["DeviceName"] == "점검용 iPhone" and ios.info()["UniqueDeviceID"] == UDID
+    assert Ios(UDID.replace("-", "").lower()).available()[0]                                     # 설정 파일의 UDID 는 - 없이 적기도 한다
+
+
+@pytest.mark.parametrize("udid, phones, words", [
+    (None, [], "연결된 iOS 기기 없음"),
+    (None, [{}, {"udid": "b" * 40}], "target.device 에 UDID 지정 필요"),
+    ("c" * 40, [{}], "연결되어 있지 않음"),
+    (None, [{"type": "Network"}], "연결된 iOS 기기 없음"),
+])
+def test_without_tools_a_missing_or_ambiguous_iphone_is_told_the_same_way(no_tools, udid, phones, words):
+    no_tools(*phones)
+    ok, text = Ios(udid).available()
+    assert not ok and words in text
+
+
+def test_without_tools_and_without_usbmuxd_both_are_named(monkeypatch):
+    from xraygun.checks import ios as ios_mod
+    monkeypatch.setattr(ios_mod.shutil, "which", lambda name, *a, **kw: None)
+    ok, text = Ios(None).available()
+    assert not ok and "libimobiledevice 도구 없음: idevice_id, ideviceinfo" in text and "USBMUXD_SOCKET_ADDRESS" in text      # conftest 가 정한 닿지 않는 주소
+    with pytest.raises(IosError, match="기기 정보 읽기 실패"):
+        Ios(None).info()
+
+
+def test_what_needs_a_tool_still_names_the_tool(no_tools, tmp_path):
+    no_tools({})
+    ios = Ios(None)
+    for call, tool in ((ios.installed_apps, "ideviceinstaller"), (lambda: ios.syslog_sample(1), "idevicesyslog"), (lambda: ios.screenshot(str(tmp_path / "s.png")), "idevicescreenshot"), (lambda: ios.info("X", domain="com.apple.mobile.battery"), "ideviceinfo")):
+        with pytest.raises(IosError, match=tool):
+            call()
+
+
+def test_device_info_check_runs_without_tools(no_tools, tmp_path):
+    from test_usbmux import UDID, VALUES
+    no_tools({"values": {**VALUES, "PasswordProtected": False, "DevicePublicKey": b"key"}})
+    target = Target(platform="ios", package="com.example.clean", device=UDID, evidence_dir=str(tmp_path))
+    r = REGISTRY["ios.device_info"].fn(CheckContext(target=target, item=CheckItem(id="X", group="X", title="x"), state={}, ios=Ios(UDID)), {})
+    text = "\n".join(r.evidence)
+    assert r.status == "review" and "ideviceinstaller" in r.summary and "ProductVersion=16.7.10" in text and "기기 패스코드 미설정" in text and "DevicePublicKey" not in text

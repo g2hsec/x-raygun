@@ -1,0 +1,1209 @@
+# [수동] 저장소 안내: 도구가 스스로 읽을 수 없는 곳과 직접 확인하는 방법. 목록 순서가 화면에 보이는 순서와 번호.
+#
+# 필수 값
+#   id, platform(android|ios), name, short(목록에 보이는 이름, 14자 이내)
+#   group      blocked = 구조상 볼 수 없는 곳, pending = 아직 자동으로 못 보는 곳
+#   paths      저장 위치. {pkg} 는 대상 앱의 패키지 이름(번들 ID)으로 바뀜
+#   why        자동으로 못 보는 이유
+#   steps      확인 순서. text 는 할 일, cmd 는 그대로 붙여 넣는 명령(없어도 됨). <...> 는 직접 바꿔 넣는 자리
+#   bad, good  취약, 양호 판정 기준
+#   items      관련 점검 항목, tools 는 tools.yaml 의 이름
+# 선택 값
+#   store      저장소 탭의 저장소 ID, 어느 저장소에도 속하지 않으면 생략
+#   maybe      확인필요 판정 기준
+#   when       이 안내가 필요한 조건 (문장)
+#   only       같은 조건의 코드. 연결한 기기가 조건에 맞지 않으면 화면에서 해당 없음으로 표시
+#              no_data_access 앱 폴더를 열 수 없음(루팅도 run-as 도 안 됨), no_keystore_list 키 목록을 읽을 수 없음,
+#              other_user 사용자나 프로필이 둘 이상, sd_card 보조 SD 카드 있음, no_jailbreak 탈옥 안 됨
+#   go         함께 열 덤프 종류 (memory)
+#
+# 명령 규칙: PowerShell, cmd, sh 에서 그대로 쓸 수 있는 따옴표를 쓰고, 특정 셸이 필요하면 text 에 적음.
+# 루팅이나 탈옥이 필요한 단계, 앱 자료나 기기 설정을 바꾸는 단계는 그 사실과 되돌리는 방법을 text 에 적음.
+
+# ------------------------------------------------------------ Android, 구조상 볼 수 없는 곳
+
+- id: and-keystore-key
+  platform: android
+  name: Android Keystore의 키 원문
+  short: Keystore 키 원문
+  group: blocked
+  store: key
+  paths:
+    - 보안 하드웨어(TEE, StrongBox) 내부
+    - /data/misc/keystore/persistent.sqlite (암호화된 키만 들어 있음)
+  why: 키 원문은 보안 하드웨어 밖으로 나오지 않아 루팅해도 읽을 수 없음. 키 대신 쓰임새와 사본을 확인
+  steps:
+    - text: 루팅 기기에서 명령을 실행한 뒤 로그인이나 결제를 진행해 어떤 키로 암호화하는지 관찰
+      cmd: xraygun hooks run --script crypto_params_android --duration 60
+    - text: 앱을 켜 둔 채 키의 보호 속성 확인. isUserAuthenticationRequired는 본인 인증 조건, isInsideSecureHardware는 보안 하드웨어 보관 여부 (루팅 기기)
+      cmd: objection -n {pkg} run "android keystore detail --json"
+    - text: 앱 폴더 전체를 저장해 키 사본이 파일로도 남아 있는지 확인
+      cmd: xraygun dump files
+  bad: 키 원문이 설정 파일, DB, 코드에도 있음. 또는 결제나 인증에 쓰는 키가 소프트웨어에 보관되거나 본인 인증 없이 쓰임
+  good: 키가 보안 하드웨어 안에만 있고, 결제나 인증에 쓰는 키는 본인 인증을 거쳐야 쓸 수 있음
+  items: [STORAGE-04, CRYPTO-12]
+  tools: [objection]
+
+- id: and-memory
+  platform: android
+  name: 실행 중 메모리에만 있는 값
+  short: 실행 중 메모리 값
+  group: blocked
+  go: memory
+  paths:
+    - 앱 프로세스 메모리 (/proc/<pid>/mem)
+  why: 값은 메모리 덤프로 찾을 수 있음. 로그아웃하거나 잠근 뒤에 남아도 되는 값인지는 사람이 정해야 함
+  steps:
+    - text: 시험용 비밀번호로 로그인한 뒤 로그아웃하거나 화면 잠금. 앱은 종료하지 않음
+    - text: 메모리에서 비밀번호 검색 (루팅 기기)
+      cmd: xraygun dump memory --search "<시험 비밀번호>"
+    - text: 세션 토큰도 같은 방법으로 검색. JWT는 앞부분이 서로 비슷하므로 끝 20자를 사용 (루팅 기기)
+      cmd: xraygun dump memory --search "<세션 토큰 끝 20자>"
+  bad: 로그아웃한 뒤에도 비밀번호나 아직 유효한 토큰이 그대로 나옴. 루팅한 기기에서만 읽히므로 위험도는 낮음
+  good: 로그아웃하거나 잠근 뒤에는 비밀번호와 토큰이 검색되지 않음
+  items: [AUTH-08]
+  tools: []
+
+- id: and-media
+  platform: android
+  name: 사진, 영상, 녹음 파일의 내용
+  short: 사진, 영상, 녹음
+  group: blocked
+  store: files
+  paths:
+    - /data/data/{pkg}/files/
+    - /data/data/{pkg}/cache/
+    - /sdcard/Android/data/{pkg}/
+  why: 신분증이나 카드 사진인지는 사람이 열어 봐야 알 수 있음
+  steps:
+    - text: 앱에서 촬영, 첨부, 서명 기능을 쓴 뒤 앱 폴더와 외부 저장소의 앱 폴더를 저장
+      cmd: xraygun dump files --external
+    - text: 덤프 폴더의 사진, 영상, 녹음을 뷰어로 열어 확인. cache 폴더에는 확장자 없이 저장된 사진도 있으므로 크기가 큰 파일까지 확인
+    - text: 기능을 끝내고 로그아웃한 뒤 다시 저장해 앞에서 본 파일이 지워졌는지 비교
+      cmd: xraygun dump files --external
+  bad: 신분증, 카드, 서명, 얼굴 사진이 암호화 없이 저장되고 다 쓴 뒤에도 남음
+  good: 신분증이나 카드 사진을 저장하지 않거나, 전송이 끝나면 바로 지움
+  items: [STORAGE-01, STORAGE-03]
+  tools: []
+
+- id: and-locked-profile
+  platform: android
+  name: 잠긴 프로필 안의 앱 데이터 (삼성 보안 폴더, 비공개 스페이스, 꺼진 업무 프로필)
+  short: 보안 폴더, 업무 프로필
+  group: blocked
+  when: 잠긴 프로필에도 앱이 설치된 기기
+  only: other_user
+  paths:
+    - /data/user/<사용자 번호>/{pkg}/ (업무 프로필은 보통 10, 삼성 보안 폴더는 보통 150)
+  why: 프로필을 잠금 해제하기 전에는 파일이 암호화되어 있고, 해제는 사용자만 할 수 있음
+  steps:
+    - text: 사용자 번호와 상태 확인. running 표시가 없으면 잠겨 있거나 꺼진 프로필
+      cmd: adb shell pm list users
+    - text: 기기 화면에서 그 프로필의 잠금을 직접 해제. 삼성 보안 폴더는 루팅하면 쓸 수 없으므로, 루팅하지 않은 기기에서 앱 동작만 확인
+    - text: 프로필 안의 앱 폴더가 열리는지 확인 (루팅 기기)
+      cmd: adb shell "su -c 'ls -lR /data/user/<사용자 번호>/{pkg}'"
+    - text: xraygun.yaml의 target 아래에 사용자 번호를 추가하고 서버를 다시 시작. 확인이 끝나면 추가한 줄 삭제
+      cmd: |-
+        target:
+          extra:
+            user: <사용자 번호>
+    - text: 프로필 안의 앱을 대상으로 다시 점검
+      cmd: xraygun run STORAGE-01
+  bad: 프로필 안에 비밀번호, 토큰, 개인정보가 암호화 없이 저장됨
+  good: 기본 사용자와 똑같이 민감한 값이 암호화되어 있거나 저장되지 않음
+  items: [STORAGE-01]
+  tools: []
+
+- id: and-cloud-backup
+  platform: android
+  name: Google 클라우드 백업과 새 기기로 옮긴 사본
+  short: 구글 클라우드 백업
+  group: blocked
+  paths:
+    - Google 서버의 백업 (기기에는 파일 없음)
+  why: 백업이 Google 서버에 암호화되어 있어 내려받아 열 수 없음. 앱을 다시 설치했을 때 무엇이 복원되는지로 확인
+  steps:
+    - text: 시험용 Google 계정으로 로그인한 기기에서 백업이 켜져 있는지(enabled) 확인. 목록에서 * 표시가 지금 쓰는 백업 방식
+      cmd: |-
+        adb shell bmgr enabled
+        adb shell bmgr list transports
+    - text: 다시 설치할 때 쓸 APK를 PC에 저장
+      cmd: xraygun pull
+    - text: 앱에 시험 계정으로 로그인한 뒤 바로 백업
+      cmd: adb shell bmgr backupnow {pkg}
+    - text: 앱을 지우고 다시 설치. 지울 때 앱 데이터가 모두 삭제되므로 시험 계정에서만 진행. 설치하면 백업이 자동으로 복원됨. APK가 여러 개로 나뉜 앱은 adb install-multiple에 모두 지정
+      cmd: |-
+        adb uninstall {pkg}
+        adb install "<저장한 base.apk 경로>"
+    - text: 앱을 열어 로그인 화면부터 시작하는지 확인
+    - text: 로그인 화면이 나와도 파일은 복원될 수 있으므로 앱 폴더를 저장해 토큰과 개인정보 확인
+      cmd: xraygun dump files
+  bad: 다시 설치한 앱이 인증 없이 로그인되거나 토큰, 개인정보 파일이 복원됨
+  good: 다시 설치하면 로그인 화면부터 시작하고, 토큰과 개인정보 파일이 복원되지 않음
+  items: [STORAGE-08, AUTH-08]
+  tools: []
+
+- id: and-secure-element
+  platform: android
+  name: USIM과 내장 보안 칩(eSE)에 저장한 값
+  short: USIM, 보안 칩
+  group: blocked
+  paths:
+    - 보안 칩 내부 (서비스 이름 secure_element, 리더 이름 SIM1, eSE1)
+  why: 보안 칩은 허용된 앱의 명령에만 응답하고, 안의 자료가 파일로 보이지 않음
+  steps:
+    - text: 기기에 보안 칩이 있는지, 어떤 앱이 연결되어 있는지 확인
+      cmd: adb shell dumpsys secure_element
+    - text: 앱과 칩이 주고받는 명령을 출력하는 스크립트를 apdu.js로 저장
+      cmd: |-
+        Java.perform(() => {
+          const hex = b => Array.from(b, x => ('0' + (x & 255).toString(16)).slice(-2)).join('');
+          const C = Java.use('android.se.omapi.Channel');
+          C.transmit.implementation = function (cmd) {
+            const res = this.transmit(cmd);
+            console.log('명령 ' + hex(cmd) + '\n응답 ' + hex(res));
+            return res;
+          };
+        });
+    - text: 앱을 새로 실행해 교통카드, USIM 인증서 기능을 쓰면서 응답 확인 (루팅 기기, 기기 번호는 frida-ls-devices로 확인)
+      cmd: frida -D <기기 번호> -f {pkg} -l apdu.js
+    - text: 칩에서 나온 값이 파일로 다시 저장되는지 앱 폴더를 저장해 확인
+      cmd: xraygun dump files
+  bad: 칩에서 꺼낸 카드번호, PIN, 키가 앱 파일이나 로그에 다시 저장됨
+  maybe: 카드번호나 PIN이 암호화 없이 오가지만 저장된 흔적은 없음. 칩과 앱 사이에 보안 채널이 필요한 값인지 확인
+  good: 칩에서 나온 값은 화면이나 결제에만 쓰이고 앱 파일과 로그에 남지 않음
+  items: [STORAGE-01]
+  tools: [frida]
+
+- id: and-blockstore
+  platform: android
+  name: Google Block Store에 맡긴 로그인 정보
+  short: Block Store
+  group: blocked
+  paths:
+    - Google Play 서비스 내부 저장소 (앱 폴더에는 없음)
+  why: Google Play 서비스가 암호화해 보관하고, 저장한 앱만 돌려받을 수 있음
+  steps:
+    - text: 저장하는 순간의 값을 출력하는 스크립트를 blockstore.js로 저장
+      cmd: |-
+        Java.perform(() => {
+          const B = Java.use('com.google.android.gms.auth.blockstore.StoreBytesData$Builder');
+          const S = Java.use('java.lang.String');
+          B.setBytes.implementation = function (b) {
+            console.log('Block Store 저장: ' + S.$new(b));
+            return this.setBytes(b);
+          };
+          B.setShouldBackupToCloud.implementation = function (v) {
+            console.log('클라우드 백업: ' + v);
+            return this.setShouldBackupToCloud(v);
+          };
+        });
+    - text: 앱을 새로 실행해 로그인하면서 저장되는 값 확인. 클래스가 없다는 오류는 Block Store를 쓰지 않거나 이름을 난독화한 앱 (루팅 기기, 기기 번호는 frida-ls-devices로 확인)
+      cmd: frida -D <기기 번호> -f {pkg} -l blockstore.js
+    - text: 다시 설치할 때 쓸 APK를 PC에 저장
+      cmd: xraygun pull
+    - text: 로그아웃한 뒤 앱을 지우고 다시 설치해 첫 화면 확인. 지울 때 앱 데이터가 모두 삭제되므로 시험 계정에서만 진행
+      cmd: |-
+        adb uninstall {pkg}
+        adb install "<저장한 base.apk 경로>"
+  bad: 로그아웃하고 다시 설치해도 인증 없이 로그인됨. 또는 비밀번호 원문을 맡김
+  good: 비밀번호 대신 폐기할 수 있는 토큰을 맡기고, 로그아웃하면 맡긴 값도 지움
+  items: [AUTH-08]
+  tools: [frida]
+
+- id: and-no-root
+  platform: android
+  name: 루팅하지 않은 기기의 앱 내부 저장소
+  short: 루팅 안 된 기기
+  group: blocked
+  when: 루팅하지 않은 기기이고 앱도 debuggable이 아닌 경우
+  only: no_data_access
+  paths:
+    - /data/data/{pkg}/
+    - /data/user_de/0/{pkg}/
+  why: Android가 앱마다 내부 저장소를 분리해, 루팅하거나 debuggable로 만든 앱이 아니면 PC에서 열 수 없음
+  steps:
+    - text: 앱이 run-as를 허용하는지 확인. 파일 목록이 나오면 루팅 없이도 저장소 탭에서 자동으로 읽힘. not debuggable 오류이면 다음 단계 진행
+      cmd: adb shell run-as {pkg} ls -la
+    - text: 루팅한 시험 기기가 있으면 그 기기로 바꿔 다시 점검. 없으면 시험용 APK에 넣을 설정을 gadget.json으로 저장. 이 설정이 없으면 만든 앱이 실행 직후 멈춤
+      cmd: '{"interaction": {"type": "listen", "on_load": "resume"}}'
+    - text: APK를 저장한 뒤 debuggable로 바꿔 다시 서명. apktool과 Android SDK의 빌드 도구(aapt, zipalign, apksigner)가 PATH에 있어야 하고, Frida Gadget을 내려받으므로 인터넷 연결 필요
+      cmd: |-
+        xraygun pull
+        objection patchapk -s "<저장한 base.apk 경로>" -d -c gadget.json
+    - text: APK가 여러 개로 나뉜 앱이면 나머지 APK도 같은 키로 다시 서명. 다음 단계에서 adb install 대신 adb install-multiple에 .objection.apk 파일을 모두 지정
+      cmd: objection signapk "<나머지 APK 경로>"
+    - text: 원래 앱을 지우고 시험용 APK 설치. 원래 앱의 데이터가 모두 삭제되고, 서명을 검사하는 앱은 실행되지 않을 수 있음. 확인이 끝나면 시험용 앱을 지우고 원래 앱을 다시 설치
+      cmd: |-
+        adb uninstall {pkg}
+        adb install "<저장한 base.objection.apk 경로>"
+    - text: 앱에 로그인하고 주요 기능을 쓴 뒤 앱 폴더 저장. 이제 run-as로 읽히므로 루팅 불필요
+      cmd: xraygun dump files
+  bad: 저장한 폴더에서 비밀번호, 토큰, 개인정보가 그대로 읽힘
+  maybe: 시험용 APK가 실행되지 않아 폴더를 열지 못함. 루팅한 기기가 준비될 때까지 확인필요로 둠
+  good: 저장한 폴더의 민감한 값이 모두 암호화되어 있음
+  items: [STORAGE-01]
+  tools: [objection, apktool]
+
+# ------------------------------------------------------------ Android, 아직 자동으로 못 보는 곳
+
+- id: and-sqlcipher
+  platform: android
+  name: SQLCipher로 암호화한 DB
+  short: SQLCipher DB
+  group: pending
+  store: edb
+  paths:
+    - /data/data/{pkg}/databases/<DB 이름>
+    - /data/data/{pkg}/databases/<DB 이름>-wal
+  why: 파일이 암호화되어 있어 키가 있어야 열림. 실행 중인 앱에서 키를 얻어 여는 기능은 없음
+  steps:
+    - text: 파일의 첫 글자 확인. SQLite format 3으로 시작하면 암호화하지 않은 DB (루팅 기기)
+      cmd: adb shell "su -c 'head -c 16 /data/data/{pkg}/databases/<DB 이름>'"
+    - text: DB를 여는 키를 출력하는 스크립트를 sqlkey.js로 저장
+      cmd: |-
+        Process.attachModuleObserver({ onAdded(m) {
+          [['sqlite3_key', 1], ['sqlite3_key_v2', 2]].forEach(([name, i]) => {
+            const p = m.findExportByName(name);
+            if (p === null) return;
+            Interceptor.attach(p, { onEnter(a) {
+              if (!a[i].isNull()) console.log(m.name + ' ' + name + '\n' + hexdump(a[i], { length: a[i + 1].toInt32() }));
+            } });
+          });
+        } });
+    - text: 앱을 새로 실행해 키 확인. 출력이 없으면 함수 이름을 지운 라이브러리이므로 jadx로 DB를 여는 코드 확인 (루팅 기기, 기기 번호는 frida-ls-devices로 확인)
+      cmd: frida -D <기기 번호> -f {pkg} -l sqlkey.js
+    - text: 앱 폴더 저장
+      cmd: xraygun dump files
+    - text: databases 폴더를 다른 곳에 복사. 덤프 원본을 바로 열면 -wal 파일이 합쳐져 증적이 바뀜. Windows에서는 복사한 DB를 DB Browser for SQLCipher로 열고 키를 넣는 방법이 간단함. x'…' 모양의 키는 Raw key를 고르고 0x 뒤에 16진수만 입력. 열리면 남은 단계는 생략
+    - text: sqlcipher 명령을 쓸 수 있으면 복사한 폴더에서 DB 열기
+      cmd: |-
+        cd "<복사한 databases 폴더>"
+        sqlcipher "<DB 이름>"
+    - text: sqlcipher 안에서 키를 넣고 표 목록 확인. 키가 x'…' 모양이면 PRAGMA key = "x'…'"; 를 쓰고, 글자가 아니면 PRAGMA hexkey = '<16진수>'; 를 사용. 열리지 않으면 DB를 다시 열어 키를 넣은 바로 다음에 PRAGMA cipher_compatibility = 3; 을 입력
+      cmd: |-
+        PRAGMA key = '<키>';
+        .tables
+  bad: 키가 코드에 고정되어 있거나 설정 파일에 그대로 저장됨. 또는 기기를 바꿔도 같은 키로 열림
+  good: 기기마다 키가 다르고, 키를 Android Keystore로 암호화해 보관함
+  items: [STORAGE-01, CRYPTO-02]
+  tools: [frida, jadx, sqlcipher]
+
+- id: and-realm-mmkv-enc
+  platform: android
+  name: 암호화한 Realm과 MMKV
+  short: 잠긴 Realm, MMKV
+  group: pending
+  store: files
+  paths:
+    - /data/data/{pkg}/files/default.realm
+    - /data/data/{pkg}/files/mmkv/
+  why: 파일이 암호화되어 있음. 실행 중인 앱에서 키나 값을 꺼내는 기능은 없음
+  steps:
+    - text: Realm 키와 MMKV의 값을 출력하는 스크립트를 kvkey.js로 저장. 라이브러리가 없으면 '없음'이 출력되고, 글자가 아닌 값은 깨져 보일 수 있음
+      cmd: |-
+        Java.perform(() => {
+          const hex = b => Array.from(b, x => ('0' + (x & 255).toString(16)).slice(-2)).join('');
+          const use = c => { try { return Java.use(c); } catch (e) { console.log('없음: ' + c); return null; } };
+          const R = use('io.realm.RealmConfiguration$Builder');
+          if (R) R.encryptionKey.implementation = function (k) {
+            console.log('Realm 키 ' + hex(k));
+            return this.encryptionKey(k);
+          };
+          const M = use('com.tencent.mmkv.MMKV');
+          if (M) ['mmkvWithID', 'defaultMMKV'].forEach(name => M[name].overloads.forEach(o => {
+            o.implementation = function (...a) {
+              const kv = o.apply(this, a);
+              console.log('MMKV ' + name + ' ' + a.join(' | '));
+              if (kv) (kv.allKeys() || []).forEach(k => console.log('  ' + k + ' = ' + kv.decodeString(k)));
+              return kv;
+            };
+          }));
+        });
+    - text: 로그인한 상태에서 앱을 새로 실행해 키와 값 확인 (루팅 기기, 기기 번호는 frida-ls-devices로 확인)
+      cmd: frida -D <기기 번호> -f {pkg} -l kvkey.js
+    - text: 파일을 PC로 저장. Realm은 Realm Studio(github.com/realm/realm-studio)에서 출력된 16진수 128자리 키로 열기
+      cmd: xraygun dump files
+  bad: 키가 코드에 고정되어 있거나 같은 폴더의 파일에 그대로 저장됨
+  good: 앱을 설치할 때마다 키를 새로 만들고 Android Keystore로 보호함
+  items: [STORAGE-01, CRYPTO-02]
+  tools: [frida]
+
+- id: and-esp
+  platform: android
+  name: EncryptedSharedPreferences와 EncryptedFile의 원문
+  short: 암호화한 설정 파일
+  group: pending
+  store: prefs
+  paths:
+    - /data/data/{pkg}/shared_prefs/<이름>.xml (__androidx_security_crypto_encrypted_prefs_로 시작하는 키가 있는 파일)
+    - /data/data/{pkg}/files/
+  why: 푸는 키가 Android Keystore 안에 있어 파일만으로는 읽을 수 없음. 앱 안에서 이미 저장된 값을 꺼내는 기능은 없음
+  steps:
+    - text: 암호화한 설정 파일 찾기 (루팅 기기)
+      cmd: adb shell "su -c 'grep -l __androidx_security_crypto /data/data/{pkg}/shared_prefs/*.xml'"
+    - text: 원문을 출력하는 스크립트를 esp.js로 저장. 난독화한 앱은 jadx로 바뀐 클래스 이름을 찾아 고쳐 씀
+      cmd: |-
+        Java.perform(() => Java.choose('androidx.security.crypto.EncryptedSharedPreferences', {
+          onMatch(p) { console.log(Java.cast(p.getAll(), Java.use('java.lang.Object')).toString()); },
+          onComplete() { console.log('끝'); }
+        }));
+    - text: 로그인한 채 앱을 켜 두고 스크립트를 붙여 원문 확인 (루팅 기기, 기기 번호는 frida-ls-devices로 확인)
+      cmd: frida -D <기기 번호> -N {pkg} -l esp.js
+    - text: EncryptedFile로 만든 파일은 jadx에서 openFileOutput을 부르는 곳을 찾아 무엇을 저장하는지 확인
+  bad: 비밀번호 원문처럼 저장할 필요가 없는 값이 들어 있음. 또는 같은 값이 다른 파일에는 암호화 없이 남음
+  good: 필요한 토큰만 암호화해 저장하고, 같은 값이 다른 파일에 없음
+  items: [STORAGE-01]
+  tools: [frida, jadx]
+
+- id: and-keystore-list
+  platform: android
+  name: 자동으로 못 읽는 기기의 Keystore 키 목록
+  short: Keystore 키 목록
+  group: pending
+  store: key
+  when: 루팅하지 않은 기기, 또는 Android 11 이하
+  only: no_keystore_list
+  paths:
+    - /data/misc/keystore/persistent.sqlite (Android 12 이상)
+    - /data/misc/keystore/user_0/ (Android 11 이하)
+  why: 키 목록은 루팅한 Android 12 이상에서만 자동으로 읽음. 그보다 낮은 버전은 저장 형식이 다름
+  steps:
+    - text: Android 11 이하이면 앱의 uid를 확인하고 그 번호로 시작하는 키 파일 찾기. 파일 이름 끝이 키 이름 (루팅 기기)
+      cmd: |-
+        adb shell pm list packages -U {pkg}
+        adb shell "su -c 'ls /data/misc/keystore/user_0 | grep ^<uid>_'"
+    - text: 앱을 켜 둔 채 보호 속성 확인. 루팅하지 않은 기기는 '루팅 안 된 기기' 안내로 만든 시험용 APK가 필요하고, 이때는 패키지 이름 대신 Gadget을 입력
+      cmd: objection -n {pkg} run "android keystore detail --json"
+    - text: 둘 다 할 수 없으면 jadx로 APK를 열어 KeyGenParameterSpec.Builder를 쓰는 곳 찾기. setUserAuthenticationRequired와 setUnlockedDeviceRequired의 값 확인
+  bad: 결제나 인증에 쓰는 키에 본인 인증 조건이 없음. 또는 isInsideSecureHardware가 false
+  maybe: 코드만 확인해 실제 기기에서 키가 어디에 보관되는지 모름
+  good: 중요한 키마다 본인 인증이나 잠금 해제 조건이 걸려 있고 보안 하드웨어에 보관됨
+  items: [CRYPTO-12, STORAGE-04]
+  tools: [objection, jadx]
+
+- id: and-public
+  platform: android
+  name: 앱 이름이 기록되지 않은 공용 폴더 파일
+  short: 공용 폴더 파일
+  group: pending
+  store: pub
+  when: Android 9 이하이거나, 어느 앱이 만들었는지 기록되지 않은 파일
+  paths:
+    - /sdcard/Download/, /sdcard/Documents/
+    - /sdcard/Pictures/, /sdcard/DCIM/
+    - /sdcard/NPKI/ (공동인증서)
+  why: Android 10부터 만든 앱이 기록되므로 그 파일만 자동으로 찾음. 기록이 없는 파일은 어느 앱의 것인지 알 수 없음
+  steps:
+    - text: 비교에 쓸 빈 파일을 기기의 임시 폴더에 만들기
+      cmd: adb shell "touch /data/local/tmp/ref"
+    - text: 앱에서 저장, 내보내기, 촬영, 인증서 가져오기를 실행한 뒤 새로 생긴 파일 찾기
+      cmd: adb shell "find /storage/emulated/0 -type f -newer /data/local/tmp/ref ! -path '*/Android/*'"
+    - text: 찾은 파일을 PC로 저장해 내용 확인. Git Bash에서는 경로 맨 앞에 / 를 하나 더 붙임
+      cmd: adb pull "<찾은 파일 경로>"
+    - text: 처음에 만든 빈 파일 삭제
+      cmd: adb shell "rm /data/local/tmp/ref"
+  bad: 거래 내역, 신분증, 인증서 개인키가 암호화 없이 저장됨. 저장소 권한이 있는 다른 앱과 연결한 PC에서 읽을 수 있음
+  good: 새로 생긴 파일이 없거나, 사용자가 고른 파일만 암호를 걸어 내보냄
+  items: [STORAGE-03]
+  tools: []
+
+- id: and-clipboard
+  platform: android
+  name: 시스템 클립보드에 남은 값
+  short: 시스템 클립보드
+  group: pending
+  paths:
+    - system_server 메모리 (파일 없음)
+  why: Android 12부터 dumpsys clipboard가 값 대신 글자 수만 출력함. adb 셸 권한으로 값을 읽는 기능은 없음
+  steps:
+    - text: 명령을 실행한 뒤 앱에서 복사 버튼을 눌러 클립보드에 쓰는 값 관찰 (루팅 기기)
+      cmd: xraygun hooks run --script clipboard_android --duration 60
+    - text: scrcpy를 켜 두고 앱에서 계좌번호나 인증번호를 복사한 뒤 PC의 메모장에 붙여넣기. 기기의 클립보드가 PC로 자동 복사됨
+      cmd: scrcpy
+    - text: 몇 분 뒤 기기의 메모 앱에 붙여넣어 값이 계속 남아 있는지 확인
+    - text: Android 13 이상은 복사할 때 화면 아래에 뜨는 미리보기에서 값이 가려지는지 확인
+  bad: 비밀번호, 인증번호, 카드번호, 계좌번호가 민감 표시(EXTRA_IS_SENSITIVE)도 자동 삭제도 없이 복사되어 다른 앱에 붙여넣어짐
+  good: 비밀번호와 인증번호는 복사를 막고, 꼭 필요한 값은 민감 표시를 달아 일정 시간 뒤 지움
+  items: [PLATFORM-03]
+  tools: [scrcpy]
+
+- id: and-realm-objectbox
+  platform: android
+  name: 암호화하지 않은 Realm과 ObjectBox DB
+  short: Realm 계열 DB
+  group: pending
+  store: files
+  paths:
+    - /data/data/{pkg}/files/default.realm
+    - /data/data/{pkg}/files/objectbox/objectbox/data.mdb
+  why: 표 구조를 풀지 못하고 글자만 검색하므로 자동 점검은 확인필요로 남김
+  steps:
+    - text: 파일을 PC로 저장
+      cmd: xraygun dump files
+    - text: Realm은 Realm Studio(github.com/realm/realm-studio)에서 default.realm 열기. 키를 묻지 않으면 암호화하지 않은 파일
+    - text: ObjectBox는 data.mdb가 든 폴더를 지정해 뷰어를 켜고 http://localhost:8081 접속 (PowerShell이나 cmd에서 실행)
+      cmd: docker run --rm -it --volume "<data.mdb 폴더의 전체 경로>:/db" --publish 8081:8081 objectboxio/admin:latest
+  bad: 비밀번호, 토큰, 전화번호 같은 값이 표에 그대로 보임
+  good: DB를 암호화했거나, 민감한 열이 없음
+  items: [STORAGE-01]
+  tools: [docker]
+
+- id: and-http-cache
+  platform: android
+  name: Brotli나 zstd로 압축한 HTTP 캐시
+  short: 압축된 HTTP 캐시
+  group: pending
+  store: cache
+  paths:
+    - /data/data/{pkg}/cache/http_cache/<해시>.0 (주소와 헤더)
+    - /data/data/{pkg}/cache/http_cache/<해시>.1 (본문)
+  why: gzip이 아닌 압축은 풀지 못해 본문을 판정하지 못함
+  steps:
+    - text: 파일을 PC로 저장
+      cmd: xraygun dump files
+    - text: 압축 방식 확인 (Git Bash에서 실행)
+      cmd: 'grep -rlaiE "content-encoding: *(br|zstd)" "<캐시 폴더>"'
+    - text: br이면 이름이 같은 .1 파일 풀기
+      cmd: brotli -d -c "<해시>.1"
+    - text: zstd이면 이름이 같은 .1 파일 풀기
+      cmd: zstd -d -c "<해시>.1"
+  bad: 서버 응답의 이름, 계좌, 토큰이 캐시 본문에 남음
+  good: 민감한 응답에는 no-store가 붙어 캐시 파일이 생기지 않음
+  items: [STORAGE-01]
+  tools: [brotli, zstd]
+
+- id: and-sdk-blob
+  platform: android
+  name: 분석 SDK가 DB에 묶어 둔 이벤트
+  short: 분석 SDK 이벤트
+  group: pending
+  store: sdk
+  paths:
+    - /data/data/{pkg}/databases/google_app_measurement.db (raw_events 표의 data 열)
+  why: DB는 열지만 protobuf로 묶인 열은 글자만 검색하고 이벤트 구조를 풀지 못함
+  steps:
+    - text: 파일을 PC로 저장
+      cmd: xraygun dump files
+    - text: databases 폴더를 다른 곳에 복사하고 그 폴더에서 이벤트를 파일로 나누기. 덤프 원본을 바로 열면 증적이 바뀔 수 있음
+      cmd: |-
+        cd "<복사한 databases 폴더>"
+        sqlite3 google_app_measurement.db "SELECT writefile('ev' || rowid || '.bin', data) FROM raw_events;"
+    - text: 이벤트 내용 출력. 파일마다 반복 (cmd나 Git Bash에서 실행)
+      cmd: protoc --decode_raw < ev1.bin
+  bad: 이벤트에 이름, 전화번호, 이메일, 비밀번호가 들어 있음
+  maybe: 회원 번호나 광고 ID만 있음. 개인정보 처리방침과 스토어 선언에 적힌 수집 항목인지 대조
+  good: 화면 이름과 버튼 이름처럼 사용자를 알 수 없는 값만 있음
+  items: [STORAGE-01, PRIVACY-09]
+  tools: [sqlite3, protoc]
+
+- id: and-doc-meta
+  platform: android
+  name: 사진의 위치 정보와 PDF 본문
+  short: 사진 위치, PDF 본문
+  group: pending
+  store: files
+  paths:
+    - /data/data/{pkg}/files/
+    - /data/data/{pkg}/cache/
+    - /sdcard/Android/data/{pkg}/
+    - /sdcard/Download/
+  why: 사진은 건너뛰고, PDF는 압축된 본문을 풀지 않음
+  steps:
+    - text: 앱 폴더를 PC로 저장. 내려받기 폴더는 덤프에 들어가지 않으므로 파일을 따로 복사. Git Bash에서는 기기 경로 맨 앞에 / 를 하나 더 붙임
+      cmd: |-
+        xraygun dump files --external
+        adb pull "/sdcard/Download/<파일 이름>.pdf"
+    - text: 사진에 남은 촬영 위치와 메모 확인
+      cmd: exiftool -r -GPSPosition -UserComment -ImageDescription "<덤프 폴더>"
+    - text: PDF 본문을 글자로 출력
+      cmd: pdftotext -layout "<파일 이름>.pdf" -
+  bad: 사진에 촬영 위치가 남아 있거나, 명세서와 계약서의 개인정보가 암호 없이 읽힘
+  good: 사진을 저장하기 전에 위치 정보를 지우고, 개인정보가 든 PDF에는 암호가 걸려 있음
+  items: [STORAGE-01, STORAGE-03]
+  tools: [exiftool, pdftotext]
+
+- id: and-snapshots
+  platform: android
+  name: 최근 앱 화면에 쓰는 스냅샷 파일
+  short: 최근 앱 화면 스냅샷
+  group: pending
+  paths:
+    - /data/system_ce/0/snapshots/<작업 번호>.jpg
+  why: 화면 보호 설정만 점검하고, 시스템이 저장한 화면 파일은 가져오지 않음
+  steps:
+    - text: 개인정보가 보이는 화면에서 홈으로 나간 뒤 작업 번호 확인. Task 뒤에 # 으로 표시됨
+      cmd: adb shell "dumpsys activity recents | grep {pkg}"
+    - text: 저장된 화면 파일 목록 확인 (루팅 기기)
+      cmd: adb shell "su -c 'ls -lt /data/system_ce/0/snapshots'"
+    - text: 화면 파일을 PC로 저장해 열기 (루팅 기기). cmd나 Git Bash에서 실행. PowerShell 5.1에서는 > 로 저장한 파일이 깨짐
+      cmd: adb exec-out "su -c 'cat /data/system_ce/0/snapshots/<작업 번호>.jpg'" > snapshot.jpg
+  bad: 계좌, 비밀번호, 개인정보가 화면 그대로 찍혀 있음
+  good: FLAG_SECURE가 적용되어 스냅샷이 빈 화면으로 저장됨
+  items: [PLATFORM-13]
+  tools: []
+
+- id: and-accounts
+  platform: android
+  name: AccountManager 계정 DB
+  short: 계정 관리자
+  group: pending
+  paths:
+    - /data/system_ce/0/accounts_ce.db
+  why: 앱 폴더 밖의 시스템 DB는 열지 않음
+  steps:
+    - text: 앱이 등록한 계정 종류 확인. type= 뒤의 값
+      cmd: adb shell dumpsys account
+    - text: 계정 DB를 PC로 저장 (루팅 기기). cmd나 Git Bash에서 실행. PowerShell 5.1에서는 > 로 저장한 파일이 깨짐
+      cmd: |-
+        adb exec-out "su -c 'cd /data/system_ce/0 && tar -cf - accounts_ce.db*'" > accounts.tar
+        tar -xf accounts.tar
+    - text: 이 앱 계정의 비밀번호와 토큰 확인
+      cmd: >-
+        sqlite3 accounts_ce.db "SELECT a.type, a.name, a.password, t.type, t.authtoken FROM accounts a
+        LEFT JOIN authtokens t ON t.accounts_id = a._id WHERE a.type = '<계정 종류>';"
+    - text: 이 앱 계정에 붙은 추가 값 확인
+      cmd: >-
+        sqlite3 accounts_ce.db "SELECT a.type, a.name, e.key, e.value FROM accounts a
+        JOIN extras e ON e.accounts_id = a._id WHERE a.type = '<계정 종류>';"
+  bad: 이 앱의 계정에 비밀번호 원문이나 오래 쓰는 토큰이 그대로 저장됨
+  good: 등록한 계정이 없거나, 비밀번호 칸이 비어 있고 토큰은 짧은 기간만 유효함
+  items: [STORAGE-01]
+  tools: [sqlite3]
+
+- id: and-downloads
+  platform: android
+  name: DownloadManager 내려받기 기록
+  short: 내려받기 기록
+  group: pending
+  paths:
+    - /data/data/com.android.providers.downloads/databases/downloads.db
+  why: 내려받기 주소와 헤더는 시스템 앱의 DB에 남고, 이 DB는 점검 범위 밖
+  steps:
+    - text: 앱에서 파일을 하나 내려받은 뒤 DB를 PC로 저장 (루팅 기기). cmd나 Git Bash에서 실행. PowerShell 5.1에서는 > 로 저장한 파일이 깨짐
+      cmd: |-
+        adb exec-out "su -c 'cd /data/data/com.android.providers.downloads/databases && tar -cf - downloads.db*'" > downloads.tar
+        tar -xf downloads.tar
+    - text: 내려받은 주소와 저장 위치 확인
+      cmd: sqlite3 downloads.db "SELECT _id, uri, _data FROM downloads WHERE notificationpackage = '{pkg}';"
+    - text: 요청할 때 넣은 인증 헤더 확인
+      cmd: >-
+        sqlite3 downloads.db "SELECT h.header, h.value FROM request_headers h JOIN downloads d
+        ON d._id = h.download_id WHERE d.notificationpackage = '{pkg}';"
+  bad: 주소에 토큰이나 개인정보가 들어 있음. 또는 Authorization 헤더 값이 남음
+  good: 한 번만 쓸 수 있는 주소로 내려받고 헤더에 로그인 토큰을 넣지 않음
+  items: [STORAGE-01]
+  tools: [sqlite3]
+
+- id: and-crash
+  platform: android
+  name: 시스템에 쌓인 오류 기록 (DropBox, tombstone, ANR)
+  short: 시스템 오류 기록
+  group: pending
+  store: log
+  paths:
+    - /data/system/dropbox/
+    - /data/tombstones/
+    - /data/anr/
+  why: 실시간 로그만 점검하고, 시스템이 파일로 남긴 오류 기록은 열지 않음
+  steps:
+    - text: 앱이 비정상 종료된 기록 출력
+      cmd: adb shell dumpsys dropbox --print data_app_crash
+    - text: 네이티브 오류와 응답 없음 기록에서 이 앱의 파일 찾기 (루팅 기기)
+      cmd: adb shell "su -c 'grep -l {pkg} /data/tombstones/* /data/anr/*'"
+    - text: 찾은 파일의 내용 확인 (루팅 기기)
+      cmd: adb shell "su -c 'cat <찾은 파일 경로>'"
+  bad: 오류 문구나 메모리 내용에 비밀번호, 토큰, 개인정보가 섞여 있음
+  good: 오류 종류와 코드 위치만 기록됨
+  items: [STORAGE-07]
+  tools: []
+
+- id: and-notification-history
+  platform: android
+  name: 시스템에 저장된 알림 기록
+  short: 알림 기록
+  group: pending
+  paths:
+    - /data/system_ce/0/notification_history/
+  why: 알림을 보내는 순간만 관찰하고, 저장된 기록은 열지 않음
+  steps:
+    - text: 알림 기록 기능이 켜져 있는지 확인. 1이면 저장됨. 기본값은 꺼짐
+      cmd: adb shell settings get secure notification_history_enabled
+    - text: 앱에서 알림을 받은 뒤 지금 표시 중인 알림의 전체 내용 확인
+      cmd: adb shell dumpsys notification --noredact
+    - text: 기능이 켜져 있으면 저장된 기록에서 이 앱의 파일 찾기 (루팅 기기)
+      cmd: adb shell "su -c 'grep -rl {pkg} /data/system_ce/0/notification_history'"
+    - text: 찾은 파일을 PC로 저장해 내용 출력 (루팅 기기). cmd나 Git Bash에서 실행. PowerShell 5.1에서는 > 로 저장한 파일이 깨짐
+      cmd: |-
+        adb exec-out "su -c 'cat <찾은 파일 경로>'" > history.bin
+        protoc --decode_raw < history.bin
+  bad: 인증번호, 계좌, 대화 내용이 알림 본문에 그대로 적혀 있음
+  good: 알림에는 새 소식이 있다는 문구만 있고, 내용은 앱을 열어야 보임
+  items: [PLATFORM-12]
+  tools: [protoc]
+
+- id: and-keyboard
+  platform: android
+  name: 키보드가 배운 단어와 클립보드 기록
+  short: 키보드 학습 단어
+  group: pending
+  paths:
+    - /data/data/<키보드 패키지>/
+    - /data/data/com.google.android.inputmethod.latin/databases/gboard_clipboard.db (Gboard)
+  why: 입력창 설정만 점검하고, 키보드 앱에 남은 값은 확인하지 않음
+  steps:
+    - text: 사용 중인 키보드 확인. / 앞부분이 패키지 이름
+      cmd: adb shell settings get secure default_input_method
+    - text: 앱의 비밀번호, 카드번호 입력창에 시험 문자열을 넣고 전송한 뒤 키보드 폴더에서 검색 (루팅 기기)
+      cmd: adb shell "su -c 'grep -rl <시험 문자열> /data/data/<키보드 패키지>'"
+    - text: 다른 앱의 입력창에 앞 글자만 넣어 추천 단어로 나오는지 확인
+  bad: 비밀번호, 카드번호, 주민등록번호가 키보드 폴더에 남거나 추천 단어로 나옴
+  good: 민감한 입력창에서 전용 키패드가 뜨거나 학습이 꺼져 추천 단어가 나오지 않음
+  items: [PLATFORM-11, PLATFORM-03]
+  tools: []
+
+- id: and-local-backup
+  platform: android
+  name: 백업에 실제로 들어가는 파일
+  short: 로컬 백업 파일
+  group: pending
+  paths:
+    - /data/data/com.android.localtransport/files/1/_full/{pkg}
+  why: 백업 규칙만 판정하고 실제 백업은 만들지 않음. targetSdk 31 이상은 adb backup에 앱 데이터가 들어가지 않아 다른 방법이 필요함
+  steps:
+    - text: 백업이 켜져 있는지(enabled) 확인하고, * 표시된 백업 방식을 적어 둠. 목록에 LocalTransport가 없으면 이 방법은 쓸 수 없음
+      cmd: |-
+        adb shell bmgr enabled
+        adb shell bmgr list transports
+    - text: 백업 방식을 기기 안에 저장하는 방식으로 바꾸고 백업. 기기 설정이 바뀌므로 마지막 단계에서 원래대로 되돌림
+      cmd: |-
+        adb shell bmgr transport com.android.localtransport/.LocalTransport
+        adb shell bmgr backupnow {pkg}
+    - text: 백업 파일을 PC로 저장해 목록 확인 (루팅 기기). cmd나 Git Bash에서 실행. PowerShell 5.1에서는 > 로 저장한 파일이 깨짐
+      cmd: |-
+        adb exec-out "su -c 'cat /data/data/com.android.localtransport/files/1/_full/{pkg}'" > backup.tar
+        tar -tvf backup.tar
+    - text: 기기 안에 만든 백업을 지우고, 처음에 적어 둔 백업 방식으로 되돌림
+      cmd: |-
+        adb shell bmgr wipe com.android.localtransport/.LocalTransport {pkg}
+        adb shell bmgr transport <적어 둔 백업 방식>
+  bad: 토큰이나 개인정보가 든 파일이 백업 목록에 있음
+  good: 토큰과 개인정보 파일이 목록에 없거나, 앱이 백업을 막아 파일이 만들어지지 않음
+  items: [STORAGE-08]
+  tools: []
+
+- id: and-second-user
+  platform: android
+  name: 업무 프로필과 복제 앱의 둘째 사본
+  short: 업무 프로필, 복제 앱
+  group: pending
+  when: 사용자나 프로필이 둘 이상이고, 둘째 사용자에도 앱이 있는 기기
+  only: other_user
+  paths:
+    - /data/user/<사용자 번호>/{pkg}/
+    - /storage/emulated/<사용자 번호>/Android/data/{pkg}/
+  why: 한 번에 사용자 하나만 점검하므로 나머지 사용자의 사본은 보지 않음
+  steps:
+    - text: 사용자 번호 확인
+      cmd: adb shell pm list users
+    - text: 그 사용자에게 앱이 있는지 확인
+      cmd: adb shell pm list packages --user <사용자 번호> {pkg}
+    - text: xraygun.yaml의 target 아래에 사용자 번호를 추가하고 서버를 다시 시작. 확인이 끝나면 추가한 줄 삭제
+      cmd: |-
+        target:
+          extra:
+            user: <사용자 번호>
+    - text: 저장소 항목 다시 점검
+      cmd: xraygun run STORAGE-01 STORAGE-03
+  bad: 둘째 사본에서 비밀번호, 토큰, 개인정보가 암호화 없이 발견됨
+  good: 둘째 사본도 첫 사용자와 같은 방식으로 보호됨
+  items: [STORAGE-01, STORAGE-03]
+  tools: []
+
+- id: and-sdcard
+  platform: android
+  name: 보조 SD 카드의 앱 폴더
+  short: 보조 SD 카드
+  group: pending
+  store: ext
+  when: SD 카드를 꽂은 기기
+  only: sd_card
+  paths:
+    - /storage/<카드 번호>/Android/data/{pkg}/
+    - /storage/<카드 번호>/Android/media/{pkg}/
+  why: 내장 저장소만 조회하고 SD 카드는 조회하지 않음
+  steps:
+    - text: 카드 번호 확인. 0000-0000 모양의 값이며, 출력이 없으면 SD 카드 없음
+      cmd: adb shell sm list-volumes public
+    - text: 앱이 만든 파일 찾기
+      cmd: adb shell "find /storage/<카드 번호> -type f -path '*{pkg}*'"
+    - text: 찾은 파일을 PC로 저장해 내용 확인. Git Bash에서는 기기 경로 맨 앞에 / 를 하나 더 붙임
+      cmd: adb pull "<찾은 파일 경로>"
+  bad: 개인정보나 토큰이 암호화 없이 저장됨. 카드를 빼면 다른 기기에서 바로 읽힘
+  good: 앱이 만든 파일이 없거나, 지도나 음악처럼 공개되어도 되는 자료만 있음
+  items: [STORAGE-03]
+  tools: []
+
+# ------------------------------------------------------------ iOS, 구조상 볼 수 없는 곳
+
+- id: ios-secure-enclave
+  platform: ios
+  name: Secure Enclave에 든 키의 원문
+  short: Enclave 키 원문
+  group: blocked
+  store: kc
+  paths:
+    - Secure Enclave 내부 (Keychain에는 암호화된 참조만 저장)
+  why: 키가 보안 칩 밖으로 나오지 않아 탈옥해도 원문을 읽을 수 없음
+  steps:
+    - text: Keychain을 저장하고 keychain.json에서 종류가 키인 항목 찾기. attributes의 tkid가 com.apple.setoken이면 Secure Enclave 키 (탈옥 기기)
+      cmd: xraygun dump keychain
+    - text: 같은 파일에서 종류가 키인데 value에 원문이 보이는 항목 확인
+    - text: 명령을 실행한 뒤 로그인이나 결제를 진행해 암호화에 쓰는 키와 방식 관찰 (탈옥 기기)
+      cmd: xraygun hooks run --script crypto_params_ios --duration 60
+  bad: 키 원문이 파일, UserDefaults, 코드에 저장됨
+  maybe: 키 원문이 Keychain에 있음. 결제나 인증에 쓰는 개인키이면 보호 등급과 인증 조건까지 확인한 뒤 결정
+  good: 결제나 인증에 쓰는 개인키가 Secure Enclave에 있음
+  items: [STORAGE-05, CRYPTO-12]
+  tools: []
+
+- id: ios-keychain-auth
+  platform: ios
+  name: 본인 인증을 거쳐야 열리는 Keychain 값
+  short: 인증 필요 Keychain
+  group: blocked
+  store: kc
+  paths:
+    - /private/var/Keychains/keychain-2.db
+  why: Face ID나 암호 인증을 거쳐야 값이 풀리고, 인증은 사용자만 할 수 있음
+  steps:
+    - text: Keychain을 저장하고 value가 비어 있는 항목 확인 (탈옥 기기)
+      cmd: xraygun dump keychain
+    - text: 앱이 꺼내 쓰는 값을 출력하는 스크립트를 kc.js로 저장
+      cmd: |-
+        Interceptor.attach(Module.getGlobalExportByName('SecItemCopyMatching'), {
+          onEnter(a) { this.q = new ObjC.Object(a[0]).toString(); this.out = a[1]; },
+          onLeave(r) {
+            if (r.toInt32() !== 0 || this.out.isNull()) return;
+            let v = new ObjC.Object(this.out.readPointer());
+            if (v.isKindOfClass_(ObjC.classes.NSData)) v = ObjC.classes.NSString.alloc().initWithData_encoding_(v, 4) || v;
+            console.log(this.q + '\n값: ' + v);
+          }
+        });
+    - text: 앱을 새로 실행하고 기기에서 직접 인증하면서 값 확인 (탈옥 기기, 기기 번호는 frida-ls-devices로 확인)
+      cmd: frida -D <기기 번호> -f {pkg} -l kc.js
+    - text: 설정에서 지문이나 얼굴(대체 모습)을 하나 더 등록하고 다시 인증해 값이 나오는지 확인. 확인이 끝나면 추가한 지문 삭제. 대체 모습은 따로 지울 수 없어 Face ID를 재설정하고 다시 등록
+  bad: 인증하지 않아도 값이 나옴. 새로 등록한 지문이나 얼굴로도 값이 풀림. 비밀번호 원문이 들어 있음
+  good: 값을 꺼낼 때마다 인증을 요구하고, 등록된 지문이나 얼굴이 바뀌면 다시 로그인해야 함
+  items: [STORAGE-05, AUTH-06]
+  tools: [frida]
+
+- id: ios-icloud-server
+  platform: ios
+  name: iCloud 서버의 사본 (CloudKit, 키 값 저장소, iCloud 키체인)
+  short: iCloud 서버 사본
+  group: blocked
+  store: ic
+  paths:
+    - iCloud 서버 (기기에는 일부 사본만 있음)
+  why: 사용자의 iCloud 계정 안에 있어 기기의 파일만으로는 전체를 볼 수 없음
+  steps:
+    - text: 다른 기기로 동기화되는 Keychain 항목 확인. keychain.json의 synchronizable이 true (탈옥 기기)
+      cmd: xraygun dump keychain
+    - text: iCloud로 보내는 값을 출력하는 스크립트를 icloud.js로 저장
+      cmd: |-
+        const str = p => p.isNull() ? 'nil' : new ObjC.Object(p).toString();
+        const log = (cls, names) => names.forEach(name => {
+          const k = ObjC.classes[cls], sel = '- ' + name + ':forKey:';
+          if (!k || !k[sel]) { console.log('없음: ' + cls + ' ' + sel); return; }
+          Interceptor.attach(k[sel].implementation, {
+            onEnter(a) { console.log(cls + ' ' + str(a[3]) + ' = ' + str(a[2])); }
+          });
+        });
+        log('CKRecord', ['setObject']);
+        log('NSUbiquitousKeyValueStore', ['setObject', 'setString', 'setData', 'setArray', 'setDictionary']);
+    - text: 앱을 새로 실행해 저장과 동기화 기능을 쓰면서 보내는 값 확인 (탈옥 기기, 기기 번호는 frida-ls-devices로 확인)
+      cmd: frida -D <기기 번호> -f {pkg} -l icloud.js
+    - text: 같은 시험용 Apple 계정으로 로그인한 다른 기기에 앱을 설치해 이전 데이터가 나타나는지 확인
+  bad: 비밀번호, 토큰, 개인정보가 안내 없이 iCloud로 전송됨. 또는 다른 기기에서 인증 없이 열림
+  good: 민감한 값은 iCloud에 올리지 않거나, 사용자에게 알리고 암호화해서 올림
+  items: [STORAGE-09, STORAGE-05]
+  tools: [frida]
+
+- id: ios-encrypted-backup
+  platform: ios
+  name: 암호를 모르는 암호화 백업
+  short: 암호 모르는 백업
+  group: blocked
+  store: ic
+  paths:
+    - <백업 폴더>/<UDID>/Manifest.db
+  why: 백업 암호가 없으면 파일 목록도 열 수 없음
+  steps:
+    - text: 백업 암호가 걸려 있는지 확인. on이면 암호화된 상태
+      cmd: pymobiledevice3 backup2 encryption
+    - text: 시험용 기기이면 설정, 일반, 전송 또는 iPhone 재설정, 재설정, 모든 설정 재설정 순서로 눌러 백업 암호 삭제. 앱 데이터는 남지만 Wi-Fi, 키보드 사전, 위치와 개인정보 보호 설정, Apple Pay 카드가 초기화되고 되돌릴 수 없음. 끝나면 화면 잠금 암호가 그대로인지 확인
+    - text: 아는 암호로 다시 설정하고 백업하면서 압축 풀기. 기기에서 암호 입력 필요. 기기 전체를 저장하므로 시간과 디스크 공간이 많이 필요함
+      cmd: |-
+        mkdir backup
+        pymobiledevice3 backup2 encryption on "<시험 암호>"
+        pymobiledevice3 backup2 backup --full --unback -p "<시험 암호>" backup
+    - text: 풀린 폴더(이름이 .unback으로 끝남)의 AppDomain-{pkg} 아래에서 앱 파일 확인
+    - text: 확인이 끝나면 백업 암호 해제
+      cmd: pymobiledevice3 backup2 encryption off "<시험 암호>"
+  bad: 백업에서 꺼낸 앱 파일에 비밀번호, 토큰, 개인정보가 그대로 있음
+  good: 백업에 토큰과 개인정보 파일이 들어가지 않음
+  items: [STORAGE-09]
+  tools: [pymobiledevice3]
+
+- id: ios-memory
+  platform: ios
+  name: 실행 중 메모리에만 있는 값
+  short: 실행 중 메모리 값
+  group: blocked
+  go: memory
+  paths:
+    - 앱 프로세스 메모리
+  why: 값은 메모리 덤프로 찾을 수 있음. 로그아웃한 뒤에 남아도 되는 값인지는 사람이 정해야 함
+  steps:
+    - text: 시험용 비밀번호로 로그인한 뒤 로그아웃. 앱은 종료하지 않음
+    - text: 메모리에서 비밀번호 검색 (탈옥 기기)
+      cmd: xraygun dump memory --search "<시험 비밀번호>"
+    - text: 세션 토큰도 같은 방법으로 검색. JWT는 앞부분이 서로 비슷하므로 끝 20자를 사용 (탈옥 기기)
+      cmd: xraygun dump memory --search "<세션 토큰 끝 20자>"
+  bad: 로그아웃한 뒤에도 비밀번호나 아직 유효한 토큰이 그대로 나옴. 탈옥한 기기에서만 읽히므로 위험도는 낮음
+  good: 로그아웃하면 비밀번호와 토큰이 메모리에서 사라짐
+  items: [AUTH-08]
+  tools: []
+
+- id: ios-media
+  platform: ios
+  name: 사진, 영상, 녹음 파일의 내용
+  short: 사진, 영상, 녹음
+  group: blocked
+  store: doc
+  paths:
+    - /private/var/mobile/Containers/Data/Application/<UUID>/Documents/
+    - /private/var/mobile/Containers/Data/Application/<UUID>/Library/Caches/
+    - /private/var/mobile/Containers/Data/Application/<UUID>/tmp/
+  why: 신분증이나 카드 사진인지는 사람이 열어 봐야 알 수 있음
+  steps:
+    - text: 앱에서 촬영, 첨부, 서명 기능을 쓴 뒤 앱 파일을 PC로 저장 (탈옥 기기)
+      cmd: xraygun dump files
+    - text: 덤프 폴더의 container 아래에서 사진, 영상, PDF를 뷰어로 열어 확인. tmp 폴더도 함께 확인
+    - text: 기능을 끝내고 로그아웃한 뒤 다시 저장해 앞에서 본 파일이 지워졌는지 비교 (탈옥 기기)
+      cmd: xraygun dump files
+  bad: 신분증, 카드, 서명, 얼굴 사진이 저장되고 다 쓴 뒤에도 남음
+  good: 신분증이나 카드 사진을 저장하지 않거나, 전송이 끝나면 바로 지움
+  items: [STORAGE-01]
+  tools: []
+
+- id: ios-pasteboard
+  platform: ios
+  name: 시스템 클립보드에 남은 값
+  short: 시스템 클립보드
+  group: blocked
+  paths:
+    - 시스템 클립보드 (앱 폴더에는 없음)
+  why: iOS 16부터 다른 앱이 복사한 값을 코드로 읽으려면 사용자가 허용해야 함
+  steps:
+    - text: 명령을 실행한 뒤 앱에서 복사 버튼을 눌러 클립보드에 쓰는 값과 만료 설정 관찰 (탈옥 기기)
+      cmd: xraygun hooks run --script pasteboard_ios --duration 60
+    - text: 앱에서 계좌번호나 인증번호를 복사한 뒤 메모 앱에 붙여넣기
+    - text: 같은 Apple 계정을 쓰는 Mac이나 iPad에서도 붙여넣어지는지 확인
+  bad: 비밀번호, 인증번호, 카드번호, 계좌번호가 만료 시간이나 이 기기 전용 설정(localOnly) 없이 복사됨
+  good: 이 기기에서만 붙여넣을 수 있고 일정 시간이 지나면 지워짐
+  items: [PLATFORM-03]
+  tools: []
+
+- id: ios-no-jailbreak
+  platform: ios
+  name: 탈옥하지 않은 기기의 앱 폴더
+  short: 탈옥 안 된 기기
+  group: blocked
+  when: 탈옥하지 않은 기기
+  only: no_jailbreak
+  paths:
+    - /private/var/mobile/Containers/Data/Application/<UUID>/
+  why: iOS가 앱마다 폴더를 분리해, 탈옥하거나 개발용으로 서명한 앱이 아니면 PC에서 열 수 없음
+  steps:
+    - text: 개발 인증서로 서명한 시험용 앱을 받아 설치. App Store에서 받은 앱은 이 방법으로 열 수 없음
+    - text: 앱에 로그인하고 주요 기능을 쓴 뒤 Documents와 Library 폴더를 PC로 저장. Keychain은 이 방법으로 볼 수 없음
+      cmd: |-
+        mkdir container
+        pymobiledevice3 apps pull {pkg} Documents container
+        pymobiledevice3 apps pull {pkg} Library container
+    - text: 시험용 앱이 없으면 암호 없는 백업을 만들어 백업에 들어가는 파일만 확인. 풀린 폴더(이름이 .unback으로 끝남)의 AppDomain-{pkg} 아래. 기기에서 암호 입력 필요
+      cmd: |-
+        mkdir backup
+        pymobiledevice3 backup2 backup --full --unback backup
+  bad: 저장한 폴더에서 비밀번호, 토큰, 개인정보가 그대로 읽힘
+  maybe: 백업으로만 확인함. Caches와 tmp 폴더, Keychain은 보지 못했으므로 탈옥한 기기가 준비될 때까지 확인필요로 둠
+  good: 저장한 폴더의 민감한 값이 모두 암호화되어 있거나 Keychain에만 있음
+  items: [STORAGE-01]
+  tools: [pymobiledevice3]
+
+# ------------------------------------------------------------ iOS, 아직 자동으로 못 보는 곳
+
+- id: ios-sqlcipher
+  platform: ios
+  name: SQLCipher와 암호화한 Realm DB
+  short: 암호화 DB, Realm
+  group: pending
+  store: cd
+  paths:
+    - /private/var/mobile/Containers/Data/Application/<UUID>/Documents/
+    - /private/var/mobile/Containers/Data/Application/<UUID>/Library/Application Support/
+  why: 파일이 암호화되어 있어 키가 있어야 열림. Keychain이나 실행 중인 앱에서 키를 찾아 여는 기능은 없음
+  steps:
+    - text: 앱 파일을 PC로 저장하고 DB 파일의 첫 글자 확인. SQLite format 3으로 시작하면 암호화하지 않은 DB (탈옥 기기)
+      cmd: xraygun dump files
+    - text: DB를 여는 키를 출력하는 스크립트를 sqlkey.js로 저장
+      cmd: |-
+        Process.attachModuleObserver({ onAdded(m) {
+          [['sqlite3_key', 1], ['sqlite3_key_v2', 2]].forEach(([name, i]) => {
+            const p = m.findExportByName(name);
+            if (p === null) return;
+            Interceptor.attach(p, { onEnter(a) {
+              if (!a[i].isNull()) console.log(m.name + ' ' + name + '\n' + hexdump(a[i], { length: a[i + 1].toInt32() }));
+            } });
+          });
+        } });
+    - text: 앱을 새로 실행해 키 확인. 출력이 없으면 함수 이름을 지운 앱이거나 Realm을 쓰는 앱 (탈옥 기기, 기기 번호는 frida-ls-devices로 확인)
+      cmd: frida -D <기기 번호> -f {pkg} -l sqlkey.js
+    - text: 키가 나오지 않으면 Keychain에 저장된 값에서 키 후보 찾기 (탈옥 기기)
+      cmd: xraygun dump keychain
+    - text: DB를 다른 폴더에 복사해 열기. Realm은 Realm Studio(github.com/realm/realm-studio)에서 16진수 128자리 키로 열기. SQLCipher DB는 Windows에서 DB Browser for SQLCipher로 열어도 됨. x'…' 모양의 키는 Raw key를 고르고 0x 뒤에 16진수만 입력
+      cmd: sqlcipher "<복사한 DB 파일>"
+    - text: sqlcipher 안에서 키를 넣고 표 목록 확인. 키가 x'…' 모양이면 PRAGMA key = "x'…'"; 를 쓰고, 글자가 아니면 PRAGMA hexkey = '<16진수>'; 를 사용. 열리지 않으면 DB를 다시 열어 키를 넣은 바로 다음에 PRAGMA cipher_compatibility = 3; 을 입력
+      cmd: |-
+        PRAGMA key = '<키>';
+        .tables
+  bad: 키가 코드에 고정되어 있거나 UserDefaults, 파일에 그대로 저장됨
+  good: 설치할 때마다 키를 새로 만들어 Keychain에 보관함
+  items: [STORAGE-01, CRYPTO-02]
+  tools: [frida, sqlcipher]
+
+- id: ios-protection
+  platform: ios
+  name: 저장된 파일의 보호 등급 (Data Protection)
+  short: 파일 보호 등급
+  group: pending
+  paths:
+    - /private/var/mobile/Containers/Data/Application/<UUID>/
+  why: 파일을 만드는 순간의 등급과 저장한 덤프에 적힌 등급만 판정함. SSH로 접속해도 등급은 읽을 수 없고, 덤프 뒤에 생긴 파일은 빠짐
+  steps:
+    - text: 앱 파일을 PC로 저장. manifest.json에 파일마다 protection 값이 적힘 (탈옥 기기)
+      cmd: xraygun dump files
+    - text: 덤프 폴더에서 실행해 등급이 Complete가 아닌 파일 확인
+      cmd: python -c "import json; [print(f.get('protection'), f['source']) for f in json.load(open('manifest.json', encoding='utf-8'))['files'] if f.get('protection') != 'NSFileProtectionComplete']"
+    - text: 출력된 파일을 열어 민감한 내용이 들어 있는지 확인
+  bad: 민감한 내용이 든 파일이 NSFileProtectionNone 등급임
+  maybe: CompleteUntilFirstUserAuthentication 등급임. 기본값이며 한 번 잠금을 푼 뒤에는 화면이 잠겨 있어도 읽히므로 내용을 보고 결정
+  good: 민감한 내용이 든 파일이 Complete 또는 CompleteUnlessOpen 등급임
+  items: [STORAGE-02]
+  tools: []
+
+- id: ios-extension
+  platform: ios
+  name: 앱 확장(위젯, 키보드, 공유)의 전용 폴더
+  short: 앱 확장 폴더
+  group: pending
+  paths:
+    - /private/var/mobile/Containers/Data/PluginKitPlugin/<UUID>/
+  why: 덤프는 본 앱의 폴더와 App Group만 저장함. xraygun ssh add로 SSH 계정을 등록하면 확장 폴더의 파일도 저장소 탭에 표시됨
+  steps:
+    - text: USB로 SSH 연결 준비. 탈옥 기기에 SSH 서버가 있어야 하고, 이 창은 켜 둔 채 다른 창에서 다음 단계 진행
+      cmd: pymobiledevice3 usbmux forward 2222 22
+    - text: 이 앱의 확장 폴더 찾기. 확장의 이름은 보통 앱의 번들 ID로 시작함 (탈옥 기기)
+      cmd: ssh -p 2222 mobile@127.0.0.1 "grep -a -l {pkg} /private/var/mobile/Containers/Data/PluginKitPlugin/*/.com.apple.mobile_container_manager.metadata.plist"
+    - text: 찾은 폴더를 PC로 저장해 내용 확인 (탈옥 기기)
+      cmd: scp -r -P 2222 mobile@127.0.0.1:/private/var/mobile/Containers/Data/PluginKitPlugin/<UUID> extension
+  bad: 키보드 입력값, 토큰, 개인정보가 확장 폴더에 암호화 없이 저장됨
+  good: 확장 폴더에 화면 설정 같은 값만 있음
+  items: [STORAGE-01]
+  tools: [pymobiledevice3]
+
+- id: ios-keychain-left
+  platform: ios
+  name: 앱을 지운 뒤에도 남는 Keychain 항목
+  short: 남은 Keychain 항목
+  group: pending
+  store: kc
+  paths:
+    - /private/var/Keychains/keychain-2.db
+  why: iOS는 앱을 지워도 Keychain 항목을 남김. 앱을 지웠다 다시 설치해야 드러나므로 자동으로 하지 않음
+  steps:
+    - text: 로그인한 상태에서 Keychain 저장. 항목 이름과 보호 등급(accessible)을 적어 둠 (탈옥 기기)
+      cmd: xraygun dump keychain
+    - text: 다시 설치할 앱(IPA 또는 App Store)이 있는지 확인한 뒤 앱을 지우고 다시 설치. 지울 때 앱 데이터가 모두 삭제되므로 시험 계정에서만 진행
+    - text: 로그인하지 않고 앱을 한 번 실행한 뒤 다시 저장해 앞의 목록과 비교 (탈옥 기기)
+      cmd: xraygun dump keychain
+  bad: 다시 설치한 앱이 남아 있던 토큰이나 비밀번호로 인증 없이 로그인됨
+  maybe: 이전 항목은 남았지만 로그인 화면부터 시작함. 남은 토큰을 서버가 아직 받아 주는지 확인
+  good: 앱을 처음 실행할 때 이전 항목을 지우고 로그인부터 요구함
+  items: [AUTH-08, STORAGE-05]
+  tools: []
+
+- id: ios-backup
+  platform: ios
+  name: 암호 없는 로컬 백업에 들어가는 파일
+  short: 암호 없는 로컬 백업
+  group: pending
+  store: ic
+  paths:
+    - <백업 폴더>/<UDID>/Manifest.db (도메인 AppDomain-{pkg})
+  why: 백업에서 빼는 설정을 부르는 순간만 관찰하고, 실제 백업은 만들지 않음
+  steps:
+    - text: 백업 암호가 꺼져 있는지 확인. on이면 '암호 모르는 백업' 안내대로 진행
+      cmd: pymobiledevice3 backup2 encryption
+    - text: 백업하면서 압축 풀기. 기기에서 암호 입력 필요. 기기 전체를 저장하므로 시간과 디스크 공간이 많이 필요함
+      cmd: |-
+        mkdir backup
+        pymobiledevice3 backup2 backup --full --unback backup
+    - text: 풀린 폴더(이름이 .unback으로 끝남)에서 AppDomain-{pkg} 폴더 확인. App Group은 AppDomainGroup-<그룹 이름>, 확장은 AppDomainPlugin-<확장 이름> 폴더
+    - text: 확인이 끝나면 backup 폴더 삭제. 기기에 있는 다른 앱의 자료도 들어 있음
+  bad: 토큰이나 개인정보가 든 파일이 백업에 그대로 들어 있음
+  good: 토큰과 개인정보 파일이 백업에서 빠져 있음
+  items: [STORAGE-09]
+  tools: [pymobiledevice3]
+
+- id: ios-icloud-local
+  platform: ios
+  name: 기기에 있는 iCloud Drive와 키 값 저장소 사본
+  short: iCloud 기기 사본
+  group: pending
+  store: ic
+  paths:
+    - /private/var/mobile/Library/Mobile Documents/<iCloud 폴더>/
+    - /private/var/mobile/Library/SyncedPreferences/
+  why: 덤프는 앱 폴더와 App Group만 저장함. xraygun ssh add로 SSH 계정을 등록하면 이 앱의 iCloud 폴더도 저장소 탭에 표시되지만, 여러 앱의 값이 함께 든 DB는 열지 않음
+  steps:
+    - text: USB로 SSH 연결 준비. 탈옥 기기에 SSH 서버가 있어야 하고, 이 창은 켜 둔 채 다른 창에서 다음 단계 진행
+      cmd: pymobiledevice3 usbmux forward 2222 22
+    - text: 이 앱의 iCloud 폴더 찾기. 앱 권한 설정의 com.apple.developer.icloud-container-identifiers에 적힌 이름에서 점을 물결표로 바꾼 이름 (탈옥 기기)
+      cmd: ssh -p 2222 mobile@127.0.0.1 "ls '/private/var/mobile/Library/Mobile Documents'"
+    - text: 키 값 저장소 파일 찾기. iOS 버전에 따라 com.apple.kvs 폴더의 DB 하나에 여러 앱의 값이 함께 있음 (탈옥 기기)
+      cmd: ssh -p 2222 mobile@127.0.0.1 "find /private/var/mobile/Library/SyncedPreferences -name '*{pkg}*' -o -name 'com.apple.KeyValueService*'"
+    - text: 찾은 폴더를 PC로 저장해 내용 확인 (탈옥 기기). cmd나 Git Bash에서 실행. PowerShell 5.1에서는 > 로 저장한 파일이 깨짐
+      cmd: |-
+        ssh -p 2222 mobile@127.0.0.1 "tar -cf - '/private/var/mobile/Library/Mobile Documents/<찾은 폴더>'" > icloud.tar
+        tar -xf icloud.tar
+  bad: 비밀번호, 토큰, 개인정보가 든 파일이 iCloud 폴더에 있어 다른 기기와 동기화됨
+  good: iCloud 폴더에 사용자가 직접 만든 문서만 있음
+  items: [STORAGE-09]
+  tools: [pymobiledevice3]
+
+- id: ios-logs
+  platform: ios
+  name: 통합 로그 보관본과 오류 보고서
+  short: 통합 로그, 오류 보고서
+  group: pending
+  store: sl
+  paths:
+    - /private/var/db/diagnostics/
+    - /private/var/mobile/Library/Logs/CrashReporter/
+  why: 실행 중에 나오는 로그 일부만 확인하고 기기에 쌓인 로그는 열지 않음. 오류 보고서는 xraygun ssh add로 SSH 계정을 등록한 경우에만 저장소 탭에 표시됨
+  steps:
+    - text: 시험 계정으로 로그인하고 주요 기능을 쓴 뒤 기기에 쌓인 로그를 PC로 저장
+      cmd: pymobiledevice3 syslog collect app.logarchive
+    - text: Mac의 터미널에서 이 앱의 로그 확인. 저장한 로그는 Mac에서만 열림
+      cmd: log show --archive app.logarchive --predicate 'process == "<앱 실행 파일 이름>"' --info --debug
+    - text: 오류 보고서를 PC로 저장. 기기의 원본은 그대로 남음
+      cmd: |-
+        mkdir crash
+        pymobiledevice3 crash pull crash
+    - text: 시험에 쓴 값 검색 (Git Bash나 Mac에서 실행)
+      cmd: grep -rnaF -e "<시험 비밀번호>" -e "<시험 전화번호>" crash
+  bad: 로그나 오류 보고서에서 시험에 쓴 비밀번호, 토큰, 전화번호가 검색됨
+  good: 민감한 값이 <private>로 가려져 있거나 아예 기록되지 않음
+  items: [STORAGE-07]
+  tools: [pymobiledevice3]
+
+- id: ios-snapshots
+  platform: ios
+  name: 앱 전환 화면에 쓰는 스냅샷 파일
+  short: 앱 전환 화면 스냅샷
+  group: pending
+  paths:
+    - /private/var/mobile/Containers/Data/Application/<UUID>/Library/SplashBoard/Snapshots/
+  why: 화면을 가리는 동작만 관찰하고, 저장된 화면 파일의 내용은 판정하지 않음
+  steps:
+    - text: 개인정보가 보이는 화면에서 홈으로 나갔다가 앱으로 돌아온 뒤 앱 파일을 PC로 저장 (탈옥 기기)
+      cmd: xraygun dump files
+    - text: 덤프 폴더의 container/Library/SplashBoard/Snapshots 아래에서 .ktx 파일 찾기. 있으면 다음 두 단계는 생략
+    - text: 파일이 없으면 USB로 SSH 연결 준비. 탈옥 기기에 SSH 서버가 있어야 하고, 이 창은 켜 둔 채 다른 창에서 다음 단계 진행
+      cmd: pymobiledevice3 usbmux forward 2222 22
+    - text: 스냅샷 폴더를 직접 저장. <UUID>는 manifest.json의 container 경로에서 확인 (탈옥 기기)
+      cmd: scp -r -P 2222 mobile@127.0.0.1:/private/var/mobile/Containers/Data/Application/<UUID>/Library/SplashBoard/Snapshots snapshots
+    - text: Mac의 미리보기로 .ktx 파일 열기. Windows에서는 PNG로 바꾸는 도구가 필요함
+  bad: 계좌, 비밀번호, 개인정보가 화면 그대로 찍혀 있음
+  good: 앱을 벗어날 때 가림 화면을 띄워 스냅샷에 내용이 보이지 않음
+  items: [PLATFORM-14]
+  tools: [pymobiledevice3]
+
+- id: ios-keyboard
+  platform: ios
+  name: 키보드가 배운 단어
+  short: 키보드 학습 단어
+  group: pending
+  paths:
+    - /private/var/mobile/Library/Keyboard/<언어>-dynamic.lm/dynamic-lexicon.dat
+  why: 입력창 설정만 관찰하고, 키보드에 남은 단어는 확인하지 않음
+  steps:
+    - text: 앱의 민감한 입력창에 시험 문자열을 여러 번 입력하고 전송
+    - text: USB로 SSH 연결 준비. 탈옥 기기에 SSH 서버가 있어야 하고, 이 창은 켜 둔 채 다른 창에서 다음 단계 진행
+      cmd: pymobiledevice3 usbmux forward 2222 22
+    - text: 키보드 폴더에서 시험 문자열 검색 (탈옥 기기)
+      cmd: ssh -p 2222 mobile@127.0.0.1 "grep -rla <시험 문자열> /private/var/mobile/Library/Keyboard"
+    - text: 다른 앱의 입력창에 앞 글자만 넣어 추천 단어로 나오는지 확인
+  bad: 비밀번호, 카드번호, 주민등록번호가 키보드 사전에 남거나 추천 단어로 나옴
+  good: 민감한 입력창에 보안 입력을 켜거나 전용 키패드를 써서 추천 단어가 나오지 않음
+  items: [PLATFORM-11]
+  tools: [pymobiledevice3]
+
+- id: ios-notifications
+  platform: ios
+  name: 기기에 남은 지난 알림
+  short: 지난 알림
+  group: pending
+  paths:
+    - /private/var/mobile/Library/UserNotifications/<UUID>/DeliveredNotifications.plist
+  why: 앱 폴더 밖의 시스템 파일은 열지 않음
+  steps:
+    - text: 앱의 알림을 받고 지우지 않은 상태에서 USB로 SSH 연결 준비. 탈옥 기기에 SSH 서버가 있어야 하고, 이 창은 켜 둔 채 다른 창에서 다음 단계 진행
+      cmd: pymobiledevice3 usbmux forward 2222 22
+    - text: 알림 폴더를 PC로 저장 (탈옥 기기)
+      cmd: |-
+        mkdir notifications
+        scp -r -P 2222 "mobile@127.0.0.1:/private/var/mobile/Library/UserNotifications*" notifications
+    - text: 저장한 폴더에서 Library.plist를 열어 이 앱의 UUID 확인. iOS 버전에 따라 UserNotifications 또는 UserNotificationsServer 폴더에 있음
+      cmd: python -c "import plistlib,pprint,sys; pprint.pprint(plistlib.load(open(sys.argv[1],'rb')))" "<Library.plist 경로>"
+    - text: 알림 내용 확인. $objects 아래에 글자로 나옴
+      cmd: python -c "import plistlib,pprint,sys; pprint.pprint(plistlib.load(open(sys.argv[1],'rb')))" "notifications/UserNotifications/<UUID>/DeliveredNotifications.plist"
+  bad: 인증번호, 계좌, 대화 내용이 알림 본문에 그대로 적혀 있음
+  good: 알림에는 새 소식이 있다는 문구만 있고, 내용은 앱을 열어야 보임
+  items: [PLATFORM-12]
+  tools: [pymobiledevice3]
+
+- id: ios-exported
+  platform: ios
+  name: 사진 보관함과 파일 앱으로 내보낸 파일
+  short: 사진, 파일 앱 내보내기
+  group: pending
+  paths:
+    - /private/var/mobile/Media/DCIM/
+    - /private/var/mobile/Containers/Shared/AppGroup/<UUID>/File Provider Storage/ (파일 앱의 '나의 iPhone')
+  why: 앱 폴더 밖으로 내보낸 파일은 찾지 않음
+  steps:
+    - text: 앱에서 저장, 내보내기, 공유 기능을 쓴 뒤 사진 앱과 파일 앱에 새 파일이 생겼는지 확인
+    - text: 사진 폴더를 PC로 저장해 내용 확인. 탈옥하지 않아도 됨
+      cmd: |-
+        mkdir photos
+        pymobiledevice3 afc pull DCIM photos
+    - text: IPA의 압축을 푼 폴더에서 Info.plist 확인. UIFileSharingEnabled와 LSSupportsOpeningDocumentsInPlace가 모두 True이면 Documents 폴더가 파일 앱에 공개됨
+      cmd: python -c "import plistlib,pprint,sys; pprint.pprint(plistlib.load(open(sys.argv[1],'rb')))" "Payload/<앱 이름>.app/Info.plist"
+  bad: 명세서나 신분증 파일이 암호 없이 내보내짐. 또는 민감한 파일이 든 Documents 폴더가 파일 앱에 공개됨
+  good: 민감한 파일은 암호를 걸어 내보내고, Documents 폴더는 공개하지 않음
+  items: [STORAGE-03]
+  tools: [pymobiledevice3]

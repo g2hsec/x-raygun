@@ -80,6 +80,24 @@ class MaskingTest {
     }
 
     @Test
+    void offModeReturnsTheOriginalTextAndCollectsTheTokenParamsOfFullMode() {
+        String path = "/v1/items/" + TOKEN + "/a1B2c3D4e5F6g7H8i9J0k?lang=ko&access_token=abc%2Bdef&jwt=" + TOKEN + "#sid=1";
+        List<String> params = new ArrayList<>();
+        assertEquals(path, Masking.maskPath(path, "off", params));
+        assertEquals(List.of("access_token", "jwt", "sid"), params);
+        List<String> urlParams = new ArrayList<>();
+        for (String url : new String[] {"https://user:pw@api.example.test:8443/x?code=12345&next=%2Fhome#frag", "https://[::1/x?token=ab", "HTTP://H.test/?"}) {
+            assertEquals(url, Masking.maskUrl(url, "off", urlParams));
+        }
+        assertEquals(List.of("userinfo", "code"), urlParams);
+        List<String[]> headers = pairs("Authorization", "Bearer " + TOKEN, "Cookie", "a=1;b=2", "Referer", "https://a.example.test/?token=t-1", "X-JWT", TOKEN);
+        assertEquals(Masking.maskHeaderPairs(headers, "full", false), Masking.maskHeaderPairs(headers, "off", true));
+        for (String text : new String[] {"{\"password\": \"hunter2\", \"pin\": 1234}", "user=alice&password=hunter2", "token " + TOKEN, ""}) {
+            assertEquals(text, Masking.maskText(text, "off", "application/json"));
+        }
+    }
+
+    @Test
     void textMaskingJsonFormMultipartXmlAndJwt() {
         // Python json.dumps 기본 구분자 (", ", ": ") 의 본문
         String body = "{\"user\": \"alice\", \"password\": \"hunter2\", \"pin\": 1234, \"otp\": null, \"id_token\": \"" + TOKEN

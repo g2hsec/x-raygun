@@ -74,7 +74,7 @@
   function cAttach(mod, name, callbacks) {
     const target = exportOf(mod, name);
     if (!target) { xr.log("debug", "내보내기 미발견: " + name); return false; }
-    try { Interceptor.attach(target, listener(name, callbacks)); hooked++; return true; } catch (e) { failed++; xr.log("warn", name + " 후킹 실패: " + e); return false; }
+    try { xr.attach(target, listener(name, callbacks)); hooked++; return true; } catch (e) { failed++; xr.log("warn", name + " 후킹 실패: " + e); return false; }
   }
   const attachedImps = {};
   function objcAttach(cls, sel, callbacks) {
@@ -88,7 +88,7 @@
       const imp = method.implementation;
       const key = imp.toString() + "|" + sel;
       if (attachedImps[key]) return true;
-      Interceptor.attach(imp, listener(cls + " " + sel, callbacks));
+      xr.attach(imp, listener(cls + " " + sel, callbacks));
       attachedImps[key] = true;
       hooked++;
       return true;
@@ -128,16 +128,29 @@
     if (p.indexOf("/var/mobile/Containers/") === 0 || (appDir && p.indexOf(appDir.replace(/^[/]private(?=[/]var[/])/, "")) === 0)) return false;
     return true;
   }
-  function record(technique, api, target, ret, ctx) {
-    const key = technique + "\t" + target;
+  // 탐지 로직 존재의 근거로 세지 않는 호출 (undetermined): 앱 모듈 밖(시스템 프레임워크, 탈옥 기기의 트윅 로더)과 이름이 알려진 SDK 의 호출, 로더 이미지
+  // 조회(크래시 리포터), 임시 디렉터리 기록, 심볼이 지워진 호출. 정적으로 링크된 광고·분석 SDK 도 여러 경로와 URL 스킴을 함께 조회하므로 검사의 수나
+  // 종류로는 앱의 탐지 로직과 구분되지 않는다. 이름 있는 앱 함수나 알려진 탐지 라이브러리의 호출만 센다
+  function generalCheck(technique, target, retAddr) {
+    if (technique === "jb-check") return false;
+    if (!fromApp(retAddr) || xr.sdkCaller(retAddr)) return true;
+    if (technique === "jb-check-dyld" && target.indexOf("(app caller)") > 0) return true;
+    if (technique === "jb-check-write" && /^([/]private)?([/]var)?[/]tmp[/]/.test(target)) return true;
+    return !xr.namedCaller(retAddr);
+  }
+  function record(technique, api, target, ret, ctx, retAddr) {
+    const general = generalCheck(technique, target, retAddr);
+    const key = technique + "\t" + target + (general ? "\t(general)" : "");
     const first = checks[key] === undefined;
     checks[key] = (checks[key] || 0) + 1;
     dirty = true;
     if (!first || !xr.ratelimit("jb", RATE)) return;
     const tags = ["jb-check"];
     if (technique !== "jb-check") tags.push(technique);
+    if (general) tags.push("undetermined");
     const shown = ["target=" + xr.maskLike(xr.trunc(target, 160))];
     if (ret !== undefined && ret !== null) shown.push("ret=" + ret);
+    if (general && fromApp(retAddr) && !xr.namedCaller(retAddr) && !xr.sdkCaller(retAddr)) shown.push("caller=unidentified");
     xr.evidence(api, shown, { tags: tags, test: "MASTG-TEST-0241", items: ["RESILIENCE-02"], backtrace: xr.bt(ctx, BT) });
   }
   function readPath(p) { try { return p.isNull() ? null : p.readUtf8String(); } catch (e) { return null; } }
@@ -154,7 +167,7 @@
       },
       onLeave: function (retval) {
         leave(this.threadId);
-        if (this.path !== null) record(technique, "-[" + cls + " " + sel.slice(2) + "]", this.path, retval.isNull() ? "nil" : (sel.indexOf("Exists") > 0 || sel.indexOf("Readable") > 0 ? String((retval.toInt32() & 0xff) !== 0) : "object"), this.context);
+        if (this.path !== null) record(technique, "-[" + cls + " " + sel.slice(2) + "]", this.path, retval.isNull() ? "nil" : (sel.indexOf("Exists") > 0 || sel.indexOf("Readable") > 0 ? String((retval.toInt32() & 0xff) !== 0) : "object"), this.context, this.returnAddress);
       }
     });
   }
@@ -175,7 +188,7 @@
         if (technique === "jb-check-symlink") { if (symlink[path.replace(/[/]+$/, "")]) this.path = path; }
         else if (jbPath(path)) this.path = path;
       },
-      onLeave: function (retval) { if (this.path !== null) record(technique, name, this.path, retval.toInt32(), this.context); }
+      onLeave: function (retval) { if (this.path !== null) record(technique, name, this.path, retval.toInt32(), this.context, this.returnAddress); }
     });
   }
   ["stat", "stat64", "access", "statfs", "opendir"].forEach(function (name) { posixCheck(name, 0, "jb-check-file"); });
@@ -184,21 +197,21 @@
   posixCheck("readlink", 0, "jb-check-symlink");
   cAttach("libsystem_c.dylib", "realpath$DARWIN_EXTSN", {
     onEnter: function (args) { const p = readPath(args[0]); this.path = p !== null && jbPath(p) ? p : null; },
-    onLeave: function (retval) { if (this.path !== null) record("jb-check-file", "realpath", this.path, retval.isNull() ? "NULL" : "resolved", this.context); }
+    onLeave: function (retval) { if (this.path !== null) record("jb-check-file", "realpath", this.path, retval.isNull() ? "NULL" : "resolved", this.context, this.returnAddress); }
   });
   // open·fopen: 탈옥 경로 읽기 검사와 샌드박스 밖 쓰기 검사
   const O_WRONLY = 0x1, O_RDWR = 0x2, O_CREAT = 0x200;
-  function openCheck(api, path, write, retText, ctx) {
+  function openCheck(api, path, write, retText, ctx, retAddr) {
     if (path === null) return;
-    if (write && outsideSandbox(path)) record("jb-check-write", api, path, retText, ctx);
-    else if (jbPath(path)) record("jb-check-file", api, path, retText, ctx);
+    if (write && outsideSandbox(path)) record("jb-check-write", api, path, retText, ctx, retAddr);
+    else if (jbPath(path)) record("jb-check-file", api, path, retText, ctx, retAddr);
   }
   cAttach("libsystem_kernel.dylib", "open", {
     onEnter: function (args) {
       this.path = nested(this.threadId) ? null : readPath(args[0]);
       this.write = (args[1].toInt32() & (O_WRONLY | O_RDWR | O_CREAT)) !== 0;
     },
-    onLeave: function (retval) { if (this.path !== null) openCheck("open", this.path, this.write, retval.toInt32(), this.context); }
+    onLeave: function (retval) { if (this.path !== null) openCheck("open", this.path, this.write, retval.toInt32(), this.context, this.returnAddress); }
   });
   cAttach("libsystem_c.dylib", "fopen", {
     onEnter: function (args) {
@@ -207,7 +220,7 @@
       try { mode = args[1].readUtf8String() || ""; } catch (e) { mode = ""; }
       this.write = /[wa+]/.test(mode);
     },
-    onLeave: function (retval) { if (this.path !== null) openCheck("fopen", this.path, this.write, retval.isNull() ? "NULL" : "FILE", this.context); }
+    onLeave: function (retval) { if (this.path !== null) openCheck("fopen", this.path, this.write, retval.isNull() ? "NULL" : "FILE", this.context, this.returnAddress); }
   });
   ["- writeToFile:atomically:encoding:error:", "- writeToFile:atomically:"].forEach(function (sel) {
     ["NSString", "NSData"].forEach(function (cls) {
@@ -219,7 +232,7 @@
         },
         onLeave: function (retval) {
           leave(this.threadId);
-          if (this.path !== null) record("jb-check-write", "-[" + cls + " " + sel.slice(2) + "]", this.path, String((retval.toInt32() & 0xff) !== 0), this.context);
+          if (this.path !== null) record("jb-check-write", "-[" + cls + " " + sel.slice(2) + "]", this.path, String((retval.toInt32() & 0xff) !== 0), this.context, this.returnAddress);
         }
       });
     });
@@ -234,21 +247,21 @@
       const scheme = s.split(":")[0].toLowerCase();
       if (schemes[scheme]) this.url = s;
     },
-    onLeave: function (retval) { if (this.url !== null) record("jb-check-url", "-[UIApplication canOpenURL:]", this.url, String((retval.toInt32() & 0xff) !== 0), this.context); }
+    onLeave: function (retval) { if (this.url !== null) record("jb-check-url", "-[UIApplication canOpenURL:]", this.url, String((retval.toInt32() & 0xff) !== 0), this.context, this.returnAddress); }
   });
   ["fork", "vfork"].forEach(function (name) {
-    cAttach("libsystem_c.dylib", name, { onLeave: function (retval) { const r = retval.toInt32(); if (r !== 0) record("jb-check-fork", name, name + "()", r, this.context); } });
+    cAttach("libsystem_c.dylib", name, { onLeave: function (retval) { const r = retval.toInt32(); if (r !== 0) record("jb-check-fork", name, name + "()", r, this.context, this.returnAddress); } });
   });
   ["posix_spawn", "posix_spawnp"].forEach(function (name) {
     cAttach("libsystem_kernel.dylib", name, {
       onEnter: function (args) { this.path = readPath(args[1]); },
-      onLeave: function (retval) { record("jb-check-fork", name, this.path || "?", retval.toInt32(), this.context); }
+      onLeave: function (retval) { record("jb-check-fork", name, this.path || "?", retval.toInt32(), this.context, this.returnAddress); }
     });
   });
   ["system", "popen"].forEach(function (name) {
     cAttach("libsystem_c.dylib", name, {
       onEnter: function (args) { this.cmd = args[0].isNull() ? "NULL" : (readPath(args[0]) || "?"); },
-      onLeave: function (retval) { record("jb-check-fork", name, xr.trunc(this.cmd, 80), name === "system" ? retval.toInt32() : (retval.isNull() ? "NULL" : "FILE"), this.context); }
+      onLeave: function (retval) { record("jb-check-fork", name, xr.trunc(this.cmd, 80), name === "system" ? retval.toInt32() : (retval.isNull() ? "NULL" : "FILE"), this.context, this.returnAddress); }
     });
   });
 
@@ -258,7 +271,7 @@
       onEnter: function () {
         // 시스템 프레임워크의 호출은 제외하고 앱 모듈 호출 지점만 기록
         if (!fromApp(this.returnAddress) || !xr.once("dyld:" + name + ":" + this.returnAddress.toString())) return;
-        record("jb-check-dyld", name, name + " (app caller)", null, this.context);
+        record("jb-check-dyld", name, name + " (app caller)", null, this.context, this.returnAddress);
       }
     });
   });
@@ -267,15 +280,15 @@
       const n = readPath(args[0]);
       this.name = n !== null && /^DYLD_/.test(n) ? n : null;
     },
-    onLeave: function (retval) { if (this.name !== null) record("jb-check-dyld", "getenv", this.name, retval.isNull() ? "NULL" : "set", this.context); }
+    onLeave: function (retval) { if (this.name !== null) record("jb-check-dyld", "getenv", this.name, retval.isNull() ? "NULL" : "set", this.context, this.returnAddress); }
   });
   cAttach("libdyld.dylib", "dlopen", {
     onEnter: function (args) { const p = readPath(args[0]); this.path = p !== null && (HOOK_LIB_RX.test(p) || jbPath(p)) ? p : null; },
-    onLeave: function (retval) { if (this.path !== null) record("jb-check-dlopen", "dlopen", this.path, retval.isNull() ? "NULL" : "handle", this.context); }
+    onLeave: function (retval) { if (this.path !== null) record("jb-check-dlopen", "dlopen", this.path, retval.isNull() ? "NULL" : "handle", this.context, this.returnAddress); }
   });
   cAttach("libdyld.dylib", "dlsym", {
     onEnter: function (args) { const n = readPath(args[1]); this.sym = n !== null && HOOK_SYMBOLS[n] === true ? n : null; },
-    onLeave: function (retval) { if (this.sym !== null) record("jb-check-dlopen", "dlsym", this.sym, retval.isNull() ? "NULL" : "found", this.context); }
+    onLeave: function (retval) { if (this.sym !== null) record("jb-check-dlopen", "dlsym", this.sym, retval.isNull() ? "NULL" : "found", this.context, this.returnAddress); }
   });
 
   // ---------------------------------------------------------------- 프로세스 목록 (sysctl KERN_PROC 전체·libproc)
@@ -287,10 +300,10 @@
       // CTL_KERN(1)·KERN_PROC(14)·KERN_PROC_PID(1) 는 디버거 검사이므로 제외, 그 외는 프로세스 목록 조회
       if (mib[0] === 1 && mib[1] === 14 && mib[2] !== 1) this.hit = "kern.proc." + mib[2];
     },
-    onLeave: function (retval) { if (this.hit !== null) record("jb-check-sysctl", "sysctl", this.hit, retval.toInt32(), this.context); }
+    onLeave: function (retval) { if (this.hit !== null) record("jb-check-sysctl", "sysctl", this.hit, retval.toInt32(), this.context, this.returnAddress); }
   });
   ["proc_listpids", "proc_listallpids"].forEach(function (name) {
-    cAttach("libsystem_kernel.dylib", name, { onLeave: function (retval) { if (fromApp(this.returnAddress)) record("jb-check-sysctl", name, name + "()", retval.toInt32(), this.context); } });
+    cAttach("libsystem_kernel.dylib", name, { onLeave: function (retval) { if (fromApp(this.returnAddress)) record("jb-check-sysctl", name, name + "()", retval.toInt32(), this.context, this.returnAddress); } });
   });
 
   // ---------------------------------------------------------------- Frida 기본 포트 연결 검사 (127.0.0.1:27042/27043)
@@ -310,6 +323,7 @@
     onLeave: function (retval) {
       if (this.target === undefined) return;
       const tags = ["frida-port-check"];
+      if (generalCheck("frida-port-check", this.target, this.returnAddress)) tags.push("undetermined");
       checks["frida-port-check\t" + this.target] = (checks["frida-port-check\t" + this.target] || 0) + 1;
       dirty = true;
       if (!xr.ratelimit("jb", RATE)) return;
@@ -328,7 +342,7 @@
       const matches = new ApiResolver("swift").enumerateMatches("functions:*!*IOSSecuritySuite*amIJailbroken*").slice(0, 8);
       matches.forEach(function (m) {
         try {
-          Interceptor.attach(m.address, listener("IOSSecuritySuite", { onLeave: function (retval) { record("jb-check", "IOSSecuritySuite.amIJailbroken", "library", String((retval.toInt32() & 1) !== 0), this.context); } }));
+          xr.attach(m.address, listener("IOSSecuritySuite", { onLeave: function (retval) { record("jb-check", "IOSSecuritySuite.amIJailbroken", "library", String((retval.toInt32() & 1) !== 0), this.context, this.returnAddress); } }));
           hooked++;
         } catch (e) { /* 일부 심볼은 후킹 불가 */ }
       });

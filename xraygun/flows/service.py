@@ -35,6 +35,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from .. import savefile
 from .attribution import HOOK_JOIN_SCRIPTS, HOOK_JOIN_WINDOW_S, Attributor, HookActivityFeed, is_loopback_ip
 from .hosts import TrackerList, classify_host, match_host, normalize_host
 from .masking import PIN_BYPASS_GLOBS, derive_and_mask
@@ -68,13 +69,17 @@ IMPORT_MISSING = "가져오기 파일 없음: {path}"
 IMPORT_UNKNOWN = "알 수 없는 형식: {path}"
 IMPORT_TIMEOUT_NOTE = "가져오기 시간 초과 ({s}초) → 파일 분할"
 IMPORT_SLOW_NOTE = "가져오기 {file} {s}초 소요"
-IMPORT_LOG = "트래픽 가져오기: {file} → {imported}건 (중복 {merged}, 거부 {invalid})"
+IMPORT_LOG = "트래픽 가져오기: {file} → {imported}건 ({assigned}중복 {merged}, 거부 {invalid})"
 IMPORT_INVALID_NOTE = "해석 실패 항목 {n}건 → 나머지 항목 계속 가져오기 (첫 실패 {reason})"
 # {session} 은 실제 세션 id (활성 세션, 없으면 최근 세션), 세션이 하나도 없으면 IMPORT_SESSION_ID_FALLBACK (E2E-08: 자리표시자 cap-… 금지)
 IMPORT_UNSESSIONED_HINT = " → 모든 세션 창 밖 플로우는 미세션 보관 (현재 단계의 CA 신뢰 상태와 무관), 세션 지정 가져오기는 --session {session}"
 IMPORT_SESSION_ID_FALLBACK = "ID (캡처 세션 없음 → xraygun flows session start 후 id 지정, 목록은 xraygun flows session status)"
 IMPORT_DUPLICATE_NOTE = ("같은 내용(sha256 일치)의 파일 이미 가져옴: {file} ({ts}) → 건너뜀 (플로우 중복 계수 방지, 다시 가져오려면 "
                          "xraygun flows import --force 또는 REST 본문 force: true)")
+IMPORT_DUPLICATE_SESSION_HINT = ", 세션 없는 기록을 세션에 넣으려면 --session {session}"
+# 세션을 지정해 같은 파일을 다시 가져오면 건너뛰지 않고 세션 없는 기록만 그 세션에 넣는다
+IMPORT_ASSIGN_NOTE = "같은 내용(sha256 일치)의 파일 이미 가져옴: {file} ({ts}) → {result} (이미 있는 기록의 건수는 다시 세지 않음)"
+IMPORT_KEPT_NOTE = "이미 다른 캡처 세션에 있는 기록 {n}건 → 세션을 바꾸지 않음"
 IMPORT_KIND_MISMATCH = "형식 불일치: --kind {kind} 지정, 파일 판별 결과 {detected_ko} → --kind 생략(자동 판별) 또는 --kind {detected}"
 RESUME_ID_HINT = "resume 은 id 필요 → xraygun flows session resume {id} (종료 세션: {ids})"
 RESUME_NO_SESSION_HINT = "resume 은 id 필요, 종료된 캡처 세션 없음 → xraygun flows session status 로 확인"
@@ -273,6 +278,8 @@ class FlowService:
         self._declared_domains: list[str] | None = None
         self._last_static = -1e9
         self._flushing = False
+        self._flush_failing = False                       # 저장 실패를 이미 알렸는지. 다시 저장되면 푼다
+        self._import_locks: dict[str, asyncio.Lock] = {}  # 파일 sha256 → 가져오는 동안의 잠금
         self._watch_state: dict[str, tuple[int, int, float]] = {}
         self._watch_busy = False
         self._watch_dirty = True
@@ -431,6 +438,12 @@ class FlowService:
         return self._received_any
 
     @property
+    def restored_any(self) -> bool:
+        """저장된 플로우 가운데 점검 대상의 캡처 세션에 속한 것이 있는지 (다른 앱·기기·빌드의 세션과 미세션 플로우는 제외)."""
+        ids = [s.id for s in self.target_sessions() if not self._other_build(s)]
+        return bool(ids) and self.store.stats(ids)["flows"] > 0
+
+    @property
     def operator_session_started(self) -> bool:
         """점검자가 이 서버 수명 안에 캡처 세션을 시작·재개했는지 (자동 세션 제외)."""
         return self._operator_session
@@ -503,7 +516,38 @@ class FlowService:
 
     def select_session(self, policy: str = "current", *, ca_trust: str | None = None, tls_floor_lowered: bool | None = None,
                        exclude_tweaks: Iterable[str] = ()) -> CaptureSession | None:
-        return self.store.select_session(policy, ca_trust=ca_trust, tls_floor_lowered=tls_floor_lowered, exclude_tweaks=exclude_tweaks)
+        """FlowStore.select_session. 다른 플랫폼·앱·기기에서 끝난 세션은 고르지 않는다."""
+        return self.store.select_session(policy, ca_trust=ca_trust, tls_floor_lowered=tls_floor_lowered, exclude_tweaks=exclude_tweaks,
+                                         usable=self._of_target)
+
+    def _of_target(self, sess: CaptureSession) -> bool:
+        """점검 대상의 세션인지. 플랫폼·앱·기기 가운데 양쪽에 값이 있고 서로 다른 것이 있으면 다른 대상이다 (빈 값은 비교하지 않는다)."""
+        own = self._target_fields()
+        return not any(own[k] and getattr(sess, k) and str(own[k]) != str(getattr(sess, k)) for k in own)
+
+    def _other_build(self, sess: CaptureSession) -> bool:
+        """다른 빌드에서 수집한 세션임이 확실한지 (엔진이 결과 행에 남긴 세션별 빌드 기록)."""
+        known = getattr(self.bridge, "other_build_session", None)
+        return bool(known(sess.id)) if callable(known) else False
+
+    def target_sessions(self) -> list[CaptureSession]:
+        """점검 대상의 세션 목록 (다른 플랫폼·앱·기기의 세션 제외)."""
+        return [s for s in self.store.sessions() if self._of_target(s)]
+
+    def earlier_sessions(self) -> set[str]:
+        return self.store.earlier_sessions()
+
+    def carried_sessions(self, session_id: str) -> list[CaptureSession]:
+        """자동 세션과 함께 판정할 이전 세션 (최근 순). 점검자가 시작한 세션이면 빈 목록.
+
+        자동 세션은 서버를 켤 때마다 새로 열리므로 새 점검 회차가 아니다. 같은 대상·빌드의 이전 자동 세션을 거슬러 올라가 직전 점검자 세션까지
+        함께 본다. 세션을 다시 열거나 CA 신뢰 상태를 물려주지 않는다: 재시작하는 사이에 기기의 CA 가 바뀌었을 수 있다. 순서는 시각이 아니라 저장소의
+        목록(마지막으로 연 순서)으로 정한다: PC 시계가 되돌아가면 이전 세션의 시각이 더 늦을 수 있다."""
+        sessions = self.store.sessions()
+        at = next((i for i, s in enumerate(sessions) if s.id == session_id and s.auto), 0)
+        before = [s for s in reversed(sessions[:at]) if self._of_target(s) and not self._other_build(s)]
+        last = next((i for i, s in enumerate(before) if not s.auto), len(before))
+        return before[: last + 1]
 
     def active_session(self) -> CaptureSession | None:
         return self.store.active_session()
@@ -577,7 +621,7 @@ class FlowService:
         return total, [flow_summary(f) for f in flows]
 
     def get(self, flow_id: str, body: str = "preview") -> Flow | None:
-        """플로우 사본. body='full' 이면 request/response.body.text 에 마스킹 전체 본문(파일, ≤ body_limit)을 넣는다."""
+        """플로우 사본. body='full' 이면 request/response.body.text 에 저장된 전체 본문(파일, ≤ body_limit)을 넣는다."""
         flow = self.store.get(flow_id)
         if flow is None or body != "full":
             return flow
@@ -679,7 +723,7 @@ class FlowService:
         try:
             await asyncio.to_thread(self.store.close)
         except Exception as e:  # noqa: BLE001
-            self._log(f"트래픽 저장소 종료 기록 오류: {type(e).__name__}: {e}", "warn")
+            self._log(f"종료 전 트래픽 기록 저장 실패 ({savefile.reason(e)}) → 마지막 저장 이후의 기록 유실, 파일 잠금·권한·디스크 공간 확인", "error")
         self._stopped = True
         if self._stop_event is not None:
             self._stop_event.set()
@@ -739,10 +783,14 @@ class FlowService:
         self._log(WG_SETUP_LOG.format(peer=wg["peer"], apps=", ".join(wg["apps"]), result=result), level)
 
     # ------------------------------------------------------------------ 세션
+    def _target_fields(self) -> dict[str, Any]:
+        """세션에 기록하는 점검 대상: 기기·플랫폼·앱."""
+        return {"device": getattr(self.target, "device", None), "platform": self.platform, "app": str(getattr(self.target, "package", "") or "")}
+
     def _session_context(self, **fields: Any) -> dict[str, Any]:
         """새 세션의 기본 필드: 기기·플랫폼·앱·프록시·후킹 세션·시각 차이·우회 스크립트."""
         out: dict[str, Any] = {
-            "device": getattr(self.target, "device", None), "platform": self.platform, "app": str(getattr(self.target, "package", "") or ""),
+            **self._target_fields(),
             "proxy": {"tool": self.config.proxy_tool, "listen": self.config.proxy_listen, "transport": self.config.transport},
             "bypass_active": [str(n) for n in (self._bridge_call("active_bypass", []) or [])],
             "hook_session_id": self._bridge_call("hook_session_id"),
@@ -788,10 +836,16 @@ class FlowService:
                        "proxy_reachable", "skew_ms")
             update_fields = {k: fields[k] for k in allowed if k in fields}
             retag = str(fields.get("retag", "")).strip().lower() in ("1", "true", "yes", "on")
+            checked = "ca_hash" in update_fields or "ca_fingerprint" in update_fields
+            if checked:
+                await self._drain_queue()             # 확인 전에 수락한 플로우를 먼저 적재 (확인 뒤에 온 것으로 세지 않게)
+            before = self.store.get_session(fields["id"]) if fields.get("id") else self.store.active_session()
             sess = self.store.update_session(fields.get("id"), **update_fields)
             self._log(f"캡처 세션 갱신: {sess.id} ({', '.join(sorted(update_fields)) or '변경 없음'})")
             if "ca_trust" in update_fields:
                 self._relabel_trust(sess, retag=retag)
+            if checked and before is not None and self._ca_record(sess) not in (None, self._ca_record(before)):
+                self.store.flag_before_ca_check(sess.id)
             if {"ca_trust", "tweaks"} & set(update_fields):
                 self._queue_pairs(PINNING_TRIGGERS)
             if "tls_floor_lowered" in update_fields:
@@ -831,6 +885,11 @@ class FlowService:
         ended.sort(key=lambda s: (parse_iso(s.ended) or 0.0, s.id), reverse=True)
         ids = [s.id for s in ended[:3]]
         return RESUME_ID_HINT.format(id=ids[0], ids=", ".join(ids))
+
+    @staticmethod
+    def _ca_record(sess: CaptureSession) -> tuple[str, str | None, str | None] | None:
+        """세션의 CA 확인 기록 (신뢰 상태, 해시, 지문). 기록이 없으면 None."""
+        return (sess.ca_trust, sess.ca_hash, sess.ca_fingerprint) if sess.ca_hash or sess.ca_fingerprint else None
 
     def _relabel_trust(self, sess: CaptureSession, *, retag: bool) -> None:
         """세션 ca_trust 갱신 뒤 플로우 기록 정리 (D2). 미확인(unknown) 상태로 수락된 플로우는 갱신 값으로 기록한다 (자동 세션의 사후 지정
@@ -1089,7 +1148,7 @@ class FlowService:
         return names
 
     def _finish_flow(self, fd: dict[str, Any], ctx: dict[str, Any], *, explicit_session: str | None = None) -> Flow | None:
-        """정규화 사전 → 마스킹 Flow + 세션·분류·CA 신뢰·우회·귀속·본문 파일 (ignore_hosts 는 None).
+        """정규화 사전 → Flow(저장값은 mask_mode 적용) + 세션·분류·CA 신뢰·우회·귀속·본문 파일 (ignore_hosts 는 None).
 
         세션 배정 방식(explicit|window|active|none)은 직렬화되지 않는 flow.assigned_by 에 남긴다 (가져오기 보고서 주석용)."""
         fd = dict(fd)
@@ -1130,15 +1189,17 @@ class FlowService:
             if text is None or not message:
                 continue
             body = message.get("body") or {}
-            ref = self.store.write_body(text)          # 파일 이름은 기록하는 마스킹 본문의 서버 계산 해시 (이벤트 sha256 불신)
+            ref = self.store.write_body(text)          # 파일 이름은 기록하는 본문의 서버 계산 해시 (이벤트 sha256 불신)
             if ref:
                 body["file"] = ref
         flow.full_bodies = {}
         return flow
 
-    def _append_flows(self, flows: list[Flow], report: ImportReport | None = None) -> tuple[int, int]:
-        """루프에서 저장소 적재 → (신규, 병합). 트리거·WS 행·세션 호스트·경고 상태를 갱신한다."""
-        new_count = merged_count = 0
+    def _append_flows(self, flows: list[Flow], report: ImportReport | None = None, fresh: set[str] | None = None) -> tuple[int, int]:
+        """루프에서 저장소 적재 → (신규, 병합). 트리거·WS 행·세션 호스트·경고 상태를 갱신한다.
+
+        fresh 는 이미 가져온 파일을 다시 읽을 때만 준다: 이번 읽기에서 새로 저장한 id 모음이며, 그 밖의 기록은 건수를 다시 세지 않는다."""
+        new_count = merged_count = assigned_count = kept_count = 0
         threshold = float(self.config.min_attribution)
         pairs: set[tuple[str, str]] = set()
         now = self.clock.monotonic()
@@ -1146,7 +1207,8 @@ class FlowService:
             late = self.attributor.upgrade(flow, hold=self._awaits_socket(flow))   # 워커 스레드 계산 뒤 도착한 근거(소켓 표·후킹 기록)
             if late is not None:
                 flow.attribution = late
-            is_new = self.store.append(flow)
+            stored, how = self.store.add(flow, recount=fresh is None or flow.id in fresh)
+            is_new, assigned = how == "new", how == "assigned"
             self._received_any = True
             if flow.session is None:
                 self._unsessioned_seen = True
@@ -1154,8 +1216,14 @@ class FlowService:
                 new_count += 1
                 self._pending_rows.append(flow_summary(flow))
                 self._note_sources(flow.attribution)
+                if fresh is not None:
+                    fresh.add(flow.id)
+            elif assigned:
+                assigned_count += 1
+                flow = stored                                 # 재평가는 합친 뒤의 세션·귀속·태그 기준
             else:
                 merged_count += 1
+                kept_count += bool(flow.session) and stored.session != flow.session
             if is_new and self._uid_candidate(flow):          # 병합 갱신(websocket_message 등)은 기존 플로우의 대기·근거를 따른다
                 self._uid_pending[flow.id] = [now, 0.0]
                 while len(self._uid_pending) > UID_PENDING_MAX:
@@ -1166,22 +1234,25 @@ class FlowService:
             if host:
                 seen.add(host)
             if float(flow.attribution.get("score") or 0.0) >= threshold:
-                pairs |= self._trigger_pairs_for(flow, new_host and is_new)
+                pairs |= self._trigger_pairs_for(flow, new_host and (is_new or assigned))
         if len(self._pending_rows) > WS_BATCH_LIMIT * 4:
             del self._pending_rows[:-WS_BATCH_LIMIT * 4]
         if report is not None:
             report.imported += new_count
+            report.assigned += assigned_count
             report.merged += merged_count
+            report.kept += kept_count
         if pairs:
             self._queue_pairs(sorted(pairs))
-        return new_count, merged_count
+        return new_count, merged_count + assigned_count
 
     # ------------------------------------------------------------------ 가져오기
     async def import_file(self, path: str | os.PathLike[str], *, kind: str | None = None, session: str | None = None,
                           responses: str | os.PathLike[str] | None = None, force: bool = False) -> ImportReport:
         """내보내기 파일 가져오기 → ImportReport. 파일 없음 404, 형식·크기·엔티티·mitmproxy 미설치 400 (ImportFileError),
         알 수 없는 세션 404 (SessionNotFound). imports.json 에 같은 sha256 으로 가져오기를 마친 기록이 있으면(경로 무관) force 가 아닌 한
-        건너뛰고 notes 로 알린다 (같은 내보내기를 두 번 가져와 count 가 배가되는 것을 막는다, D9).
+        건너뛰고 notes 로 알린다 (같은 내보내기를 두 번 가져와 count 가 배가되는 것을 막는다, D9). session 을 지정했으면 건너뛰지 않고 다시 읽어
+        세션 없는 기록만 그 세션에 넣는다 (report.assigned, 건수는 다시 세지 않음).
         명시 kind 는 sha256 건너뜀보다 먼저 파일 판별 결과와 비교한다: 다른 형식으로 판별되면 400 `형식 불일치` (이미 가져온 파일에 잘못된
         --kind 를 주어도 조용한 0건 성공이 되지 않게, E2E-09). 판별 불가 파일은 명시 kind 를 그대로 쓴다."""
         p = Path(path).expanduser()
@@ -1207,20 +1278,44 @@ class FlowService:
             err = ImportFileError(IMPORT_MISSING.format(path=responses))
             err.status_code = 404
             raise err
-        if not force:
-            sha = await asyncio.to_thread(_file_sha256, p)
+        if force:
+            return await self._import_and_record(p, kind, session, responses, None)
+        sha = await asyncio.to_thread(_file_sha256, p)
+        async with self._import_locks.setdefault(sha, asyncio.Lock()):     # 같은 파일을 동시에 가져오면 뒤의 요청은 앞의 가져오기가 남긴 기록을 본다 (건수 배가 방지)
             previous = self._previous_import(sha)
-            if previous is not None:
+            if previous is not None and not session:
                 note = IMPORT_DUPLICATE_NOTE.format(file=Path(str(previous.get("file") or "")).name or "-", ts=str(previous.get("ts") or "-"))
+                if self.store.unsessioned_count():
+                    note += IMPORT_DUPLICATE_SESSION_HINT.format(session=_import_session_hint(self._ingest_context(live=False)))
                 self._log(f"트래픽 가져오기 건너뜀: {p.name} → {note}", "warn")
                 return ImportReport(kind=kind, file=str(p), file_sha256=sha, notes=[note])
+            return await self._import_and_record(p, kind, session, responses, previous)
+
+    async def _import_and_record(self, p: Path, kind: str, session: str | None, responses: str | os.PathLike[str] | None,
+                                 previous: dict[str, Any] | None) -> ImportReport:
+        """파일을 읽어 적재하고 imports.json 에 남긴다. previous 는 같은 내용을 이미 가져온 기록이며, 있으면 세션 없는 기록만 session 에 넣는다."""
         report, _state = await self._run_import(p, kind, session=str(session) if session else None,
-                                                responses=str(Path(responses).expanduser()) if responses else None)
+                                                responses=str(Path(responses).expanduser()) if responses else None,
+                                                fresh=None if previous is None else set())
+        if previous is not None:
+            report.notes.insert(0, IMPORT_ASSIGN_NOTE.format(file=Path(str(previous.get("file") or "")).name or "-", ts=str(previous.get("ts") or "-"),
+                                                             result=f"세션 없던 기록 {report.assigned}건을 {session} 에 넣음" if report.assigned
+                                                             else "세션에 새로 넣은 기록 없음"))
+        if report.kept:
+            report.notes.append(IMPORT_KEPT_NOTE.format(n=report.kept))
+        if report.assigned:                                    # 세션 구성이 바뀜 → 트리거 표와 무관하게 선언된 flow.* 점검 전부 재평가
+            self._queue_pairs([(item_id, name) for item_id, names in self._flow_specs().items() for name in sorted(names)])
+            self._publish_flows(force=True)
+        if previous is not None:
+            record = {k: v for k, v in previous.items() if k != "file"}
+            record.update(imported=int(record.get("imported") or 0) + report.imported, assigned=int(record.get("assigned") or 0) + report.assigned)
+            await asyncio.to_thread(self.store.set_import_record, str(previous["file"]), record)
+            return report
         sha = report.file_sha256
         try:
             st = p.stat()
             record = {"size": st.st_size, "mtime": st.st_mtime_ns, "sha256": sha, "kind": kind, "imported": report.imported,
-                      "merged": report.merged, "invalid": report.invalid, "ts": iso(self.clock.now())}
+                      "assigned": report.assigned, "merged": report.merged, "invalid": report.invalid, "ts": iso(self.clock.now())}
             if kind == "burp_log" and _state.get("offset") is not None:
                 record.update(offset=_state["offset"], request_index=_state.get("request_index", 0))
             await asyncio.to_thread(self.store.set_import_record, str(p.resolve()), record)
@@ -1240,7 +1335,7 @@ class FlowService:
 
     async def _run_import(self, path: Path, kind: str, *, session: str | None, responses: str | None, offset: int = 0,
                           start_index: int = 0, complete_only: bool = False, require_response: bool = False, ts_shift: float = 0.0,
-                          source_tool: str | None = None) -> tuple[ImportReport, dict[str, Any]]:
+                          source_tool: str | None = None, fresh: set[str] | None = None) -> tuple[ImportReport, dict[str, Any]]:
         loop = asyncio.get_running_loop()
         out_q: asyncio.Queue = asyncio.Queue()
         cancel = threading.Event()
@@ -1266,7 +1361,7 @@ class FlowService:
             while True:
                 tag, payload = await out_q.get()
                 if tag == "batch":
-                    self._append_flows(payload, report)
+                    self._append_flows(payload, report, fresh)
                 elif tag == "done":
                     return payload
                 else:
@@ -1280,7 +1375,7 @@ class FlowService:
             while not out_q.empty():
                 tag, payload = out_q.get_nowait()
                 if tag == "batch":
-                    self._append_flows(payload, report)
+                    self._append_flows(payload, report, fresh)
                 elif tag == "done":
                     result = payload
             report.notes.append(IMPORT_TIMEOUT_NOTE.format(s=int(self.import_timeout)))
@@ -1303,7 +1398,7 @@ class FlowService:
         for note in result.get("notes") or []:
             if note not in report.notes:
                 report.notes.append(note)
-        if report.invalid:
+        if report.invalid and fresh is None:
             self.store.note_invalid(report.invalid)
         self.store.note_import()
         elapsed = max(0.0, self.clock.monotonic() - started)
@@ -1312,7 +1407,8 @@ class FlowService:
             note = IMPORT_SLOW_NOTE.format(file=path.name, s=int(elapsed))
             report.notes.append(note)
             self._log(note, "warn")
-        self._log(IMPORT_LOG.format(file=path.name, imported=report.imported, merged=report.merged, invalid=report.invalid))
+        self._log(IMPORT_LOG.format(file=path.name, imported=report.imported, assigned=f"세션에 넣음 {report.assigned}, " if report.assigned else "",
+                                    merged=report.merged, invalid=report.invalid))
         return report, {"offset": result.get("offset"), "request_index": result.get("request_index")}
 
     def _import_worker(self, path: Path, kind: str, ctx: dict[str, Any], cancel: threading.Event, emit: Callable[[tuple[str, Any]], None],
@@ -1537,7 +1633,7 @@ class FlowService:
         if warning and (self._last_warning_log is None or now - self._last_warning_log >= WARN_INTERVAL_S):
             self._last_warning_log = now
             self._log(warning, "warn")
-        if self.store.flush_due() and not self._flushing:
+        if self.store.save_due() and not self._flushing:
             self._flushing = True
             self._spawn(self._flush_store())
         if self.config.watch_dir and self._watch_dirty and not self._watch_busy:
@@ -1553,9 +1649,15 @@ class FlowService:
 
     async def _flush_store(self) -> None:
         try:
-            await asyncio.to_thread(self.store.flush)
+            await asyncio.to_thread(self.store.save)
         except Exception as e:  # noqa: BLE001
-            self._log_once("flush", f"트래픽 기록 실패: {type(e).__name__}: {e} → 증적 디렉터리 쓰기 권한 확인", "warn")
+            if not self._flush_failing:
+                self._log(f"트래픽 기록 저장 실패 ({savefile.reason(e)}) → 파일을 연 프로그램 종료, 쓰기 권한·디스크 공간 확인 (저장될 때까지 다시 시도)", "warn")
+            self._flush_failing = True
+        else:
+            if self._flush_failing:
+                self._log("트래픽 기록 저장 재개 → 저장하지 못한 기록까지 저장")
+            self._flush_failing = False
         finally:
             self._flushing = False
 

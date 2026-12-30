@@ -1,0 +1,502 @@
+# 코드 품질(CODE) 항목의 취약점 설명. 키는 체크리스트 항목 ID, 기본 문장은 Android 또는 공통, ios 는 iOS 에서 바꿔 쓰는 값.
+
+CODE-01:
+  title_fail: 지원이 끝난 운영체제에서 제한 없이 실행됨
+  title_review: 오래된 운영체제의 안내나 제한 확인 필요
+  risk: 보안 수정이 끊긴 휴대폰에서 저장한 정보가 샐 수 있음
+  what: 보안 업데이트가 끝난 안드로이드 버전에서도 안내나 기능 제한 없이 동작하는 취약점
+  why: 앱 데이터의 분리, 키 보관, 암호화 통신은 운영체제가 맡아 처리함. 오래된 버전에는 고쳐지지 않은 약점이 남아 있어, 앱을 잘 만들어도 그 아래에서 보호가 무너질 수 있음.
+  attack:
+    - 사용자가 보안 업데이트가 끊긴 휴대폰에서 앱을 계속 사용
+    - 악성 앱이 공개된 운영체제 취약점으로 관리자 권한을 얻음
+    - 앱 폴더에 저장된 토큰과 개인정보를 읽음
+  impact: 오래된 휴대폰을 쓰는 사용자의 저장 정보 유출
+  fix:
+    - 사용자 비율을 확인하고 minSdk를 보안 업데이트가 나오는 버전으로 올림
+    - 바로 올리기 어려우면 낮은 버전에서 안내를 띄우고 결제 같은 민감한 기능 제한
+  retest: 기준보다 낮은 버전의 가상 기기에 설치해 설치가 거부되거나 안내와 기능 제한이 나오는지 확인
+  basis: 오래된 휴대폰에 한정되고 운영체제의 다른 취약점까지 있어야 하므로 낮음
+  ease: 3
+  cwe: []
+  code:
+    android:
+      lang: java
+      bad: |-
+        super.onCreate(savedInstanceState);
+        setContentView(R.layout.activity_main);
+      good: |-
+        super.onCreate(savedInstanceState);
+        setContentView(R.layout.activity_main);
+        // MIN_SAFE_SDK는 보안 업데이트가 나오는 가장 낮은 버전, 해마다 조정
+        if (Build.VERSION.SDK_INT < MIN_SAFE_SDK) {
+            showOldOsNotice();
+            disableSensitiveFeatures();
+        }
+    ios:
+      lang: swift
+      bad: |-
+        showMainScreen()
+      good: |-
+        // minimumSafeVersion은 보안 업데이트가 나오는 가장 낮은 버전, 해마다 조정
+        if ProcessInfo.processInfo.isOperatingSystemAtLeast(minimumSafeVersion) {
+            showMainScreen()
+        } else {
+            showOldOSNotice()
+        }
+  ios:
+    what: 보안 업데이트가 끝난 iOS 버전에서도 안내나 기능 제한 없이 동작하는 취약점
+    attack:
+      - 사용자가 보안 업데이트가 끊긴 iPhone에서 앱을 계속 사용
+      - 휴대폰을 손에 넣은 사람이 공개된 운영체제 취약점으로 탈옥
+      - 앱 폴더와 Keychain에 저장된 정보를 읽음
+    fix:
+      - 사용자 비율을 확인하고 최소 지원 버전(MinimumOSVersion)을 보안 업데이트가 나오는 버전으로 올림
+      - 바로 올리기 어려우면 낮은 버전에서 안내를 띄우고 결제 같은 민감한 기능 제한
+    retest: 기준보다 낮은 iOS가 설치된 기기에서 설치가 거부되거나 안내와 기능 제한이 나오는지 확인
+
+CODE-02:
+  title_fail: 최신 안드로이드 보안 기준을 적용받지 않음
+  title_review: 앱이 대상으로 하는 안드로이드 버전 확인 필요
+  risk: 새 휴대폰에서도 예전의 느슨한 규칙으로 동작할 수 있음
+  what: 앱이 대상으로 선언한 안드로이드 버전(targetSdk)이 점검 기준보다 낮아 새 보안 규칙이 빠지는 취약점
+  why: 안드로이드는 앱이 선언한 targetSdk에 맞춰 동작을 바꿈. 값이 낮은 앱에는 호환을 위해 예전 규칙을 유지함. 그래서 새 휴대폰에서도 저장소 분리, exported 명시, 실행 중 불러오는 코드의 제한 같은 보호가 빠질 수 있음.
+  attack:
+    - 공격자가 APK에서 targetSdk 값을 읽어 적용되지 않는 보호를 파악
+    - 백업 추출, 외부 저장소 읽기, 다른 앱의 호출 가운데 예전 규칙에서 통하는 방법을 선택
+    - 최신 휴대폰에서도 그 방법으로 앱 데이터에 접근
+  impact: 다른 취약점의 성공 가능성이 커지고, Google Play에 업데이트를 올리지 못할 수 있음
+  fix:
+    - compileSdk와 targetSdk를 Google Play 요건 이상으로 올림. 2026년 8월 31일부터 새 앱과 업데이트의 기준은 API 36.
+    - 차이가 크면 한 단계씩 올리며 버전마다 바뀐 동작을 시험
+    - exported 명시, PendingIntent의 FLAG_IMMUTABLE, 저장소 접근 방식의 변경 반영
+  retest: aapt2 dump badging 결과의 targetSdkVersion이 기준 이상인지 확인하고, 최신 안드로이드에서 주요 기능 시험
+  basis: 단독으로 정보가 새지는 않지만 다른 취약점의 영향을 키우므로 중간
+  ease: 3
+  cwe: []
+
+CODE-03:
+  title_fail: 오래된 iOS SDK로 빌드됨
+  title_review: 빌드에 쓴 iOS SDK 버전 확인 필요
+  risk: 새 iOS에서도 예전 보안 동작이 유지될 수 있음
+  what: 앱을 만든 iOS SDK와 Xcode가 오래되어 새로 강화된 보안 동작을 적용받지 못하는 취약점
+  why: iOS는 앱이 어떤 SDK로 빌드됐는지 보고 일부 기능을 예전 방식으로 유지함. 오래된 Xcode로 만들면 새로 바뀐 안전한 기본값과 컴파일러 검사도 빠짐.
+  attack:
+    - 공격자가 Info.plist에서 빌드에 쓴 SDK 버전을 확인
+    - 그 버전에서 유지되는 예전 동작과 지원이 끝난 API를 찾음
+    - 통신이나 웹 화면의 다른 약점과 묶어 정보를 빼냄
+  impact: 다른 취약점의 성공 가능성이 커지고, App Store에 업데이트를 올리지 못할 수 있음
+  fix:
+    - 최신 정식 Xcode로 다시 빌드하고 App Store 제출 요건의 최소 SDK 충족
+    - 빌드 서버의 Xcode 버전을 기록해 두고 해마다 요건에 맞춰 갱신
+    - 새 SDK가 알려 주는 지원 종료 경고를 함께 정리
+  retest: 새 IPA의 Info.plist에서 DTSDKName과 DTXcode 값이 제출 요건 이상인지 확인
+  basis: 중간. 그 자체로 뚫리지는 않지만 다른 취약점을 막아 주는 장치가 줄어듦.
+  ease: 3
+  cwe: []
+
+CODE-04:
+  title_fail: 문제가 있는 옛 버전의 사용을 막지 않음
+  title_review: 옛 버전 앱의 사용을 막는지 확인 필요
+  risk: 취약점을 고쳐 배포해도 위험한 옛 버전이 계속 쓰일 수 있음
+  what: 심각한 문제가 발견된 옛 버전을 서버나 앱이 막지 못해 계속 쓰이는 취약점
+  why: 앱을 고쳐 배포해도 사용자가 업데이트하지 않으면 효과가 없음. 안내만 하고 건너뛸 수 있게 두거나 앱에서만 검사하면, 응답을 바꾸는 방법으로 검사를 피할 수 있음.
+  attack:
+    - 공격자가 이미 고쳐진 취약점이 남아 있는 옛 버전을 확보
+    - 옛 버전을 그대로 쓰는 사용자를 찾거나 옛 버전 설치를 유도
+    - 알려진 취약점을 그대로 사용해 정보를 빼냄
+  impact: 이미 고친 취약점의 피해가 옛 버전 사용자에게 계속됨
+  fix:
+    - 서버가 요청의 앱 버전을 확인해 최소 버전보다 낮으면 처리를 거부
+    - 앱은 AppUpdateManager의 AppUpdateType.IMMEDIATE로 업데이트를 요구하고, 사용자가 취소하면 진행을 멈춤
+  retest: 요청의 버전 값을 최소 버전보다 낮게 바꿔 보내 서버가 거부하는지 확인. 옛 버전 앱을 실행해 업데이트 화면을 건너뛸 수 없는지도 확인.
+  basis: 중간. 옛 버전에 다른 취약점이 남아 있어야 피해가 생김.
+  ease: 2
+  cwe: []
+  code:
+    android:
+      lang: java
+      bad: |-
+        // 버전을 확인하지 않고 바로 시작
+        startMain();
+      good: |-
+        AppUpdateManager manager = AppUpdateManagerFactory.create(this);
+        // 사용자가 취소하면 updateLauncher의 결과 처리에서 앱을 종료
+        manager.getAppUpdateInfo().addOnSuccessListener(info -> {
+            if (info.updateAvailability() == UpdateAvailability.UPDATE_AVAILABLE
+                    && info.isUpdateTypeAllowed(AppUpdateType.IMMEDIATE)) {
+                manager.startUpdateFlowForResult(info, updateLauncher,
+                        AppUpdateOptions.newBuilder(AppUpdateType.IMMEDIATE).build());
+            } else {
+                startMain();
+            }
+        }).addOnFailureListener(error -> startMain());
+        // Google Play에 연결되지 않아도 서버의 최소 버전 검사는 그대로 적용
+    ios:
+      lang: swift
+      bad: |-
+        // 버전을 확인하지 않고 바로 시작
+        showMainScreen()
+      good: |-
+        // minimumVersion은 서버가 알려 준 최소 버전
+        let info = Bundle.main.infoDictionary
+        let current = info?["CFBundleShortVersionString"] as? String ?? "0"
+        if current.compare(minimumVersion, options: .numeric) == .orderedAscending {
+            showUpdateScreen()
+        } else {
+            showMainScreen()
+        }
+  ios:
+    fix:
+      - 서버가 요청의 앱 버전을 확인해 최소 버전보다 낮으면 처리를 거부
+      - 앱은 시작할 때 최소 버전을 받아 CFBundleShortVersionString과 비교하고, 낮으면 업데이트 화면에서 멈춘 뒤 App Store로 안내
+
+CODE-05:
+  title_fail: 취약하거나 지원이 끝난 라이브러리를 사용함
+  title_review: 외부 라이브러리의 취약점 여부 확인 필요
+  risk: 이미 공개된 공격 방법이 앱에도 그대로 통할 수 있음
+  what: 앱에 넣은 외부 라이브러리나 SDK에 이미 공개된 취약점이 있거나 보안 수정이 더 나오지 않는 문제
+  why: 라이브러리는 앱과 한 몸으로 실행되므로 라이브러리의 취약점이 곧 앱의 취약점이 됨. 버전별 문제와 공격 방법은 누구나 볼 수 있는 목록에 올라와 있어 공격자가 새로 연구할 필요도 없음.
+  attack:
+    - 앱 파일을 풀어 라이브러리 이름과 버전을 확인
+    - 공개된 취약점 목록에서 그 버전의 문제를 검색
+    - 앱이 문제의 기능을 쓰는 지점에 공격 데이터를 보내 정보를 빼내거나 앱을 멈추게 함
+  impact: 라이브러리의 문제에 따라 정보 유출, 통신 감청, 앱 중단 발생
+  fix:
+    - 조회 결과에 나온 라이브러리를 문제가 고쳐진 버전으로 올림
+    - 더 관리되지 않는 라이브러리는 관리되는 대체품으로 교체
+    - 바로 올릴 수 없으면 앱이 문제의 기능을 쓰는지 확인하고 그 기능을 끔
+    - 빌드할 때마다 osv-scanner 같은 도구로 의존성 목록을 자동 대조
+  retest: 새 빌드로 OSV 조회를 다시 실행해 모든 라이브러리의 결과가 나오고 남은 취약점이 없는지 확인
+  basis: 공격 방법이 이미 알려져 있고 문제의 코드가 앱의 권한으로 실행되므로 높음
+  ease: 2
+  cwe: [CWE-1395]
+
+CODE-06:
+  title_fail: 실행 파일의 메모리 보호 기능이 빠져 있음
+  title_review: 네이티브 코드의 보호 기능 적용 확인 필요
+  risk: 메모리 오류 하나가 앱 전체의 장악으로 이어지기 쉬움
+  what: C, C++ 코드를 라이브러리(.so)로 빌드할 때 넣는 메모리 보호 기능이 빠진 취약점
+  why: C, C++ 코드는 메모리를 잘못 다루면 공격자가 실행 순서를 바꿀 수 있음. 스택 카나리는 메모리가 덮어써진 것을 알아채고, 주소 무작위 배치는 공격자가 노릴 위치를 감춤. NX와 RELRO는 데이터 영역의 실행과 함수 주소표의 변조를 막음.
+  attack:
+    - 라이브러리를 분석해 길이를 검사하지 않는 코드를 찾음
+    - 조작한 파일이나 통신 내용을 보내 메모리를 덮어씀
+    - 막는 장치가 없어 공격자의 코드가 앱 권한으로 실행됨
+  impact: 앱 권한으로 임의의 코드가 실행되거나 앱이 강제 종료됨
+  fix:
+    - 최신 NDK로 다시 빌드하고 -fstack-protector-strong, -D_FORTIFY_SOURCE=2, -Wl,-z,relro,-z,now 적용
+    - 빌드 설정에서 -fno-stack-protector, -z execstack처럼 보호를 끄는 옵션 삭제
+    - 외부에서 받은 .so는 보호 기능을 넣어 빌드한 파일을 제공사에 요청
+  retest: 새 APK로 네이티브 라이브러리 점검을 다시 실행해 모든 .so에 PIC, 스택 카나리, RELRO, NX가 표시되는지 확인
+  basis: 네이티브 코드에 메모리 오류가 따로 있어야 피해가 생기므로 중간
+  ease: 3
+  cwe: [CWE-693]
+  ios:
+    title_review: 실행 파일의 보호 기능 적용 확인 필요
+    what: 실행 파일이 주소 무작위 배치(PIE)나 스택 카나리 같은 메모리 보호 기능 없이 빌드된 취약점
+    why: C와 Objective-C 코드는 메모리를 잘못 다루면 공격자가 실행 순서를 바꿀 수 있음. 스택 카나리는 메모리가 덮어써진 것을 알아채고, PIE는 공격자가 노릴 위치를 감춤. ARC는 이미 해제한 메모리를 다시 쓰는 실수를 줄임.
+    attack:
+      - 실행 파일을 분석해 길이를 검사하지 않는 코드를 찾음
+      - 조작한 파일이나 통신 내용을 보내 메모리를 덮어씀
+      - 막는 장치가 없어 공격자의 코드가 앱 권한으로 실행됨
+    fix:
+      - Xcode의 Generate Position-Dependent Executable을 No로 두어 PIE 적용
+      - Other C Flags에 -fstack-protector-strong을 넣고, 보호를 끄는 옵션 삭제
+      - Objective-C Automatic Reference Counting을 Yes로 설정
+      - 외부에서 받은 프레임워크는 보호 기능을 넣어 빌드한 파일을 제공사에 요청
+    retest: 새 IPA로 다시 점검해 PIE, 스택 카나리, ARC가 모두 적용으로 나오는지 확인. 맥에서는 otool -hv로 PIE를, otool -Iv로 stack_chk_fail과 objc_release를 볼 수 있음. Swift만 쓴 실행 파일이나 스택에 배열을 두지 않는 작은 실행 파일은 카나리가 없어도 정상일 수 있음.
+
+CODE-07:
+  title_fail: 지원이 끝난 보안 관련 API를 사용함
+  title_review: 지원이 끝난 API의 사용 여부 확인 필요
+  risk: 더 고쳐지지 않는 옛 기능의 약점이 앱에 남을 수 있음
+  what: 인증서 확인, 생체 인증, 키 보관, 파일 공유 같은 보안 기능을 지원이 끝난 API로 처리하는 취약점
+  why: 지원이 끝난 API에는 더 안전한 대체 기능이 이미 나와 있음. 옛 API는 안전하지 않은 기본 동작을 그대로 유지하고, 새로 발견된 문제가 고쳐진다는 보장도 없음.
+  attack:
+    - 앱 코드에서 지원이 끝난 API를 쓰는 위치 확인
+    - 그 API에 알려진 약점과 동작하는 운영체제 버전을 조사
+    - 옛 버전 휴대폰에서 그 약점으로 검사를 피하거나 파일을 읽음
+  impact: 일부 운영체제 버전에서 인증서 확인이나 파일 보호가 제 역할을 못 함
+  fix:
+    - FingerprintManager는 BiometricPrompt로, KeyPairGeneratorSpec은 KeyGenParameterSpec으로 교체
+    - MODE_WORLD_READABLE은 MODE_PRIVATE으로 바꾸고, 파일을 건네야 하면 FileProvider 사용
+    - 쓰지 않는 옛 코드는 지우고, 빌드에 -Xlint:deprecation을 켜 지원 종료 경고를 확인
+  retest: 새 빌드로 점검을 다시 실행해 해당 API가 나오지 않고, 빌드 경고 목록에서도 사라졌는지 확인
+  basis: 사용만으로 바로 피해가 생기지는 않고 대체 기능으로 옮길 수 있으므로 낮음
+  ease: 3
+  cwe: [CWE-477]
+  code:
+    android:
+      lang: java
+      bad: |-
+        PackageInfo info = getPackageManager()
+                .getPackageInfo(packageName, PackageManager.GET_SIGNATURES);
+        Signature[] signers = info.signatures;
+      good: |-
+        // 안드로이드 9 이상
+        PackageInfo info = getPackageManager()
+                .getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES);
+        Signature[] signers = info.signingInfo.getApkContentsSigners();
+    ios:
+      lang: swift
+      bad: |-
+        var result = SecTrustResultType.invalid
+        SecTrustEvaluate(trust, &result)
+        let trusted = result == .proceed || result == .unspecified
+      good: |-
+        var error: CFError?
+        let trusted = SecTrustEvaluateWithError(trust, &error)
+  ios:
+    what: 인증서 확인, 웹 화면, 키 보관, 객체 복원 같은 보안 관련 기능을 지원이 끝난 API로 처리하는 취약점
+    impact: 일부 iOS 버전에서 인증서 확인이나 저장한 값의 보호가 제 역할을 못 함
+    attack:
+      - 앱 코드에서 지원이 끝난 API를 쓰는 위치 확인
+      - 그 API에 알려진 약점을 조사
+      - 웹 화면, 통신, 저장된 값 가운데 약한 곳으로 정보를 빼냄
+    fix:
+      - UIWebView는 WKWebView로, NSURLConnection은 URLSession으로 교체
+      - SecTrustEvaluate는 SecTrustEvaluateWithError로, unarchiveObject(with:)는 unarchivedObject(ofClass:from:)로 교체
+      - kSecAttrAccessibleAlways는 kSecAttrAccessibleWhenUnlockedThisDeviceOnly로 교체
+      - 쓰지 않는 옛 코드는 지우고 Xcode의 지원 종료 경고를 빌드 때 확인
+
+CODE-08:
+  title_fail: 보안 기능에 검증되지 않은 방식을 사용함
+  title_review: 암호화나 난수를 직접 만들었는지 확인 필요
+  risk: 암호화한 값이 풀리거나 인증번호가 예측될 수 있음
+  what: 암호화, 난수, 통신 보안을 검증된 표준 기능이 아닌 직접 만든 코드나 일반 난수 함수로 처리하는 취약점
+  why: 표준 암호 기능은 여러 전문가가 오래 검토하고 고쳐 온 것임. XOR로 섞거나 글자를 바꾸는 방식은 코드를 읽으면 되돌릴 수 있음. java.util.Random 같은 일반 난수는 나온 값 몇 개로 다음 값을 계산할 수 있어 비밀 값에 맞지 않음.
+  attack:
+    - 앱을 디컴파일해 암호화나 난수를 만드는 코드를 찾음
+    - 코드에 적힌 계산을 거꾸로 하거나 다음 난수를 계산
+    - 저장된 비밀 값을 풀거나 토큰과 인증번호를 맞혀 계정에 접속
+  impact: 암호화했다고 믿은 비밀번호와 토큰이 원래 값으로 드러남
+  fix:
+    - 암호화는 Android Keystore에 만든 키와 AES-GCM 사용
+    - 토큰, 키, 인증번호에 쓰는 난수는 SecureRandom으로 생성
+    - 인증서 확인과 TLS 처리는 직접 만들지 않고 플랫폼이나 OkHttp의 기본 기능 사용
+  retest: 같은 값을 두 번 암호화해 결과가 서로 다른지 확인. 후킹 기록에 표준 암호 API 호출이 나오는지도 확인.
+  basis: 앱 코드를 분석해 계산 방식을 알아내는 과정이 먼저 필요하므로 중간
+  ease: 2
+  cwe: [CWE-327, CWE-338]
+  code:
+    android:
+      lang: java
+      bad: |-
+        for (int i = 0; i < data.length; i++) {
+            data[i] ^= key[i % key.length];
+        }
+      good: |-
+        // keystoreKey는 Android Keystore에서 만든 AES 키
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, keystoreKey);
+        byte[] iv = cipher.getIV();   // 복호화할 때 필요하므로 함께 저장
+        byte[] encrypted = cipher.doFinal(data);
+    ios:
+      lang: swift
+      bad: |-
+        var bytes = [UInt8](data)
+        for i in bytes.indices {
+            bytes[i] ^= key[i % key.count]
+        }
+      good: |-
+        // import CryptoKit, symmetricKey는 Keychain에 보관한 SymmetricKey
+        let box = try AES.GCM.seal(data, using: symmetricKey)
+        let encrypted = box.combined
+  ios:
+    why: 표준 암호 기능은 여러 전문가가 오래 검토하고 고쳐 온 것임. XOR로 섞거나 글자를 바꾸는 방식은 코드를 읽으면 되돌릴 수 있음. rand나 random 같은 일반 난수는 시작값을 알면 같은 순서로 다시 만들 수 있어 비밀 값에 맞지 않음.
+    attack:
+      - 실행 파일을 분석해 암호화나 난수를 만드는 코드를 찾음
+      - 코드에 적힌 계산을 거꾸로 하거나 다음 난수를 계산
+      - 저장된 비밀 값을 풀거나 토큰과 인증번호를 맞혀 계정에 접속
+    fix:
+      - 암호화는 CryptoKit의 AES.GCM을 쓰고 키는 Keychain에 보관
+      - 토큰, 키, 인증번호에 쓰는 난수는 SecRandomCopyBytes로 생성
+      - 인증서 확인과 TLS 처리는 직접 만들지 않고 URLSession의 기본 기능 사용
+
+CODE-09:
+  title_fail: 출처를 믿을 수 없는 코드가 앱에 들어 있음
+  title_review: 설명되지 않는 코드나 접속이 있는지 확인 필요
+  risk: 정상 앱처럼 보이면서 사용자 정보를 몰래 보낼 수 있음
+  what: 서비스와 관계없는 동작을 하는 코드가 앱에 섞이거나, 라이브러리를 믿기 어려운 곳에서 받아 온 취약점
+  why: 앱에 든 코드는 누가 만들었든 앱과 같은 권한으로 실행됨. 라이브러리 배포처, 빌드 서버, 개발자 계정 가운데 한 곳만 침해당해도 변조된 코드가 정식 업데이트로 사용자에게 전달됨.
+  attack:
+    - 공격자가 라이브러리 배포처나 빌드 서버에 침입해 코드를 삽입
+    - 개발사가 모르는 상태로 정식 업데이트를 배포
+    - 삽입된 코드가 사용자의 입력과 저장된 정보를 외부 서버로 전송
+  impact: 모든 사용자의 정보가 정상 앱을 통해 유출
+  fix:
+    - 용도를 설명할 수 없는 SDK와 접속 주소를 찾아 개발팀에 확인하고, 답이 없으면 제거
+    - 라이브러리는 공식 저장소에서만 받고, Gradle 의존성 검증 파일(verification-metadata.xml)로 해시 고정
+    - 빌드 서버의 접근 권한과 서명 키의 보관 방식 점검
+  retest: 접속 호스트와 SDK 목록을 다시 뽑아 모든 항목의 용도와 출처가 설명되는지 확인. 배포 파일의 서명 인증서가 회사 것과 같은지도 확인.
+  basis: 높음. 한 번 섞이면 업데이트를 받은 모든 사용자에게 한꺼번에 영향을 줌.
+  ease: 3
+  cwe: [CWE-506]
+  ios:
+    fix:
+      - 용도를 설명할 수 없는 SDK와 접속 주소를 찾아 개발팀에 확인하고, 답이 없으면 제거
+      - 외부 패키지는 공식 저장소에서만 받고 Podfile.lock이나 Package.resolved로 버전 고정
+      - XCFramework는 서명한 개발사를 확인하고, 빌드 서버와 배포 인증서의 접근 권한 점검
+
+CODE-10:
+  title_fail: 검증하지 않은 코드를 실행 중에 불러옴
+  title_review: 실행 중 불러오는 코드의 검증 확인 필요
+  risk: 바꿔치기한 코드가 앱의 권한으로 실행될 수 있음
+  what: 서버나 저장소에서 가져온 코드 파일을 만든 곳과 변조 여부의 확인 없이 실행하는 취약점
+  why: APK는 설치할 때 운영체제가 서명을 확인하지만, 실행 중에 따로 받은 dex, .so, 스크립트는 앱이 직접 확인해야 함. 내려받는 통신이나 저장 위치에 다른 사람이 손댈 수 있으면 그 사람의 코드가 우리 앱으로 실행됨.
+  attack:
+    - 앱이 코드 파일을 받는 주소나 저장하는 폴더를 확인
+    - 통신을 변조하거나 외부 저장소의 파일을 악성 코드로 교체
+    - 앱이 그 파일을 불러와 공격자의 코드를 실행하고 저장된 정보를 넘겨줌
+  impact: 앱이 가진 모든 권한과 데이터가 공격자에게 넘어감
+  fix:
+    - 코드는 APK에 모두 넣고, 나눠 배포해야 하면 Google Play의 동적 기능 모듈 사용
+    - 꼭 받아야 하면 https로 내려받아 앱 내부 저장소에 두고, 앱에 넣어 둔 공개 키로 서명을 확인한 뒤 실행
+    - 파일로 불러올 때는 내용을 쓰기 전에 읽기 전용으로 바꿈. targetSdk 34 이상이면 필수.
+  retest: 내려받는 코드 파일의 내용을 한 글자 바꿔 전달하고 앱이 실행을 거부하는지 확인
+  basis: 높음. 성공하면 공격자가 앱의 권한으로 원하는 코드를 실행함.
+  ease: 2
+  cwe: [CWE-494]
+  code:
+    android:
+      lang: java
+      bad: |-
+        File file = new File(getExternalFilesDir(null), "plugin.dex");
+        ClassLoader loader = new DexClassLoader(file.getPath(), null, null, getClassLoader());
+      good: |-
+        // publisherKey는 앱에 넣어 둔 공개 키, signature는 코드와 함께 받은 서명
+        // InMemoryDexClassLoader는 안드로이드 8 이상, 파일을 남기지 않고 바로 불러옴
+        byte[] dex = Files.readAllBytes(downloadedFile.toPath());
+        Signature verifier = Signature.getInstance("SHA256withECDSA");
+        verifier.initVerify(publisherKey);
+        verifier.update(dex);
+        if (!verifier.verify(signature)) {
+            throw new SecurityException("서명이 맞지 않는 코드");
+        }
+        ClassLoader loader = new InMemoryDexClassLoader(ByteBuffer.wrap(dex), getClassLoader());
+    ios:
+      lang: swift
+      bad: |-
+        let script = try String(contentsOf: downloadedFile, encoding: .utf8)
+        context.evaluateScript(script)
+      good: |-
+        // publisherKey는 앱에 넣어 둔 Curve25519.Signing.PublicKey
+        let data = try Data(contentsOf: downloadedFile)
+        guard publisherKey.isValidSignature(signature, for: data),
+              let script = String(data: data, encoding: .utf8)
+        else { return }
+        context.evaluateScript(script)
+  ios:
+    what: 서버에서 받은 스크립트나 코드 번들을 만든 곳과 변조 여부의 확인 없이 실행하는 취약점
+    why: 앱 본체는 iOS가 서명을 확인하고 서명 없는 네이티브 코드의 실행도 막음. 그러나 JavaScript 번들처럼 앱이 해석해 실행하는 코드는 이 확인을 받지 않음. 내려받는 통신이나 저장된 파일이 바뀌면 바뀐 내용대로 앱이 움직임.
+    attack:
+      - 앱이 코드 번들을 받는 주소나 저장하는 폴더를 확인
+      - 통신을 변조하거나 배포 서버의 번들을 악성 코드로 교체
+      - 앱이 그 번들을 실행해 화면의 입력과 저장된 정보를 외부로 전송
+    fix:
+      - 코드는 앱 번들에 모두 넣고, 바뀐 내용은 App Store 업데이트로 배포
+      - 꼭 받아야 하면 https로 내려받고, 앱에 넣어 둔 공개 키로 서명을 확인한 뒤 실행
+      - 받은 파일은 파일 앱에 공개될 수 있는 Documents 대신 Application Support에 보관
+
+CODE-11:
+  title_fail: 입력값이 데이터베이스 명령에 그대로 섞임
+  title_review: DB 명령에 입력값이 섞이는지 확인 필요
+  risk: 조작한 입력으로 저장된 정보를 꺼내거나 바꿀 수 있음
+  what: 입력값을 SQL 문장에 그대로 이어 붙여 앱의 데이터베이스를 조회하거나 고치는 취약점(SQL 인젝션)
+  why: 데이터베이스는 이어 붙인 문장에서 어디까지가 명령이고 어디부터가 값인지 구분하지 못함. 값 안에 따옴표나 OR 조건을 넣으면 뒤의 내용이 명령으로 해석되어 조건이 바뀌거나 다른 테이블이 조회됨.
+  attack:
+    - 입력 칸, 링크, 다른 앱에 열린 ContentProvider 가운데 SQL에 닿는 지점을 찾음
+    - 그 지점에 ' OR '1'='1 처럼 조건을 무력화하는 값을 전달
+    - 원래 볼 수 없던 행과 테이블의 내용이 결과로 나옴
+  impact: 앱 데이터베이스에 저장된 회원 정보와 대화, 거래 기록의 유출이나 변조
+  fix:
+    - 값이 들어갈 자리는 ?로 두고 selectionArgs로 전달
+    - Room에서는 @Query의 :이름 매개변수를 사용하고, 문자열로 만든 문장을 @RawQuery에 넘기지 않음
+    - ContentProvider는 SQLiteQueryBuilder의 setStrict(true)와 setProjectionMap으로 허용한 열만 조회
+    - 테이블 이름과 정렬 기준은 ?로 넘길 수 없으므로 허용 목록에서 고름
+  retest: 입력 칸에 ' OR '1'='1 을 넣어 결과가 늘어나지 않는지 확인. ContentProvider는 adb shell content query의 --where에 같은 조건을 넣어 다른 행이 나오지 않는지 확인.
+  basis: 입력 한 줄로 데이터베이스 전체가 대상이 될 수 있고 특별한 도구도 필요 없으므로 높음
+  ease: 2
+  cwe: [CWE-89]
+  code:
+    android:
+      lang: java
+      bad: |-
+        Cursor cursor = db.rawQuery(
+                "SELECT id, name FROM members WHERE name = '" + name + "'", null);
+      good: |-
+        Cursor cursor = db.rawQuery(
+                "SELECT id, name FROM members WHERE name = ?", new String[]{name});
+    ios:
+      lang: swift
+      bad: |-
+        let rows = try db.executeQuery(
+            "SELECT id, name FROM members WHERE name = '\(name)'", values: nil)
+      good: |-
+        let rows = try db.executeQuery(
+            "SELECT id, name FROM members WHERE name = ?", values: [name])
+  ios:
+    what: 입력값을 SQL 문장이나 검색 조건(NSPredicate, Realm 필터)에 그대로 이어 붙여 앱의 데이터베이스를 조회하거나 고치는 취약점
+    attack:
+      - 입력 칸, URL 스킴, 서버 응답 가운데 데이터베이스 조회에 닿는 지점을 찾음
+      - 그 지점에 ' OR '1'='1 처럼 조건을 무력화하는 값을 전달
+      - 원래 볼 수 없던 행과 테이블의 내용이 결과로 나옴
+    fix:
+      - 값이 들어갈 자리는 ?로 두고 FMDB는 values, SQLite는 sqlite3_bind_text로 전달
+      - NSPredicate와 Realm 필터에는 문자열 보간 대신 %@ 자리와 인자 사용
+      - 테이블 이름과 정렬 기준은 ?로 넘길 수 없으므로 허용 목록에서 고름
+    retest: 입력 칸과 URL 매개변수에 ' OR '1'='1 을 넣어 결과가 늘어나거나 오류가 나지 않는지 확인
+
+CODE-12:
+  title_fail: 외부에서 받은 데이터를 검사하지 않고 사용함
+  title_review: 외부에서 받은 값의 검사 여부 확인 필요
+  risk: 조작한 파일이나 값으로 앱 내부 파일이 바뀌거나 샐 수 있음
+  what: 다른 앱, 링크, 서버, 파일에서 받은 값을 검사 없이 파일 경로, 객체 복원, XML 해석, 시스템 명령에 쓰는 취약점
+  why: 형식과 범위를 확인하지 않으면 값을 보낸 쪽이 앱의 동작을 정하게 됨. 파일 이름에 ../ 가 들어 있으면 정해 둔 폴더 밖에 저장됨. 직렬화된 객체는 복원하는 도중에 예상하지 못한 코드가 실행될 수 있음.
+  attack:
+    - 악성 앱이 파일 선택 요청에 응답하며 이름에 ../ 가 든 파일을 넘김
+    - 앱이 그 이름을 그대로 붙여 저장 경로를 만듦
+    - 앱 내부의 설정이나 데이터베이스가 공격자의 파일로 덮어써짐
+  impact: 앱 내부 파일의 유출이나 변조, 앱 권한으로 임의의 코드 실행
+  fix:
+    - 저장할 파일 이름은 앱이 새로 만들고, 받은 이름을 써야 하면 getCanonicalPath()로 지정한 폴더 안인지 확인
+    - ObjectInputStream 대신 JSON을 쓰고, 읽은 값마다 자료형과 범위를 검사
+    - XML은 XmlPullParser로 읽고 DOCTYPE 처리를 켜지 않음
+    - 시스템 명령에는 외부에서 받은 값을 넣지 않음
+  retest: 파일 이름, 링크 값, Intent extra에 ../ 가 든 경로를 넣어 앱이 거부하고 지정한 폴더 밖에 파일이 생기지 않는지 확인
+  basis: 조작한 파일이나 값 하나로 앱 내부 파일을 바꾸거나 코드를 실행할 수 있으므로 높음
+  ease: 2
+  cwe: [CWE-20, CWE-22, CWE-78, CWE-502, CWE-611]
+  code:
+    android:
+      lang: java
+      bad: |-
+        // displayName은 다른 앱이 알려 준 파일 이름
+        File file = new File(getFilesDir(), displayName);
+      good: |-
+        File folder = new File(getFilesDir(), "imports").getCanonicalFile();
+        File file = new File(folder, displayName).getCanonicalFile();
+        if (!file.toPath().startsWith(folder.toPath())) {
+            throw new SecurityException("허용한 폴더 밖의 경로");
+        }
+    ios:
+      lang: swift
+      bad: |-
+        let profile = NSKeyedUnarchiver.unarchiveObject(with: data) as? UserProfile
+      good: |-
+        // UserProfile은 NSSecureCoding을 채택한 클래스
+        let profile = try NSKeyedUnarchiver.unarchivedObject(
+            ofClass: UserProfile.self, from: data)
+  ios:
+    cwe: [CWE-20, CWE-22, CWE-502, CWE-611]
+    what: 링크, 서버, 파일, 공유 확장에서 받은 값을 검사 없이 객체 복원, 파일 경로, XML 해석에 쓰는 취약점
+    why: 형식과 범위를 확인하지 않으면 값을 보낸 쪽이 앱의 동작을 정하게 됨. 압축 파일 안의 이름에 ../ 가 들어 있으면 정해 둔 폴더 밖에 풀릴 수 있음. 자료형을 정하지 않고 객체를 복원하면 앱이 예상하지 못한 클래스까지 만들어짐.
+    attack:
+      - 공격자가 조작한 압축 파일이나 링크를 사용자에게 전달
+      - 앱이 안에 든 파일 이름이나 객체를 확인 없이 처리
+      - 앱 내부의 설정이나 데이터베이스가 공격자의 내용으로 바뀜
+    fix:
+      - 객체 복원은 NSSecureCoding을 채택한 클래스만 unarchivedObject(ofClass:from:)로 처리
+      - 압축을 풀거나 파일을 저장하기 전에 resolvingSymlinksInPath()로 정리한 경로가 지정한 폴더 안인지 확인
+      - XMLParser의 shouldResolveExternalEntities는 기본값인 false로 유지
+      - 링크와 서버에서 받은 값은 자료형과 범위를 검사한 뒤 사용
+    retest: 이름에 ../ 가 든 압축 파일과 경로 값을 넣은 링크를 열어 앱이 거부하고 지정한 폴더 밖에 파일이 생기지 않는지 확인

@@ -58,7 +58,7 @@
       const imp = method.implementation;
       const key = imp.toString() + "|" + sel;
       if (attachedImps[key]) return true;
-      Interceptor.attach(imp, listener(cls + " " + sel, callbacks));
+      xr.attach(imp, listener(cls + " " + sel, callbacks));
       attachedImps[key] = true;
       hooked++;
       return true;
@@ -154,7 +154,7 @@
         handlerImps[imp.toString()] = true;
         const api = "-[" + cls + " " + sel + "]";
         try {
-          Interceptor.attach(imp, listener(api, {
+          xr.attach(imp, listener(api, {
             onEnter: function () { this.before = captureUi(); },
             onLeave: function () {
               const before = this.before;

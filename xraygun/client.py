@@ -7,6 +7,8 @@ flow_stats / flows_import / flow_session / pin_evidence. 서버의 4xx 거부는
 from __future__ import annotations
 
 import json
+import ssl
+from functools import lru_cache
 from typing import Any, AsyncIterator
 from urllib.parse import quote
 
@@ -18,6 +20,12 @@ from .engine import Engine, resolve_evidence_path
 EVIDENCE_NOT_FOUND = "증적 파일 없음 (evidence_dir 아래의 기존 파일만 제공)"
 HOOK_ACTIONS: tuple[str, ...] = ("attach", "detach", "restart", "import", "probe", "load", "unload", "post")
 HOOK_SCRIPT_ACTIONS: tuple[str, ...] = ("load", "unload", "post")
+
+
+@lru_cache(maxsize=1)
+def _tls() -> ssl.SSLContext:
+    """모든 클라이언트가 함께 쓰는 TLS 설정. 인증서 목록을 읽는 데 0.2초쯤 걸려 요청마다 새로 만들지 않는다."""
+    return httpx.create_ssl_context()
 
 
 class ServerError(RuntimeError):
@@ -70,7 +78,7 @@ class WsClient:
         self.base_url = base_url.rstrip("/")
         ws_base = self.base_url.replace("http://", "ws://").replace("https://", "wss://")
         self.ws_url = f"{ws_base}/ws"
-        self._http = httpx.AsyncClient(base_url=self.base_url, timeout=30)
+        self._http = httpx.AsyncClient(base_url=self.base_url, timeout=30, verify=_tls())
 
     @property
     def description(self) -> str:
@@ -109,9 +117,11 @@ class WsClient:
         r = await self._http.post("/api/run-all", params={"include_locked": str(include_locked).lower()})
         r.raise_for_status()
 
-    async def report(self) -> str:
-        r = await self._http.get("/api/report.md")
-        r.raise_for_status()
+    async def report(self, sections: str | None = None) -> str:
+        """Markdown 보고서 (GET /api/report.md). sections 는 넣을 절의 id 를 쉼표로 이은 글, None 이면 전체. 모르는 id 는 ServerError(400 문구)."""
+        r = await self._http.get("/api/report.md", params=None if sections is None else {"sections": sections})
+        if r.status_code >= 400:
+            raise ServerError(_detail(r), status_code=r.status_code)
         return r.text
 
     async def evidence(self, path: str) -> bytes:
@@ -225,11 +235,9 @@ class InProcessClient:
         """전체 자동 점검 요청. include_locked=True 이면 수동 판정 고정 항목도 잠금 해제 후 실행 (WsClient.run_all 과 동일)."""
         self.engine._spawn(self.engine.run_all(by="request", include_locked=include_locked))
 
-    async def report(self) -> str:
-        """Markdown 리포트 (서버 GET /api/report.md 와 동일: 트래픽 세션·호스트·가져오기 목록과 수동 지정 증적의 존재 여부를 보강해 렌더링)."""
-        from .report import enrich_snapshot, render_markdown
-        return render_markdown(enrich_snapshot(self.engine.snapshot(), traffic=getattr(self.engine, "traffic", None),
-                                               hooks=getattr(self.engine, "hooks", None)))
+    async def report(self, sections: str | None = None) -> str:
+        """Markdown 보고서 (서버 GET /api/report.md 와 같은 함수로 만든다). sections 는 WsClient.report 와 같다."""
+        return await self._acall(self._api().report_markdown, self.engine, sections)
 
     async def evidence(self, path: str) -> bytes:
         """증적 파일 내용 (evidence_dir 기준 상대 경로). 없거나 evidence_dir 밖이면 ServerError (서버의 404 와 동일)."""
@@ -309,4 +317,4 @@ class InProcessClient:
 
 
 def sync_client(base_url: str) -> httpx.Client:
-    return httpx.Client(base_url=base_url.rstrip("/"), timeout=30)
+    return httpx.Client(base_url=base_url.rstrip("/"), timeout=30, verify=_tls())

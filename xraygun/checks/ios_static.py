@@ -22,11 +22,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 import zipfile
 
-from .base import CheckContext, CheckResult, ensure_judgement, errored, failed, mask, passed, register, review, skipped
-from .secrets import redact_secrets
+from . import code_scope
+from .base import CheckContext, CheckResult, ensure_judgement, errored, failed, passed, register, review, searched, skipped, supported
 from .source_grep import ABSENT_STATUSES
 
 # --- 번들 해석 ----------------------------------------------------------------
@@ -72,12 +72,14 @@ class BundleInfo:
     mobileprovision: dict[str, Any] | None = None      # embedded.mobileprovision 내용
     privacy_manifest: dict[str, Any] | None = None     # PrivacyInfo.xcprivacy 내용
     frameworks: list[str] = field(default_factory=list)  # Frameworks/*.framework 디렉터리·*.dylib 경로
+    code_dylibs: list[str] = field(default_factory=list)  # 번들 루트의 *.dylib (Xcode 16 디버그 빌드의 <앱>.debug.dylib 등 앱 코드)
     info_plist_path: str | None = None
     mobileprovision_path: str | None = None
     privacy_manifest_path: str | None = None
     source: str = ""                                   # "app_dir" | "ipa"
     warnings: list[str] = field(default_factory=list)
     extensions: list[BundleInfo] = field(default_factory=list)   # PlugIns/*.appex 앱 확장 번들 (각각 BundleInfo)
+    broken_extensions: list[str] = field(default_factory=list)   # 해석하지 못해 extensions 에 없는 앱 확장 ("PlugIns/X.appex (사유)")
     label: str = ""                                    # 주 번들 기준 상대 라벨 (앱 확장: "PlugIns/X.appex", 주 번들: "")
 
     @property
@@ -324,7 +326,8 @@ def _locate_app(root: Path) -> Path:
 
 
 def _safe_extract(zf: zipfile.ZipFile, dest: Path) -> int:
-    """zip-slip 을 방지하며 추출. 압축 해제 총량·항목 수 한도를 넘으면 BundleError. 반환: 추출 파일 수."""
+    """zip-slip 을 방지하며 추출. 압축 해제 총량·항목 수 한도를 넘거나 iOS 가 쓰지 않는 압축 방식이면 BundleError. 반환: 추출 파일 수.
+    bzip2·LZMA 는 읽는 크기를 정해도 압축 블록 전체가 메모리에 풀려 총량 한도가 듣지 않는다. 일부만 추출한 번들은 미발견의 근거가 되므로 건너뛰지 않는다."""
     dest = dest.resolve()
     members = zf.infolist()
     if len(members) > _IPA_MAX_ENTRIES:
@@ -332,6 +335,9 @@ def _safe_extract(zf: zipfile.ZipFile, dest: Path) -> int:
     declared = sum(m.file_size for m in members)
     if declared > _IPA_MAX_BYTES:
         raise BundleError(f"IPA 크기 초과 (압축 해제 {declared >> 20} MB > 한도 {_IPA_MAX_BYTES >> 20} MB)", "error")
+    odd = next((m for m in members if m.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)), None)
+    if odd is not None:
+        raise BundleError(f"IPA 항목의 압축 방식 {odd.compress_type} 미지원 (무압축·Deflate 만 추출): {odd.filename[:120]}", "error")
     written = 0
     count = 0
     for member in members:
@@ -442,6 +448,7 @@ def load_bundle(app_dir: str | Path, extra: dict[str, Any] | None = None, source
             if (p.is_dir() and p.suffix == ".framework") or (p.is_file() and p.suffix == ".dylib"):
                 frameworks.append(str(p))
     extensions: list[BundleInfo] = []
+    broken: list[str] = []
     plugins_dir = app / "PlugIns"
     if not nested and plugins_dir.is_dir():
         for p in sorted(plugins_dir.iterdir()):
@@ -451,6 +458,7 @@ def load_bundle(app_dir: str | Path, extra: dict[str, Any] | None = None, source
                 ext = load_bundle(p, None, source, nested=True)
             except BundleError as e:
                 warnings.append(f"앱 확장 {p.name} 해석 실패: {e}")
+                broken.append(f"PlugIns/{p.name} ({e})")
                 continue
             ext.label = f"PlugIns/{p.name}"
             extensions.append(ext)
@@ -458,10 +466,11 @@ def load_bundle(app_dir: str | Path, extra: dict[str, Any] | None = None, source
         app_dir=str(app), info_plist=info, executable=executable,
         entitlements=entitlements, entitlements_source=ent_source,
         mobileprovision=profile, privacy_manifest=manifest, frameworks=frameworks,
+        code_dylibs=[str(p) for p in sorted(app.glob("*.dylib")) if p.is_file()],
         info_plist_path=str(info_path) if info_path.is_file() else None,
         mobileprovision_path=str(mp_path) if mp_path.is_file() else None,
         privacy_manifest_path=str(pm_path) if pm_path.is_file() else None,
-        source=source, warnings=warnings, extensions=extensions,
+        source=source, warnings=warnings, extensions=extensions, broken_extensions=broken,
     )
 
 
@@ -510,8 +519,11 @@ def _safe(fn: Callable[[CheckContext, dict], Any]) -> Callable[[CheckContext, di
     return wrapper
 
 
-def framework_binaries(bundle: BundleInfo) -> list[tuple[str, str]]:
-    """Frameworks/*.framework/<CFBundleExecutable> 와 *.dylib 의 (상대 경로 라벨, 절대 경로) 목록."""
+def framework_binaries(bundle: BundleInfo, missing: list[str] | None = None) -> list[tuple[str, str]]:
+    """Frameworks/*.framework/<CFBundleExecutable> 와 *.dylib 의 (상대 경로 라벨, 절대 경로) 목록.
+
+    missing 을 주면 실행파일이 없는 프레임워크 디렉터리의 절대 경로를 채운다.
+    """
     out: list[tuple[str, str]] = []
     for fw in bundle.frameworks:
         p = Path(fw)
@@ -528,6 +540,8 @@ def framework_binaries(bundle: BundleInfo) -> list[tuple[str, str]]:
         binary = p / name
         if binary.is_file():
             out.append((bundle.relpath(str(binary)), str(binary)))
+        elif missing is not None:
+            missing.append(str(p))
     return out
 
 
@@ -837,22 +851,32 @@ def extract_strings(data: Any, min_len: int = MIN_STRING_LEN) -> list[str]:
     return list(dict.fromkeys(iter_strings(data, min_len)))
 
 
+# PEM 개인키의 첫 줄: DER 의 SEQUENCE 로 시작하는 base64, OpenSSH 형식, 암호화된 키의 속성
+_KEY_BODY_RX = re.compile(r"[ \t]{0,40}(?:MI[IGH][A-Za-z0-9+/]{13}|M[A-H][A-Za-z0-9+/]CAQ|b3BlbnNzaC1rZXkt|Proc-Type:)")
+
+
 def _build_strings_text(path: str) -> str:
     """바이너리 파일의 고유 문자열을 개행으로 이은 텍스트.
 
-    파일은 mmap 으로 청크 단위 처리하고, 중복 제거는 청크 안에서는 dict, 청크 사이에서는 해시 집합으로 하여
-    문자열 객체 전체를 동시에 메모리에 두지 않는다 (결과 텍스트만 유지).
+    파일은 mmap 으로 청크 단위 처리하고, 중복 제거는 해시 집합으로 하여 문자열 객체 전체를 동시에 메모리에 두지 않는다
+    (결과 텍스트만 유지). PEM 머리글은 본문과 이어져 있어야 키로 확인되므로, 키 해석 코드의 같은 머리글이 앞에 있었어도 본문 앞에 다시 둔다.
     """
     parts: list[str] = []
     seen: set[int] = set()
+    header = ""                                       # 직전 문자열이 이미 나온 PEM 머리글이면 그 값
     with _mapped(path) as data:
         for chunk in _chunks(data):
             fresh: list[str] = []
-            for s in dict.fromkeys(_runs(chunk, MIN_STRING_LEN)):
+            for s in _runs(chunk, MIN_STRING_LEN):
                 h = hash(s)
-                if h not in seen:
-                    seen.add(h)
-                    fresh.append(s)
+                if h in seen:
+                    header = s if s.startswith("-----BEGIN ") else ""
+                    continue
+                seen.add(h)
+                if header and _KEY_BODY_RX.match(s):
+                    fresh.append(header)
+                header = ""
+                fresh.append(s)
             if fresh:
                 parts.append("\n".join(fresh))
     return "\n".join(parts)
@@ -934,6 +958,33 @@ def grep_strings(text: str, compiled: list[tuple[re.Pattern, str]]) -> list[tupl
     return found
 
 
+def debug_dylibs(arches: Iterable[MachoArch]) -> list[str]:
+    """실행 파일이 링크하는 <이름>.debug.dylib 이름. Xcode 16 이후 디버그 빌드는 앱 코드를 여기에 두고 실행 파일은 껍데기로 남긴다."""
+    return sorted({d.rsplit("/", 1)[-1] for a in arches for d in a.dylibs if d.endswith(".debug.dylib")})
+
+
+def _debug_build_state(bundle: BundleInfo) -> tuple[list[str], list[str]]:
+    """디버그 빌드의 앱 코드 라이브러리: (있는 파일의 라벨, 읽을 수 없는 것과 이유). 앱 확장을 포함한다."""
+    present: list[str] = []
+    unread: list[str] = []
+    for part in [bundle, *bundle.extensions]:
+        names = {Path(p).name for p in part.code_dylibs}
+        for path in part.code_dylibs:
+            label = bundle.relpath(path)
+            if path.endswith(".debug.dylib"):
+                present.append(label)
+            try:
+                parse_macho_file(path)
+            except (MachoError, OSError) as e:
+                unread.append(f"{label} (Mach-O 해석 실패: {e})")
+        try:
+            linked = debug_dylibs(parse_macho_file(part.executable)) if part.executable else []
+        except (MachoError, OSError):
+            linked = []
+        unread += [f"{bundle.relpath(str(Path(part.app_dir) / name))} (파일 없음)" for name in linked if name not in names]
+    return present, unread
+
+
 def extension_binaries(bundle: BundleInfo) -> list[tuple[str, str]]:
     """PlugIns/*.appex 앱 확장의 실행파일과 확장 내부 Frameworks 바이너리의 (주 번들 기준 상대 경로 라벨, 절대 경로) 목록.
 
@@ -943,6 +994,7 @@ def extension_binaries(bundle: BundleInfo) -> list[tuple[str, str]]:
     for ext in bundle.extensions:
         if ext.executable:
             out.append((bundle.relpath(ext.executable), ext.executable))
+        out += [(bundle.relpath(path), path) for path in ext.code_dylibs]
         out += [(bundle.relpath(path), path) for _label, path in framework_binaries(ext)]
     return out
 
@@ -952,23 +1004,79 @@ def secondary_binaries(bundle: BundleInfo) -> list[tuple[str, str]]:
     return framework_binaries(bundle) + extension_binaries(bundle)
 
 
+def embedded_frameworks(bundle: BundleInfo) -> tuple[list[tuple[str, str]], list[str]]:
+    """앱과 앱 확장의 Frameworks 바이너리 (주 번들 기준 상대 경로 라벨, 절대 경로)와 실행파일이 없는 프레임워크의 라벨."""
+    missing: list[str] = []
+    found = [path for part in [bundle, *bundle.extensions] for _label, path in framework_binaries(part, missing)]
+    return [(bundle.relpath(p), p) for p in found], [bundle.relpath(p) for p in missing]
+
+
 def scan_targets(bundle: BundleInfo, scope: str = SCOPE_ALL) -> list[tuple[str, str]]:
-    """점검 대상 바이너리 (라벨, 경로). scope=main 은 주 실행파일(CFBundleExecutable)만,
+    """점검 대상 바이너리 (라벨, 경로). scope=main 은 주 실행파일(CFBundleExecutable)과 번들 루트의 dylib(디버그 빌드의 앱 코드)만,
     all 은 Frameworks 바이너리와 앱 확장(PlugIns/*.appex 실행파일·확장 내부 Frameworks) 포함."""
     targets: list[tuple[str, str]] = []
     if bundle.executable:
         targets.append((bundle.relpath(bundle.executable), bundle.executable))
+    targets += [(bundle.relpath(path), path) for path in bundle.code_dylibs]
     if scope != SCOPE_MAIN:
         targets += secondary_binaries(bundle)
     return targets
 
 
-def scan_binaries(bundle: BundleInfo, patterns: list[Any], max_hits: int = 50,
-                  scope: str = SCOPE_ALL) -> tuple[list[str], dict[str, int], list[str]]:
+def _framework_id(bundle: BundleInfo, label: str) -> str:
+    """내장 프레임워크의 번들 ID. .framework 가 아니거나 Info.plist 를 읽지 못하면 빈 문자열."""
+    folder = Path(bundle.app_dir) / Path(label).parent
+    if folder.suffix != ".framework":
+        return ""
+    try:
+        info = plistlib.loads((folder / "Info.plist").read_bytes())
+    except Exception:  # noqa: BLE001 - Info.plist 없는 프레임워크, 손상된 plist
+        return ""
+    return str(info.get("CFBundleIdentifier") or "") if isinstance(info, dict) else ""
+
+
+def is_embedded_library(bundle: BundleInfo, label: str) -> bool:
+    """라벨이 외부 라이브러리로 볼 내장 프레임워크·dylib 인지.
+
+    주 실행파일·앱 확장 실행파일과, 번들 ID 의 회사 구간이 앱과 같은 자체 모듈(com.acme.shop 과 com.acme.ShopSecurity),
+    Flutter 앱 코드(App.framework)는 앱 코드로 본다.
+    """
+    if "/Frameworks/" not in f"/{label}":
+        return False
+    if label.endswith("App.framework/App"):
+        return False
+    ident = _framework_id(bundle, label)
+    if not ident or not bundle.bundle_id:
+        return True
+    return not (ident.startswith(f"{bundle.bundle_id}.") or code_scope.is_own_module(bundle.bundle_id, ident))
+
+
+# 이름으로 알 수 있는 공개 라이브러리. CocoaPods 는 번들 ID 를 org.cocoapods.<이름> 으로 바꾸므로 자체 Pod 와 ID 로 구분되지 않는다
+_KNOWN_FRAMEWORK_RX = re.compile(
+    r"(?:AFNetworking|Alamofire|CocoaLumberjack|Crashlytics|CryptoSwift|FBLPromises|FBSDK\w+|Firebase\w*|FMDB|GRDB|GTMSessionFetcher\w*|"
+    r"GoogleDataTransport|GoogleUtilities|KeychainAccess|Kingfisher|Lottie|Masonry|Moya|ObjectMapper|openssl|OpenSSL|PromiseKit|Realm|"
+    r"RealmSwift|RxCocoa|RxRelay|RxSwift|SDWebImage\w*|SnapKit|SQLCipher|Starscream|SwiftyJSON|TrustKit|hermes|nanopb)")
+_SWIFT_RUNTIME_RX = re.compile(r"libswift\w+\.dylib")            # Apple 이 배포하는 Swift 런타임 (최소 iOS 12.2 미만 앱에 내장)
+_APP_CODE_FRAMEWORKS = ("UnityFramework",)                        # 제공사 ID 를 쓰지만 IL2CPP 로 변환한 앱 코드가 들어 있는 프레임워크
+
+
+def framework_origin(bundle: BundleInfo, label: str) -> str:
+    """내장 프레임워크·dylib 의 출처: app(자체 모듈) | library(알려진 외부 라이브러리) | unknown(구분할 근거 없음)."""
+    name = label.rsplit("/", 1)[-1]
+    if name in _APP_CODE_FRAMEWORKS or not is_embedded_library(bundle, label):
+        return "app"
+    if _SWIFT_RUNTIME_RX.fullmatch(name) or _KNOWN_FRAMEWORK_RX.fullmatch(name):
+        return "library"
+    path = _framework_id(bundle, label).lower().replace(".", "/") + "/"
+    return code_scope.package_origin(path, code_scope.app_prefixes(bundle.bundle_id), code_scope.shared_vendors(bundle.bundle_id))
+
+
+def scan_binaries(bundle: BundleInfo, patterns: list[Any], max_hits: int = 50, scope: str = SCOPE_ALL,
+                  per_binary: dict[str, int] | None = None, unread: list[str] | None = None) -> tuple[list[str], dict[str, int], list[str]]:
     """대상 바이너리(scan_targets)에서 패턴 일치를 찾는다. 반환: (증적, 설명별 건수, 검사 바이너리 라벨).
 
-    증적 한 줄은 `[설명] <바이너리>: <발췌>` 형식이며, 발췌문은 redact_secrets 로 시크릿 형태 값(키·토큰·자격증명)을
-    마스킹한다 (API 이름·경로 등 비밀값이 아닌 문자열은 원문 유지).
+    증적 한 줄은 `[설명] <바이너리>: <발췌>` 형식이며, 발췌는 원문이다. per_binary 를 주면 바이너리별 일치 수를,
+    unread 를 주면 읽지 못했거나 암호화되어 문자열을 확인할 수 없는 바이너리를 채운다.
     """
     compiled = _compile(patterns)
     hits: list[str] = []
@@ -977,14 +1085,44 @@ def scan_binaries(bundle: BundleInfo, patterns: list[Any], max_hits: int = 50,
     for label, path in scan_targets(bundle, scope):
         try:
             text = _strings_text(path)
-        except OSError:
+        except OSError as e:
+            if unread is not None:
+                unread.append(f"{label} (읽기 실패: {e.strerror or e})")
             continue
         labels.append(label)
+        if unread is not None and _is_encrypted(path):
+            unread.append(f"{label} (FairPlay 암호화)")
         for _pos, frag, desc, (ms, me) in grep_strings(text, compiled):
             counts[desc] = counts.get(desc, 0) + 1
+            if per_binary is not None:
+                per_binary[label] = per_binary.get(label, 0) + 1
             if len(hits) < max_hits:
-                hits.append(f"[{desc}] {label}: {_excerpt(redact_secrets(frag), ms, me)}")
+                hits.append(f"[{desc}] {label}: {_excerpt(frag, ms, me)}")
     return hits, counts, labels
+
+
+def _linked_frameworks(bundle: BundleInfo, scope: str, names: Iterable[str]) -> list[str]:
+    """점검 대상 바이너리가 링크한 시스템 프레임워크 중 names 에 있는 것 ('WebKit (App)'). 읽지 못한 바이너리는 unread 가 따로 알린다."""
+    wanted = {str(n) for n in names}
+    found: dict[str, dict[str, None]] = {}
+    for label, path in scan_targets(bundle, scope) if wanted else ():
+        try:
+            arches = parse_macho_file(path)
+        except (MachoError, OSError):
+            continue
+        for dylib in (d for a in arches for d in a.dylibs):
+            name = dylib.rsplit("/", 1)[-1]
+            if name in wanted and f"/{name}.framework/" in dylib:
+                found.setdefault(name, {})[label] = None
+    return [f"{name} ({code_scope.shorten(list(labels), 3)})" for name, labels in found.items()]
+
+
+def _is_encrypted(path: str) -> bool:
+    try:
+        arches = parse_macho_file(path)
+    except (MachoError, OSError):
+        return False
+    return bool(arches) and all(a.encrypted for a in arches)
 
 
 def scope_line(scope: str, labels: list[str], excluded: int = 0, excluded_label: str = "Frameworks 바이너리") -> str:
@@ -999,6 +1137,7 @@ def scope_line(scope: str, labels: list[str], excluded: int = 0, excluded_label:
 
 # ios.binary_strings 가 체크리스트 요약에 판단 절(→)이 없을 때 덧붙이는 기본 판단 절 (checks.base.ensure_judgement 로 적용)
 BIN_PRESENT_JUDGEMENT = "실제 동작은 동적 점검으로 확인"
+BIN_PRESENT_NOTE = "이름의 존재만 확인한 보조 근거: 정적 링크된 SDK 의 문자열과 앱 자체 구현이 구분되지 않음"
 BIN_MISSING_JUDGEMENT = "미구현 가능성, 동적 점검으로 확인"
 BIN_REVIEW_JUDGEMENT = "사용 문맥 수동 확인"
 BIN_FAIL_JUDGEMENT = "취약 패턴 존재, 해당 구현 확인"
@@ -1083,7 +1222,9 @@ def _min_os_major(info: dict[str, Any]) -> int | None:
 def _ats_findings(info: dict[str, Any]) -> tuple[list[str], list[str], list[str], dict[str, Any]] | None:
     """Info.plist 의 ATS 설정 평가. 반환: (fails, reviews, 정보 줄, data) / NSAppTransportSecurity 키가 없으면 None."""
     ats = info.get("NSAppTransportSecurity")
-    if not isinstance(ats, dict) or not ats:
+    if ats is not None and not isinstance(ats, dict):
+        return [], [f"NSAppTransportSecurity 값 형식 오류({type(ats).__name__}) → 적용되는 ATS 설정 확인 불가"], [], {"ats": {}, "exception_domains": []}
+    if not ats:
         return None
     fails: list[str] = []
     reviews: list[str] = []
@@ -1106,12 +1247,15 @@ def _ats_findings(info: dict[str, Any]) -> tuple[list[str], list[str], list[str]
     domains = domains if isinstance(domains, dict) else {}
     for dom, cfg in domains.items():
         if not isinstance(cfg, dict):
+            reviews.append(f"예외 도메인 {dom}: 설정 형식 오류({type(cfg).__name__}) → 적용되는 예외 확인 불가")
             continue
         if _truthy(cfg.get("NSExceptionAllowsInsecureHTTPLoads")) or _truthy(cfg.get("NSThirdPartyExceptionAllowsInsecureHTTPLoads")):
             fails.append(f"예외 도메인 {dom}: NSExceptionAllowsInsecureHTTPLoads=true → 평문 HTTP 통신 허용")
         tls = cfg.get("NSExceptionMinimumTLSVersion") or cfg.get("NSThirdPartyExceptionMinimumTLSVersion")
         if tls and _tls_below_12(tls):
             fails.append(f"예외 도메인 {dom}: NSExceptionMinimumTLSVersion={tls} → TLS 1.2 미만 협상 허용")
+        elif tls and not re.match(r"TLSv?1\.[23]$", str(tls)):
+            reviews.append(f"예외 도메인 {dom}: NSExceptionMinimumTLSVersion={tls} → 알 수 없는 값, 적용되는 최소 버전 확인 필요")
         elif tls:
             notes.append(f"예외 도메인 {dom}: NSExceptionMinimumTLSVersion={tls}")
         fs = cfg.get("NSExceptionRequiresForwardSecrecy", cfg.get("NSThirdPartyExceptionRequiresForwardSecrecy"))
@@ -1135,14 +1279,20 @@ def plist_ats(ctx: CheckContext, params: dict) -> Any:
     if r:
         return r
     main = _ats_findings(bundle.info_plist)
+    if bundle.info_plist_path is None:
+        return review("Info.plist 없음, ATS 설정 확인 불가 → 원본 IPA 의 .app 번들로 재점검", list(bundle.warnings), ats={}, exception_domains=[])
     if main is None:
         fails, reviews, notes = [], [], []
         data: dict[str, Any] = {"ats": {}, "exception_domains": []}
     else:
         fails, reviews, notes, data = list(main[0]), list(main[1]), list(main[2]), dict(main[3])
     ext_data: dict[str, Any] = {}
+    reviews += [f"앱 확장 해석 실패: {b} → 확장의 ATS 설정 확인 불가" for b in bundle.broken_extensions]
     for ext in bundle.extensions:
         found = _ats_findings(ext.info_plist)
+        if ext.info_plist_path is None:
+            reviews.append(f"{ext.label}: Info.plist 없음 → 확장의 ATS 설정 확인 불가")
+            continue
         if found is None:
             notes.append(f"{ext.label}: NSAppTransportSecurity 키 없음 (ATS 기본값 적용)")
             ext_data[ext.label] = {}
@@ -1154,21 +1304,46 @@ def plist_ats(ctx: CheckContext, params: dict) -> Any:
     if ext_data:
         data["extensions"] = ext_data
     ev = fails + reviews + notes
+    local = [label for label, ats in [("앱", data["ats"]), *ext_data.items()] if _truthy(ats.get("NSAllowsLocalNetworking"))]
+    state = f"로컬 네트워크 예외만 허용(NSAllowsLocalNetworking=true: {', '.join(local)})" if local else "ATS 완화 설정 없음"
+    note = None if fails or reviews else code_scope.dart_network_note(ctx.target)
+    if note:
+        return supported(f"{state} → 플랫폼 통신에만 적용, Dart 통신은 트래픽 점검으로 확정", ev + [note], **data)
     if main is None and not fails and not reviews:
-        return passed("NSAppTransportSecurity 미설정 → ATS 기본값(HTTPS·TLS 1.2 이상) 적용",
+        return passed(f"{state} → 그 밖의 통신은 ATS 기본값(HTTPS·TLS 1.2 이상) 적용" if local else "NSAppTransportSecurity 미설정 → ATS 기본값(HTTPS·TLS 1.2 이상) 적용",
                       ["Info.plist: NSAppTransportSecurity 키 없음"] + notes, **data)
     if fails:
         return failed(f"ATS 완화 설정 {len(fails)}건 → 평문 HTTP 또는 TLS 1.2 미만 통신 허용", ev, **data)
     if reviews:
+        unread = [x for x in reviews if x.endswith(("확인 불가", "확인 필요"))]
+        if len(unread) == len(reviews):
+            return review(f"ATS 설정을 해석하지 못한 항목 {len(unread)}건 → 해당 Info.plist 값 수동 확인", ev, **data)
         return review(f"ATS 부분 예외 {len(reviews)}건 → 예외 범위와 로드 콘텐츠 출처 확인", ev, **data)
-    return passed(f"ATS 완화 설정 없음 → 기본 보호(HTTPS·TLS 1.2 이상) 적용 (예외 도메인 {len(data['exception_domains'])}개, 보안 완화 없음)",
+    count = len(data["exception_domains"])
+    return passed(f"{state} → " + (f"그 밖의 통신은 기본 보호(HTTPS·TLS 1.2 이상) 적용 (예외 도메인 {count}개)" if local else
+                                   f"기본 보호(HTTPS·TLS 1.2 이상) 적용 (예외 도메인 {count}개, 보안 완화 없음)"),
                   ev or ["NSAppTransportSecurity 설정에 완화 항목 없음"], **data)
 
 
 GENERIC_SCHEMES = {"http", "https", "file", "tel", "mailto", "sms", "ftp", "ftps", "ws", "wss"}
+# 다른 앱의 데이터나 호출을 받지 않는 앱 확장 지점. 그 밖의 확장(공유·동작·키보드·파일 제공자·Siri 등)은 외부 진입점이다
+CLOSED_EXTENSION_POINTS = {"com.apple.widgetkit-extension", "com.apple.widget-extension", "com.apple.usernotifications.service",
+                           "com.apple.usernotifications.content-extension"}
 
 
-@register("ios.plist_url_schemes", "Info.plist URL 스킴(CFBundleURLTypes)·associated domains 선언 목록", ("ios",))
+def _external_extensions(bundle: BundleInfo) -> list[str]:
+    """다른 앱이 데이터를 넘기거나 호출할 수 있는 앱 확장. 확장 지점을 알 수 없는 확장도 포함한다."""
+    out = [f"{x} (해석 실패)" for x in bundle.broken_extensions]
+    for ext in bundle.extensions:
+        info = ext.info_plist
+        point = next((str(v) for section, key in (("NSExtension", "NSExtensionPointIdentifier"), ("EXAppExtensionAttributes", "EXExtensionPointIdentifier"))
+                      if isinstance(info.get(section), dict) and (v := info[section].get(key))), "")
+        if point not in CLOSED_EXTENSION_POINTS:
+            out.append(f"{ext.label} ({point or '확장 지점 미확인'})")
+    return out
+
+
+@register("ios.plist_url_schemes", "Info.plist URL 스킴(CFBundleURLTypes)·associated domains·문서 형식 선언과 앱 확장 목록", ("ios",))
 @_safe
 def plist_url_schemes(ctx: CheckContext, params: dict) -> Any:
     bundle, r = _get_bundle(ctx)
@@ -1197,10 +1372,22 @@ def plist_url_schemes(ctx: CheckContext, params: dict) -> Any:
     queries = bundle.info_plist.get("LSApplicationQueriesSchemes")
     if isinstance(queries, list) and queries:
         ev.append(f"LSApplicationQueriesSchemes {len(queries)}개 (canOpenURL 대상): {', '.join(str(q) for q in queries[:10])}")
-    data = {"schemes": schemes, "associated_domains": assoc}
+    documents = bundle.info_plist.get("CFBundleDocumentTypes")
+    documents = [d for d in documents if isinstance(d, dict)] if isinstance(documents, list) else []
+    ev += [f"문서 형식 {d.get('CFBundleTypeName') or '-'} ({', '.join(map(str, d.get('LSItemContentTypes') or [])) or '-'}): 다른 앱이 파일을 열어 전달"
+           for d in documents]
+    extensions = _external_extensions(bundle)
+    ev += [f"앱 확장 진입점: {x}" for x in extensions]
+    data = {"schemes": schemes, "associated_domains": assoc, "document_types": len(documents), "entry_extensions": extensions}
+    others = " · ".join([f"문서 형식 {len(documents)}개"] * bool(documents) + [f"앱 확장 {len(extensions)}개"] * bool(extensions))
+    if others and not schemes and not assoc:
+        return review(f"외부 진입점 {others} 선언 → 전달받은 파일·데이터의 검증과 인증 상태 확인 로직 수동 점검", ev, **data)
+    if not schemes and not assoc and (bundle.info_plist_path is None or not bundle.entitlements_source):
+        missing = "Info.plist 없음" if bundle.info_plist_path is None else "CFBundleURLTypes 선언 없음, entitlements 미확보"
+        return review(f"{missing} → Universal Links(associated-domains) 등 외부 진입점 유무 미확인, codesign 출력으로 수동 확인", ev, **data)
     if not schemes and not assoc:
         return passed("CFBundleURLTypes·associated-domains 선언 없음 → URL 스킴·Universal Links 진입점 없음", ev, **data)
-    return review(f"URL 스킴 {len(schemes)}개·associated domains {len(assoc)}개 선언 → 수신 URL 검증과 호출 출처 확인 로직 수동 점검",
+    return review(f"URL 스킴 {len(schemes)}개·associated domains {len(assoc)}개{' · ' * bool(others)}{others} 선언 → 수신 URL 검증과 호출 출처 확인 로직 수동 점검",
                   ev, **data)
 
 
@@ -1210,6 +1397,13 @@ DATA_PROTECTION_KEY = "com.apple.developer.default-data-protection"
 APP_ATTEST_KEY = "com.apple.developer.devicecheck.appattest-environment"
 NOTABLE_ENTITLEMENTS = ("get-task-allow", "keychain-access-groups", "com.apple.developer.associated-domains",
                         "aps-environment", "com.apple.security.application-groups", DATA_PROTECTION_KEY, APP_ATTEST_KEY)
+
+
+# 기본 보호 클래스보다 낮은 클래스를 파일마다 지정하는 이름과, 따로 지정하지 않으면 최초 잠금 해제 이후 열리는 Core Data 저장소
+WEAKER_PROTECTION = [
+    {"regex": r"NSFileProtection(?:None|CompleteUnlessOpen|CompleteUntilFirstUserAuthentication|CompleteWhenUserInactive)", "desc": "낮은 파일 보호 클래스"},
+    {"regex": r"NSPersistentContainer|NSPersistentCloudKitContainer|NSPersistentStoreFileProtectionKey|\bSwiftData\b", "desc": "Core Data 저장소"},
+]
 
 
 def _entitlements_eval(bundle: BundleInfo, check: str) -> CheckResult:
@@ -1234,7 +1428,16 @@ def _entitlements_eval(bundle: BundleInfo, check: str) -> CheckResult:
         if v is None:
             return review(f"{DATA_PROTECTION_KEY} 미설정 → 기본 보호 클래스(NSFileProtectionCompleteUntilFirstUserAuthentication) 적용, "
                           "민감 파일별 Complete 적용 여부 확인", ev, check=check, value=None)
+        if v in ("NSFileProtectionComplete", "NSFileProtectionCompleteUnlessOpen") and bundle.entitlements_source == SOURCE_PROFILE:
+            return supported(f"프로비저닝 프로파일의 {DATA_PROTECTION_KEY}={v} → 허용 범위 기준, 실행파일 코드서명의 entitlements 로 확정 필요",
+                             ev, check=check, value=v)
         if v in ("NSFileProtectionComplete", "NSFileProtectionCompleteUnlessOpen"):
+            unread: list[str] = []
+            hits, _counts, labels = scan_binaries(bundle, WEAKER_PROTECTION, 10, SCOPE_ALL, None, unread)
+            if hits or unread or not labels:
+                what = "실행파일에 파일별 보호 클래스 변경 흔적 존재" if hits else "파일별 보호 클래스 변경 여부를 실행파일에서 확인하지 못함"
+                return supported(f"{DATA_PROTECTION_KEY}={v}, {what} → 민감 파일의 실제 보호 클래스는 기기에서 확인", ev + hits + [f"확인하지 못한 실행파일: {u}" for u in unread],
+                                 check=check, value=v)
             return passed(f"{DATA_PROTECTION_KEY}={v} → 잠금 상태에서 파일 암호화 보호 적용", ev, check=check, value=v)
         if v == "NSFileProtectionNone":
             return failed(f"{DATA_PROTECTION_KEY}=NSFileProtectionNone → 데이터 보호 클래스 미적용, 잠금 상태에서도 파일 평문 접근 가능",
@@ -1276,12 +1479,18 @@ def entitlements_check(ctx: CheckContext, params: dict) -> Any:
     main = _entitlements_eval(bundle, check)
 
     def for_extension(ext: BundleInfo) -> CheckResult | str:
-        # 확장의 entitlements 를 추출하지 못하면 증적만 남기고 주 번들 상태를 바꾸지 않는다
+        # 확장의 entitlements 를 추출하지 못하면 증적을 남기고, 주 번들이 양호이면 아래에서 확인필요로 둔다
         if not ext.entitlements:
+            missing.append(ext.label)
             return "entitlements 미추출 (코드서명 블록·embedded.mobileprovision 없음)"
         return _entitlements_eval(ext, check)
 
-    return _with_extensions(main, bundle, for_extension)
+    missing: list[str] = [b.split(" (", 1)[0] for b in bundle.broken_extensions]
+    result = _with_extensions(main, bundle, for_extension)
+    if result.status == "pass" and missing:
+        return review(f"앱 확장 {len(missing)}개({code_scope.shorten(missing)})의 entitlements 미추출 → 확장의 {check} 값 수동 확인",
+                      list(result.evidence), **result.data)
+    return result
 
 
 # --- 플러그인: Privacy Manifest --------------------------------------------------
@@ -1344,8 +1553,29 @@ def required_reason_usage(path: str | None) -> dict[str, list[str]]:
     return found
 
 
+def _own_reason_usage(bundle: BundleInfo) -> dict[str, list[str]]:
+    """번들 자체 코드(실행파일과 번들 루트의 dylib)의 Required Reason API 사용 흔적."""
+    found = required_reason_usage(bundle.executable)
+    for path in bundle.code_dylibs:
+        for cat, syms in required_reason_usage(path).items():
+            found[cat] = found.get(cat, []) + [s for s in syms if s not in found.get(cat, [])]
+    return found
+
+
 def _required_reason_line(cat: str, syms: list[str]) -> str:
     return f"{REQUIRED_REASON_APIS[cat][0]}({cat}): {', '.join(syms)}"
+
+
+def _resource_manifests(app_dir: str) -> list[tuple[str, dict[str, Any] | None]]:
+    """앱 번들 바로 아래 리소스 번들(정적으로 링크한 패키지의 App_Core.bundle 등)의 PrivacyInfo.xcprivacy: (상대 경로, 내용. 해석하지 못하면 None)."""
+    found: list[tuple[str, dict[str, Any] | None]] = []
+    for path in sorted(Path(app_dir).glob("*.bundle/PrivacyInfo.xcprivacy")):
+        try:
+            content = load_plist(path)
+        except Exception:  # noqa: BLE001 - 깨진 plist
+            content = None
+        found.append((f"{path.parent.name}/{path.name}", content))
+    return found
 
 
 def _accessed_api_flags(pm: dict[str, Any], prefix: str = "") -> tuple[set[str], list[str], list[str]]:
@@ -1382,8 +1612,8 @@ def privacy_manifest(ctx: CheckContext, params: dict) -> Any:
         return r
     info = bundle.info_plist
     usage_keys = {k: v for k, v in info.items() if isinstance(k, str) and k.endswith("UsageDescription")}
-    usage = required_reason_usage(bundle.executable)
-    ext_usage: dict[str, dict[str, list[str]]] = {ext.label: required_reason_usage(ext.executable) for ext in bundle.extensions}
+    usage = _own_reason_usage(bundle)
+    ext_usage: dict[str, dict[str, list[str]]] = {ext.label: _own_reason_usage(ext) for ext in bundle.extensions}
     if bundle.privacy_manifest is None:
         ev = [f"{Path(bundle.app_dir).name}/PrivacyInfo.xcprivacy 없음"]
         ev += [f"실행파일 Required Reason API 심볼: {_required_reason_line(cat, syms)}" for cat, syms in usage.items()]
@@ -1400,13 +1630,26 @@ def privacy_manifest(ctx: CheckContext, params: dict) -> Any:
                 ev.append(f"{ext.label}: Required Reason API 심볼: {_required_reason_line(cat, syms)}")
                 undeclared.setdefault(cat, [])
                 undeclared[cat] += [s for s in syms if s not in undeclared[cat]]
+        # 정적으로 링크한 패키지의 코드는 실행파일에 들어가고 선언은 리소스 번들에 남는다
+        shared = _resource_manifests(bundle.app_dir)
+        for name, content in shared:
+            declared_res, lines, _flags = _accessed_api_flags(content or {}, prefix=f"{name}: ")
+            ev += [f"{name}: " + ("해석 실패" if content is None else f"Required Reason API {len(declared_res)}개 선언")] + lines
+            undeclared = {cat: syms for cat, syms in undeclared.items() if cat not in declared_res}
         if usage_keys:
             ev.append(f"Info.plist 사용 설명 키 {len(usage_keys)}개: {', '.join(sorted(usage_keys))}")
         data = {"usage_keys": sorted(usage_keys), "required_reason": undeclared}
-        if undeclared:
+        unread = [name for name, content in shared if content is None]
+        if undeclared and not unread:
             names = sorted({s for syms in undeclared.values() for s in syms})
-            return failed(f"PrivacyInfo.xcprivacy 없음, Required Reason API 심볼 {len(names)}개 사용 추정({', '.join(names[:6])}) → "
+            others = [name for name, _ in shared] + [ext.label for ext in bundle.extensions if ext.privacy_manifest is not None]
+            missing = (f"앱 번들 루트에 PrivacyInfo.xcprivacy 없음, 그 밖의 선언({code_scope.shorten(others)})도 이 코드의 사용을 포함하지 않음" if others else
+                       "앱과 그 안의 확장·리소스 번들에 PrivacyInfo.xcprivacy 없음")
+            return failed(f"앱 실행 코드에 Required Reason API 심볼 {len(names)}개 포함({code_scope.shorten(names, 6)}), {missing} → "
                           "NSPrivacyAccessedAPITypes 사유 선언 누락", ev, **data)
+        if shared:
+            what = f"리소스 번들의 선언 해석 실패({code_scope.shorten(unread)})" if unread else f"리소스 번들에만 선언({code_scope.shorten([n for n, _ in shared])})"
+            return review(f"앱 번들 루트에 PrivacyInfo.xcprivacy 없음, {what} → 그 선언이 앱 자체 코드까지 포함하는지 확인", ev, **data)
         return review("PrivacyInfo.xcprivacy 없음, Required Reason API 심볼 미발견 → 추적 도메인·수집 데이터 유형 선언 의무 여부 확인",
                       ev, **data)
     pm = bundle.privacy_manifest
@@ -1500,11 +1743,15 @@ def privacy_manifest(ctx: CheckContext, params: dict) -> Any:
 
 # --- 플러그인: Mach-O ------------------------------------------------------------
 
+def _symbol_parts(a: MachoArch) -> list[str]:
+    return ["스택 카나리(___stack_chk_fail) 있음" if a.stack_canary else "스택 카나리 심볼 없음",
+            "ARC(_objc_release) 있음" if a.arc else ("ARC 심볼 없음 (Swift 런타임 참조)" if a.swift else "ARC 심볼 없음")]
+
+
 def _arch_line(a: MachoArch) -> str:
     parts = [
         "PIE 적용" if a.pie else "PIE 미적용",
-        "스택 카나리(___stack_chk_fail) 있음" if a.stack_canary else "스택 카나리 심볼 없음",
-        "ARC(_objc_release) 있음" if a.arc else ("ARC 심볼 없음 (Swift 런타임 참조)" if a.swift else "ARC 심볼 없음"),
+        *_symbol_parts(a),
         f"cryptid={a.cryptid} ({'FairPlay 암호화' if a.encrypted else '미암호화'})" if a.cryptid is not None else "LC_ENCRYPTION_INFO 없음",
         "__RESTRICT 세그먼트 있음" if a.restrict else "__RESTRICT 세그먼트 없음",
         f"심볼 {a.nsyms}개",
@@ -1513,10 +1760,10 @@ def _arch_line(a: MachoArch) -> str:
 
 
 def _protection_findings(arches: list[MachoArch], prefix: str = "") -> tuple[list[str], list[str], list[str], list[str]]:
-    """아키텍처별 보호 메커니즘 판정. 반환: (취약 사유, Swift 전용 카나리 부재 안내, ARC 없는 아키텍처, Swift 전용 아키텍처).
+    """아키텍처별 보호 메커니즘 판정. 반환: (취약 사유, 카나리 심볼 부재 안내, ARC 없는 아키텍처, Swift 전용 아키텍처).
 
-    Swift 전용 바이너리(ObjC 런타임 참조 없음)는 swiftc 가 ___stack_chk_fail 참조를 보장하지 않으므로(스택 보호는 unsafe
-    포인터 경로에 한정) 카나리 심볼 부재를 취약이 아닌 확인필요로 둔다. _objc_release 참조가 있는 혼합 바이너리는 취약 유지.
+    PIE 는 헤더의 값이라 미적용이 곧 취약이다. 카나리 심볼은 스택에 배열을 두는 함수가 있을 때만 생기므로(_framework_gaps 와 같은 이유)
+    코드를 프레임워크로 옮긴 작은 실행파일에는 옵션을 켜도 없다. 부재는 취약이 아닌 확인필요이다.
     """
     problems: list[str] = []
     notes: list[str] = []
@@ -1530,7 +1777,7 @@ def _protection_findings(arches: list[MachoArch], prefix: str = "") -> tuple[lis
             if a.swift and not a.arc:
                 notes.append(f"{tag} Swift 전용 바이너리: 스택 보호 심볼 부재는 언어 특성 → C/ObjC 혼재 코드(브리징 헤더·.c/.m 소스) 여부 확인")
             else:
-                problems.append(f"{tag} 스택 카나리 심볼 없음 → 스택 버퍼 오버플로 보호 부재")
+                notes.append(f"{tag} 스택 카나리 심볼 없음: 스택에 배열을 두는 코드가 없어도 생기지 않음 → 빌드 설정(-fstack-protector-strong) 확인")
         if not a.arc and not a.swift:
             no_arc.append(tag)
         elif not a.arc and a.swift:
@@ -1538,7 +1785,57 @@ def _protection_findings(arches: list[MachoArch], prefix: str = "") -> tuple[lis
     return problems, notes, no_arc, swift_only
 
 
-@register("ios.binary_protections", "Mach-O 보호 메커니즘 (PIE, 스택 카나리, ARC, 암호화, RESTRICT; 앱 확장 실행파일 포함)", ("ios",))
+def _framework_gaps(arches: list[MachoArch]) -> list[str]:
+    """내장 프레임워크의 보호 기능 중 확인되지 않은 것. PIE 는 실행파일(MH_EXECUTE)의 옵션이므로 dylib 에서는 보지 않는다.
+
+    스택에 배열을 두지 않는 모듈은 옵션을 켜고 빌드해도 카나리 심볼이 없으므로 취약의 근거로 쓰지 않는다. ObjC 런타임을 링크하지 않는
+    C·C++ 모듈은 ARC 대상이 아니다.
+    """
+    gaps: list[str] = []
+    for a in arches:
+        if not a.stack_canary:
+            gaps.append(f"{a.arch} 스택 카나리 심볼 없음" + (" (Swift 전용)" if a.swift and not a.arc else ""))
+        if not a.arc and not a.swift and any("/libobjc." in d for d in a.dylibs):
+            gaps.append(f"{a.arch} ARC 심볼 없음")
+    return gaps
+
+
+FRAMEWORK_ORIGINS = {"app": "자체 모듈", "unknown": "출처 미상", "library": "알려진 외부 라이브러리"}
+
+
+def _framework_protections(bundle: BundleInfo) -> tuple[list[str], list[str], list[str], dict[str, Any]]:
+    """앱·앱 확장에 내장된 프레임워크의 보호 기능. 반환: (증적, 미확인 보호 기능, 읽지 못한 프레임워크, 결과 데이터).
+
+    자체 모듈과 출처를 알 수 없는 모듈만 판정에 쓰고, 알려진 외부 라이브러리는 증적에 나열만 한다.
+    """
+    gaps: list[str] = []
+    data: dict[str, Any] = {}
+    found, missing = embedded_frameworks(bundle)
+    unread = [f"{label} (실행파일 없음)" for label in missing if framework_origin(bundle, f"{label}/{Path(label).stem}") != "library"]
+    ev = [f"내장 프레임워크 {u}" for u in unread]
+    has_flutter = any(label.endswith("Flutter.framework/Flutter") for label, _path in found)
+    for label, path in found:
+        origin = framework_origin(bundle, label)
+        head = f"내장 프레임워크 {label} ({FRAMEWORK_ORIGINS[origin]})"
+        if has_flutter and label.endswith("App.framework/App"):
+            ev.append(f"{head}: Dart AOT 코드, 스택 카나리·ARC 대상 아님")
+            continue
+        try:
+            arches = parse_macho_file(path)
+        except (MachoError, OSError) as e:
+            ev.append(f"{head}: Mach-O 해석 실패 ({e})")
+            if origin != "library":
+                unread.append(f"{label} (Mach-O 해석 실패)")
+            continue
+        ev += [f"{head} {a.arch}: {', '.join(_symbol_parts(a))}" for a in arches]
+        data[label] = {"origin": origin, "arches": [
+            {"arch": a.arch, "stack_canary": a.stack_canary, "arc": a.arc, "swift": a.swift} for a in arches]}
+        if origin != "library" and (g := _framework_gaps(arches)):
+            gaps.append(f"{label} {', '.join(g)}")
+    return ev, gaps, unread, data
+
+
+@register("ios.binary_protections", "Mach-O 보호 메커니즘 (PIE, 스택 카나리, ARC, 암호화, RESTRICT; 앱 확장 실행파일·내장 프레임워크 포함)", ("ios",))
 @_safe
 def binary_protections(ctx: CheckContext, params: dict) -> Any:
     bundle, r = _get_bundle(ctx)
@@ -1560,15 +1857,19 @@ def binary_protections(ctx: CheckContext, params: dict) -> Any:
     problems, notes, no_arc, swift_only = _protection_findings(arches)
     data: dict[str, Any] = {"arches": [a.to_dict() for a in arches]}
     ext_data: dict[str, Any] = {}
+    unread = list(bundle.broken_extensions)              # 보호 옵션을 확인하지 못한 앱 확장
+    ev += [f"앱 확장 해석 실패: {b}" for b in bundle.broken_extensions]
     for ext in bundle.extensions:
         if not ext.executable:
             ev.append(f"{ext.label}: 실행파일 없음 ({ext.executable_name})")
+            unread.append(f"{ext.label} (실행파일 없음)")
             continue
         label = bundle.relpath(ext.executable)
         try:
             ext_arches = parse_macho_file(ext.executable)
         except (MachoError, OSError) as e:
             ev.append(f"{label}: Mach-O 해석 실패 ({e})")
+            unread.append(f"{label} (Mach-O 해석 실패)")
             continue
         ev.append(f"앱 확장 실행파일: {label} ({len(ext_arches)}개 아키텍처)")
         ev += [f"{label} {_arch_line(a)}" for a in ext_arches]
@@ -1580,24 +1881,55 @@ def binary_protections(ctx: CheckContext, params: dict) -> Any:
         ext_data[label] = [a.to_dict() for a in ext_arches]
     if ext_data:
         data["extensions"] = ext_data
+    fw_ev, fw_gaps, fw_unread, fw_data = _framework_protections(bundle)
+    ev += fw_ev
+    if fw_data:
+        data["frameworks"] = fw_data
     if problems:
         return failed("; ".join(problems), ev + problems + notes, **data)
+    doubts: list[str] = []
     if no_arc:
-        return review(f"{', '.join(no_arc)} ARC 심볼(_objc_release) 없음 → 수동 메모리 관리 추정, 메모리 안전성 수동 확인", ev + notes, **data)
-    if notes:
-        tags = [n.split(" Swift 전용", 1)[0] for n in notes]
-        return review(f"{', '.join(tags)} Swift 전용 바이너리에 스택 카나리 심볼 없음 → 언어 특성으로 추정, "
-                      "C/ObjC 혼재 코드(브리징 헤더·.c/.m 소스) 여부 확인", ev + notes, **data)
+        doubts.append(f"{', '.join(no_arc)} ARC 심볼(_objc_release) 없음 → 수동 메모리 관리 추정, 메모리 안전성 수동 확인")
+    for mark, text in ((" 스택 카나리", "스택 카나리 심볼 없음 → 보호 옵션 미적용 또는 보호할 스택 배열이 없는 코드, 빌드 설정(-fstack-protector-strong) 확인"),
+                       (" Swift 전용", "Swift 전용 바이너리에 스택 카나리 심볼 없음 → 언어 특성으로 추정, C/ObjC 혼재 코드(브리징 헤더·.c/.m 소스) 여부 확인")):
+        if tags := [n.split(mark, 1)[0] for n in notes if mark in n]:
+            doubts.append(f"{', '.join(tags)} {text}")
+    if doubts:
+        return review("; ".join(doubts), ev + notes, **data)
     if swift_only:
         ev.append(f"{', '.join(swift_only)}: Swift 런타임 참조(_swift_release) → Swift ARC 적용으로 간주")
+    if fw_gaps:
+        return review(f"내장 프레임워크 {len(fw_gaps)}개의 보호 기능 미확인: {code_scope.shorten(fw_gaps)} → 해당 모듈의 빌드 설정"
+                      "(-fstack-protector-strong, CLANG_ENABLE_OBJC_ARC)과 C·ObjC 코드 포함 여부 확인", ev, **data)
+    if not arches or unread or fw_unread:
+        rows = [("앱 확장", unread), ("내장 프레임워크", fw_unread)]
+        what = ", ".join(f"{kind} {len(names)}개({code_scope.shorten(names)})" for kind, names in rows if names) if arches \
+            else "주 실행파일의 아키텍처 정보"
+        return review(f"{what}의 보호 옵션 미확인 → 해당 실행파일을 확보하여 재점검", ev, **data)
+    debug_code, debug_unread = _debug_build_state(bundle)
+    if debug_code or debug_unread:
+        ev += [f"디버그 빌드의 앱 코드: {x}" for x in debug_code] + [f"확인하지 못한 앱 코드: {x}" for x in debug_unread]
+        where = code_scope.shorten(debug_code or debug_unread)
+        return review(f"앱 코드가 실행파일이 아닌 디버그 빌드 라이브러리에 위치 ({where}) → 배포(Release) 빌드 실행파일로 보호 옵션 재점검", ev, **data)
     enc = [a.arch for a in arches if a.encrypted]
     tail = f" (FairPlay 암호화: {', '.join(enc)})" if enc else ""
+    third = [label for label, d in fw_data.items() if d["origin"] == "library" and not all(a["stack_canary"] for a in d["arches"])]
+    if third:
+        tail += f", 카나리 심볼 없는 외부 라이브러리 {len(third)}개({code_scope.shorten(third)})는 제공사 빌드 확인"
     return passed(f"PIE·스택 카나리·ARC 적용 → 바이너리 보호 메커니즘 정상{tail}", ev, **data)
 
 
 @register("ios.binary_strings", "실행파일(+Frameworks) 문자열 정규식 점검 (source.grep 과 동일 의미론, scope: all | main)", ("ios",))
 @_safe
+@searched
 def binary_strings(ctx: CheckContext, params: dict) -> Any:
+    """문자열·심볼 이름의 존재와 부재로 판정한다. 정적 링크한 코드의 이름은 배포 빌드에서 지워지므로 이름의 부재만으로 기능의 부재를 단정하지 않는다.
+
+    linked_frameworks: 그 기능을 쓰려면 반드시 링크해야 하는 시스템 프레임워크 이름 목록. 미발견이라도 하나라도 링크되어 있으면 확인필요이고,
+    모두 링크되지 않았으면 미발견이 근거가 된다. 이런 프레임워크가 없는 기능(암호·난수·SQL 등)의 행은 support_only 로 둔다.
+    review_patterns: 값인지 이름인지 문자열만으로 가릴 수 없는 형태. patterns 와 따로 항상 찾으므로 patterns 가 잡는 형태는 정규식에서 뺀다.
+    일치하면 미발견과 구현 흔적은 확인필요가 되고(요약은 review_summary), 취약·확인필요는 상태를 유지한 채 증적이 늘어난다.
+    """
     bundle, r = _get_bundle(ctx)
     if r:
         return r
@@ -1611,25 +1943,34 @@ def binary_strings(ctx: CheckContext, params: dict) -> Any:
     scope = str(params.get("scope") or SCOPE_ALL).strip().lower()
     if scope not in SCOPES:
         return errored(f"scope 파라미터 값 오류({scope!r}) → all(주 실행파일+Frameworks) 또는 main(주 실행파일만) 지정")
-    try:
-        _compile(patterns)
-    except (re.error, KeyError, TypeError, AttributeError) as e:
-        return errored(f"patterns 정규식 오류 ({e}) → 체크리스트 패턴 수정 필요")
+    review_patterns = params.get("review_patterns") or []
+    for key, rows in (("patterns", patterns), ("review_patterns", review_patterns)):
+        try:
+            _compile(rows)
+        except (re.error, KeyError, TypeError, AttributeError) as e:
+            return errored(f"{key} 정규식 오류 ({e}) → 체크리스트 패턴 수정 필요")
     # mode / absent_status 의미론은 source.grep 과 동일: match_is_fail·match_is_review 의 미일치는 absent_status
-    # pass(기본) | review | fail 로 판정하고 요약은 absent_summary(없으면 pass_summary); match_is_pass 는 review(기본) | fail
+    # pass(기본) | review | fail 로 판정하고 요약은 absent_summary(없으면 pass_summary); match_is_pass 는 review(기본) | fail.
+    # match_is_pass 의 일치는 보조 근거다: 정적 링크된 SDK 의 문자열은 실행파일 안에서 앱 코드와 구분되지 않는다
     mode = str(params.get("mode", "match_is_fail"))
     absent = str(params.get("absent_status") or ("review" if mode == "match_is_pass" else "pass"))
     if mode != "match_is_pass" and absent not in ABSENT_STATUSES:
         return errored(f"absent_status 값 오류 ({absent!r}) → {' | '.join(ABSENT_STATUSES)} 중 하나로 수정 필요")
+    unread: list[str] = []                    # 문자열을 확인하지 못한 바이너리: 미발견이면 확인필요
     try:
         arches = parse_macho_file(bundle.executable)
-    except (MachoError, OSError):
+    except (MachoError, OSError) as e:
         arches = []
+        unread.append(f"{bundle.relpath(bundle.executable)} (Mach-O 해석 실패: {e})")
     if arches and all(a.encrypted for a in arches):
         return review("실행파일이 FairPlay 암호화 상태(cryptid=1) → 문자열 분석 불가, 복호화된 IPA(frida-ios-dump 등)로 재점검",
                       [_arch_line(a) for a in arches], encrypted=True, scope=scope)
+    unread += _debug_build_state(bundle)[1]
+    per_binary: dict[str, int] = {}
     try:
-        hits, counts, labels = scan_binaries(bundle, patterns, int(params.get("max_hits", 50)), scope)
+        max_hits = int(params.get("max_hits", 50))
+        hits, counts, labels = scan_binaries(bundle, patterns, max_hits, scope, per_binary, unread)
+        asks, ask_counts, _ = scan_binaries(bundle, review_patterns, max_hits, scope) if review_patterns else ([], {}, [])
     except OSError as e:
         return errored(f"바이너리 읽기 실패: {e}")
     total = sum(counts.values())
@@ -1638,18 +1979,59 @@ def binary_strings(ctx: CheckContext, params: dict) -> Any:
     excluded_label = "Frameworks·PlugIns 바이너리" if any(l.startswith("PlugIns/") for l, _p in secondary) else "Frameworks 바이너리"
     scope_ev = scope_line(scope, labels, len(secondary), excluded_label)
     data = {"counts": counts, "binaries": labels, "scope": scope}
+    embedded = sum(n for label, n in per_binary.items() if is_embedded_library(bundle, label))
+    if scope != SCOPE_MAIN:
+        unread += [f"{x} 해석 실패" for x in bundle.broken_extensions]
+        unread += [f"{x.label} (실행파일 없음)" for x in bundle.extensions if not x.executable]
+        unread += [f"{x} (실행파일 없음)" for x in embedded_frameworks(bundle)[1]]
+
+    def unproven(msg: str, evidence: list[str]) -> CheckResult | None:
+        """미발견을 근거로 쓸 수 없으면 review: 읽지 못한 바이너리, 크로스 플랫폼 프레임워크에 있는 앱 로직, 링크된 관련 시스템 프레임워크."""
+        frameworks = {} if params.get("framework_neutral") else code_scope.detect_frameworks(code_scope.bundle_names(bundle.app_dir))
+        linked = _linked_frameworks(bundle, scope, params.get("linked_frameworks") or []) if mode != "match_is_pass" else []
+        if not unread and not frameworks and not linked:
+            return None
+        reasons = ([f"문자열을 확인하지 못한 바이너리 {len(unread)}개"] if unread else []) + (
+            [f"앱 로직이 {', '.join(frameworks)} 코드에 있어 점검 범위 밖"] if frameworks else []) + (
+            [f"관련 시스템 프레임워크 {', '.join(x.split(' (', 1)[0] for x in linked)} 링크"] if linked else [])
+        action = "복호화·재추출한 바이너리로 재점검" if unread else "프레임워크 전용 도구로 복원하여 수동 확인" if frameworks \
+            else "해당 프레임워크를 쓰는 화면·설정을 소스 또는 Frida 로 확인"
+        lines = [f"문자열 미확인: {u}" for u in unread[:10]] + [f"프레임워크 표식: {fw} ({code_scope.shorten(m, 2)})" for fw, m in frameworks.items()] \
+            + [f"링크된 시스템 프레임워크: {x}" for x in linked]
+        data["unproven"] = ", ".join(reasons)
+        if linked:
+            data["linked"] = len(linked)
+        return review(f"{msg.split('→', 1)[0].strip()}; {data['unproven']} → {action}", evidence + lines, **data)
+
+    ask = ""
+    if asks:
+        data["review_hits"] = sum(ask_counts.values())
+        fact, _, judgement = str(params.get("review_summary") or "확인할 문자열 발견").partition("→")
+        ask = f"{fact.strip()} ({data['review_hits']}건: {', '.join(f'{k}: {v}' for k, v in ask_counts.items())})"
+        if mode == "match_is_pass" or not hits:
+            msg, evidence = f"{ask} → {judgement.strip() or BIN_REVIEW_JUDGEMENT}", asks + hits + [scope_ev]
+            return unproven(msg, evidence) or review(msg, evidence, **data)
     if mode == "match_is_pass":
-        if hits:
+        data["framework_hits"] = embedded
+        if total > embedded:
             observed = f"{params.get('pass_summary', '관련 구현 흔적 발견')} ({total}건)"
-            return passed(ensure_judgement(observed, BIN_PRESENT_JUDGEMENT), hits + [scope_ev], **data)
+            return supported(ensure_judgement(observed, BIN_PRESENT_JUDGEMENT), hits + [BIN_PRESENT_NOTE, scope_ev], **data)
         msg = ensure_judgement(str(params.get("absent_summary", "관련 구현 흔적을 찾지 못함")), BIN_MISSING_JUDGEMENT)
-        return failed(msg, [scope_ev], **data) if absent == "fail" else review(msg, [scope_ev], **data)
+        if embedded:
+            msg = f"관련 이름이 내장 프레임워크에만 존재 ({embedded}건), 앱 실행파일의 사용 미확인 → {BIN_MISSING_JUDGEMENT}"
+        return (unproven(msg, hits + [scope_ev])
+                or (failed(msg, hits + [scope_ev], **data) if absent == "fail" else review(msg, hits + [scope_ev], **data)))
     if hits:
         observed = f"{params.get('fail_summary', '취약 패턴 발견')} ({total}건: {summary_counts})"
+        if ask:
+            fact, arrow, judgement = observed.partition(" → ")
+            observed = f"{fact}; {ask}{arrow}{judgement}"
         if mode == "match_is_review":
-            return review(ensure_judgement(observed, BIN_REVIEW_JUDGEMENT), hits + [scope_ev], **data)
-        return failed(ensure_judgement(observed, BIN_FAIL_JUDGEMENT), hits + [scope_ev], **data)
+            return review(ensure_judgement(observed, BIN_REVIEW_JUDGEMENT), hits + asks + [scope_ev], **data)
+        return failed(ensure_judgement(observed, BIN_FAIL_JUDGEMENT), hits + asks + [scope_ev], **data)
     msg = ensure_judgement(str(params.get("absent_summary") or params.get("pass_summary", "취약 패턴 없음")), BIN_ABSENT_JUDGEMENT)
+    if (gap := unproven(msg, [scope_ev])) is not None:
+        return gap
     if absent == "fail":
         return failed(msg, [scope_ev], **data)
     if absent == "review":
@@ -1686,13 +2068,45 @@ def residual_debug_files(app_dir: str, limit: int = 30) -> list[str]:
     return found[:limit]
 
 
-@register("ios.bundle_inventory", "번들 구성 인벤토리 (프레임워크, 프로비저닝 프로파일, 잔존 디버그 파일)", ("ios",))
+_BUILD_SDK = re.compile(r"iphoneos(\d+)(?:\.\d+)*$")
+
+
+def _build_sdk(info: dict[str, Any], min_sdk: int) -> Any:
+    """Info.plist 의 DTSDKName(빌드할 때 Xcode 가 적는 값)을 기준과 비교. 시뮬레이터 빌드와 읽지 못한 값은 확인필요."""
+    name = str(info.get("DTSDKName") or "")
+    ev = [", ".join(f"{k}={info.get(k, '없음')}" for k in ("DTSDKName", "DTPlatformVersion", "DTXcode", "MinimumOSVersion"))]
+    m = _BUILD_SDK.match(name)
+    if m is None:
+        return review(f"빌드 SDK 미확인 (DTSDKName={name or '없음'}) → 배포 IPA 의 Info.plist 에서 DTSDKName 확인", ev)
+    if int(m[1]) < min_sdk:
+        return failed(f"빌드 SDK {name} < iOS {min_sdk} → 최신 SDK 의 보안 동작 미적용, App Store 제출 요건 미달", ev, sdk=int(m[1]))
+    return passed(f"빌드 SDK {name} (기준 iOS {min_sdk}) → App Store 제출 요건 이상의 SDK 로 빌드", ev, sdk=int(m[1]))
+
+
+FILE_SHARING_KEYS = ("UIFileSharingEnabled", "LSSupportsOpeningDocumentsInPlace")
+
+
+def _file_sharing(info: dict[str, Any]) -> Any:
+    """Documents 폴더를 앱 밖에 여는 Info.plist 키 (MASTG-TEST-0303). 켜진 것만으로는 약점이 아니고 그 폴더에 두는 파일의 내용이 정한다."""
+    ev = [", ".join(f"{k}={_compact(info.get(k, '없음'))}" for k in FILE_SHARING_KEYS)]
+    shared = [k for k in FILE_SHARING_KEYS if _truthy(info.get(k))]
+    if shared:
+        return review(f"Documents 폴더 공개 설정 {', '.join(shared)} → 파일 앱·PC 로 열리는 폴더에 민감 파일을 평문으로 두는지 확인", ev, keys=shared)
+    return supported("Documents 폴더 공개 설정 없음 → 파일 앱·PC 연결로는 열리지 않음, App Group·iCloud 저장은 따로 확인", ev)
+
+
+@register("ios.bundle_inventory", "번들 구성 인벤토리 (프레임워크, 프로비저닝 프로파일, 잔존 디버그 파일). min_sdk 를 주면 빌드 SDK 버전만, "
+          "file_sharing 을 주면 Documents 폴더 공개 설정만 판정", ("ios",))
 @_safe
 def bundle_inventory(ctx: CheckContext, params: dict) -> Any:
     bundle, r = _get_bundle(ctx)
     if r:
         return r
     info = bundle.info_plist
+    if "min_sdk" in params:
+        return _build_sdk(info, int(params["min_sdk"]))
+    if params.get("file_sharing"):
+        return _file_sharing(info)
     ev: list[str] = []
     ev.append(f"번들: {bundle.bundle_id or '?'} {info.get('CFBundleShortVersionString', '?')} ({info.get('CFBundleVersion', '?')}), "
               f"실행파일 {bundle.executable_name}, MinimumOSVersion {info.get('MinimumOSVersion', '?')}")
@@ -1752,7 +2166,7 @@ def bundle_inventory(ctx: CheckContext, params: dict) -> Any:
         ev.append(f"프로비저닝 프로파일: {ptype} (Name={mp.get('Name', '?')}, TeamName={mp.get('TeamName', '?')}, "
                   f"기기 {len(devices)}대{exp_s})")
         if devices:
-            ev.append("등록 기기: " + ", ".join(mask(str(d)) for d in list(devices)[:5]))
+            ev.append("등록 기기: " + ", ".join(str(d) for d in list(devices)[:5]))
         if ptype in ("development", "ad-hoc", "enterprise"):
             ev.append(f"{ptype} 프로파일 → App Store 배포 빌드 여부 확인")
     else:
@@ -1763,7 +2177,7 @@ def bundle_inventory(ctx: CheckContext, params: dict) -> Any:
         ev.append(f"잔존 디버그·개발 파일 {len(debug_files)}개: {', '.join(debug_files[:10])}")
     if debug_libs:
         ev.append(f"디버그 전용 라이브러리 잔존: {', '.join(debug_libs)}")
-    for key in ("UIFileSharingEnabled", "LSSupportsOpeningDocumentsInPlace"):
+    for key in FILE_SHARING_KEYS:
         if _truthy(info.get(key)):
             ev.append(f"Info.plist {key}=true → 앱 컨테이너 문서 노출 범위 확인")
     ev += bundle.warnings

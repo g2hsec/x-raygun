@@ -17,14 +17,15 @@ TLS 하한 하향 단계 (NETWORK-03, 앱의 TLS1.0/1.1 수락 여부 확인):
 
 이벤트 (스키마 xraygun.flow/1): response·error (HTTP 플로우당 하나), websocket_message, tls_failed_client (SNI·오류 문구 = 피닝·CA
 미신뢰 증적), tls_established_client (클라이언트 연결당 1회), tcp_end·tcp_error (비HTTP TCP 플로우: 메시지·바이트 수, 내용 미전송).
-전송 전 마스킹 (derive-then-mask): JWT 정보(alg·exp·iat 등)와 토큰 쿼리 키를 원문에서 먼저 추출해 derived 블록에 담고 저장값을 가림.
-  - 헤더 (xraygun_mask_headers): Authorization 류는 스킴 유지 후 비밀값 <masked:N>, Cookie 는 값만, Set-Cookie 는 속성
+전송값 (xraygun_mask_mode): off(기본)는 헤더·URL·쿼리·본문·WebSocket 텍스트를 원문 그대로 전송, full·partial 은 아래 규칙으로 가려 전송.
+어느 모드에서나 JWT 정보(alg·exp·iat 등)와 토큰 쿼리 키를 원문에서 먼저 추출해 derived 블록에 담음 (derive-then-mask).
+  - 헤더 (xraygun_mask_headers, full·partial 에만 적용): Authorization 류는 스킴 유지 후 비밀값 <masked:N>, Cookie 는 값만, Set-Cookie 는 속성
     (Secure·HttpOnly·SameSite 등) 유지 후 값만, 이름이 자격증명을 뜻하는 헤더는 값 전체, 그 밖의 헤더는 값 안의 JWT(X-JWT 등)와
     URL(Referer·Location·Link·Refresh 등의 토큰 쿼리 키·프래그먼트 토큰·userinfo)
   - URL: 토큰 쿼리 키(token·access_token·code·password 등)의 값, 20자 이상 base64url 경로 구간, userinfo
   - 본문·WebSocket 텍스트: 자격증명 키(password·token·secret·otp·card 등)의 JSON·폼·multipart·XML 값
   - JWT: full 은 전체 <masked:N>, partial 은 헤더·클레임 유지 후 서명만 <masked:N> (서명 없는 토큰은 그대로 = alg=none 판정 근거)
-  - 개인정보 패턴·입력 마커는 서버가 판정하도록 남김 (서버가 수집 단계에서 다시 마스킹)
+  - 개인정보 패턴·입력 마커는 서버가 판정하도록 남김 (서버가 수집 단계에서 traffic.mask_mode 에 따라 처리)
 본문: Content-Type 우선 바이너리 판정(그다음 NUL 바이트, 출력 가능 비율), 텍스트는 charset 해석 후 xraygun_body_limit 바이트까지,
   바이너리는 같은 상한까지 base64. 전체 본문의 크기·SHA-256 은 항상 전송, 스트리밍 본문은 present=false·streamed=true.
   Content-Encoding(gzip·deflate·br·zstd)은 msg.content(상한 없는 전체 해제) 대신 raw_content 를 xraygun_body_limit + 4 KiB 까지만
@@ -76,7 +77,7 @@ SCHEMA = "xraygun.flow/1"
 DEFAULT_URL = "http://127.0.0.1:8765/api/flows"
 _EVENT_NAMES: tuple[str, ...] = ("response", "error", "websocket_message", "tls_failed_client", "tls_established_client", "tcp_end", "tcp_error")
 DEFAULT_EVENTS = ",".join(_EVENT_NAMES)
-_MASK_MODES: tuple[str, ...] = ("full", "partial")
+_MASK_MODES: tuple[str, ...] = ("off", "partial", "full")
 _TOKEN_ENV = "XRAYGUN_INGEST_TOKEN"
 REQUEST_BUILD_FAILED = -1          # 요청을 만들 수 없음 (토큰·주소 형식): 재시도해도 같으므로 즉시 실패 계수 (Burp 확장의 상태 -1 과 같은 의미)
 TOKEN_FORMAT_NEED = "줄바꿈·제어 문자 없는 Latin-1 문자열 필요"
@@ -113,21 +114,34 @@ _MASKED_HEADERS = frozenset({
     "x-amz-security-token", "x-csrf-token", "x-xsrf-token", "x-session-id", "x-session-token", "x-refresh-token",
 })
 _AUTH_SCHEMES = ("bearer", "basic", "digest", "token", "apikey", "negotiate", "ntlm", "hoba", "oauth", "mutual")
-# 서버(xraygun.flows.masking)와 같은 키 규칙 (독립 모듈이므로 원문을 복제)
+# 서버(xraygun.flows.masking)와 같은 키 규칙 (독립 모듈이므로 원문을 복제; passphrase·api_key 키의 본문 값은 서버가 저장 전에 가린다)
 _TOKEN_PARAM_RX = re.compile(r"(?i)^(token|access_token|id_token|refresh_token|session|sid|jsessionid|api_key|apikey|key|password|pwd|pass|otp|"
                              r"code|auth|secret)$")
 _SENSITIVE_KEY_RX = re.compile(r"(?i)(password|passwd|pwd|pin|otp|secret|token|authorization|card|cvv|ssn|rrn|jumin|주민|계좌|비밀번호)")
 _JWT_RX = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*)?")
+# 본문에서 토큰을 찾을 때: 단어 중간의 시작은 512자까지만 본다 (eyJ 가 이어지는 긴 본문에서 길이의 제곱 시간 방지). 퍼센트·JSON 이스케이프 뒤는 단어 중간이 아니다
+_JWT_SCAN_RX = re.compile(r"eyJ(?:(?:(?<![A-Za-z0-9_-]eyJ)|(?<=%[0-9A-Fa-f]{2}eyJ)|(?<=\\[bfnrt]eyJ)|(?<=\\u[0-9A-Fa-f]{4}eyJ))[A-Za-z0-9_-]{8,}"
+                          r"|[A-Za-z0-9_-]{8,512})\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*)?")
 _PLACEHOLDER_RX = re.compile(r"<masked:\d+>")
 _PARTIAL_JWT_RX = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.<masked:\d+>")
 _LONG_SEGMENT_RX = re.compile(r"^[A-Za-z0-9_-]{20,}$")
 _URL_HEADERS = frozenset({"referer", "location", "content-location", "link", "refresh", "origin"})
-# 토큰 키 자리의 공개 API 키 형식 (Google AIza…, Mapbox pk.…, Stripe pk_live_/pk_test_): 값은 그대로 마스킹, 키 이름만 derived 로 전달
+# 토큰 키 자리의 공개 API 키 형식 (Google AIza…, Mapbox pk.…, Stripe pk_live_/pk_test_): 값은 다른 토큰과 같이 다루고 키 이름만 derived 로 전달
 _PUBLIC_KEY_RX = re.compile(r"^(AIza[0-9A-Za-z_-]{35}|pk\.[A-Za-z0-9._-]{20,}|pk_(?:live|test)_[A-Za-z0-9]{10,})$")
 _URL_IN_TEXT_RX = re.compile(r"(?i)(?<![A-Za-z0-9+.-])[a-z][a-z0-9+.-]{0,30}://[^\s<>\"'`]+")
 _JSON_SCALAR_RX = re.compile(r'"(?P<key>(?:[^"\\]|\\.){1,64})"(?P<sep>\s*:\s*)(?P<val>"(?:[^"\\]|\\.)*"|-?\d[\d.eE+-]*|true|false|null)')
+# 비밀 키의 배열 값 "키": ["값", …] (checks/adb.py mask_json_lists 와 같은 규칙; 이 파일은 단독 실행이라 따로 둔다)
+_JSON_LIST_RX = re.compile(r'"(?P<key>(?:[^"\\]|\\.){1,64})"\s*:\s*(?P<open>\[[\s\[]*)')
+_JSON_TOKEN_RX = re.compile(r'(?P<text>"(?:[^"\\]|\\[\s\S])*(?:"|\\?\Z))(?P<name>\s*:)?|(?P<open>[\[{])|(?P<close>[\]}])|'
+                            r'(?P<bare><(?:masked|marker):\d+(?: \([a-z0-9-]+\))?>|[^\s\[\]{}",:]+)')
+_JSON_BARE_LIMIT = 16
+_JSON_NUMBER_RX = re.compile(r"-?\d[\d.eE+-]*|<(?:masked|marker):\d+(?: \([a-z0-9-]+\))?>")
+# 배열 원소 중 서버의 민감 패턴이 가리고 근거로 기록할 값: 주민등록번호, 카드번호, 휴대폰번호, 이메일, 국제 전화번호
+_PERSONAL_VALUE_RX = re.compile(r"\d{6}-[1-4]\d{6}|(?:\d{4}[- ]){3}\d{4}|01[016789]-?\d{3,4}-?\d{4}|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|\+\d{9,14}")
 _FORM_PAIR_RX = re.compile(r"(?P<key>[^&=\s]{1,64})=(?P<val>[^&\s]*)")
-_MULTIPART_RX = re.compile(r'(?P<head>Content-Disposition:[^\r\n]*\bname="(?P<key>[^"]{1,64})"[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*\r?\n)'
+# 줄 처음에서만 시작하고 길이·머리 수를 제한한다: 이름이 여러 번 나오거나 빈 줄이 없는 본문에서 길이의 세제곱 시간이 걸린다
+_MULTIPART_RX = re.compile(r'(?m:^)(?P<head>Content-Disposition:[^\r\n]{0,256}?\bname="(?P<key>[^"\r\n]{1,64})"[^\r\n]{0,1024}\r?\n'
+                           r'(?:[^\r\n]+\r?\n){0,16}\r?\n)'
                            r'(?P<val>[^\r\n]*)', re.I)
 _XML_ELEMENT_RX = re.compile(r"<(?P<key>[A-Za-z_][\w.:-]{0,63})(?P<attrs>\s[^<>]*)?>(?P<val>[^<>]{1,4096})</(?P=key)>")
 _CHARSET_RX = re.compile(r"charset\s*=\s*[\"']?([A-Za-z0-9._:-]+)", re.I)
@@ -160,7 +174,7 @@ class ForwarderSettings:
               "insecure_env_proxy")
 
     def __init__(self, *, url: str = DEFAULT_URL, token: str = "", session: str = "auto", body_limit: int = 262144,
-                 mask_headers: bool = True, mask_mode: str = "full", batch_size: int = 20, batch_ms: int = 200, queue: int = 10000,
+                 mask_headers: bool = True, mask_mode: str = "off", batch_size: int = 20, batch_ms: int = 200, queue: int = 10000,
                  events: frozenset[str] | None = None, insecure_env_proxy: bool = False) -> None:
         self.url = url
         self.token = token
@@ -205,9 +219,9 @@ def settings_from_options(options: Any) -> ForwarderSettings:
     parts = urllib.parse.urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise SettingsError(f"xraygun_url 은 http:// 또는 https:// 주소 (현재 값: {url!r})")
-    mode = str(opt("xraygun_mask_mode", "full") or "full").strip().lower()
+    mode = str(opt("xraygun_mask_mode", "off") or "off").strip().lower()
     if mode not in _MASK_MODES:
-        raise SettingsError(f"xraygun_mask_mode 는 full 또는 partial (현재 값: {mode!r})")
+        raise SettingsError(f"xraygun_mask_mode 는 off, partial 또는 full (현재 값: {mode!r})")
     numbers: dict[str, int] = {}
     for name, default in (("xraygun_body_limit", 262144), ("xraygun_batch_size", 20), ("xraygun_batch_ms", 200), ("xraygun_queue", 10000)):
         raw = opt(name, default)
@@ -295,7 +309,7 @@ def _b64url_json(segment: str) -> dict[str, Any] | None:
     try:
         raw = base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
         value = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
 
@@ -323,7 +337,7 @@ def _derive_jwt(text: str, where: str, out: list[dict[str, Any]], limit: int = 1
     """원문에서 JWT 를 찾아 서명값 없이 파생 정보만 out 에 추가: {where, alg, typ, kid, exp, iat, nbf, aud, age_hours, signed}."""
     if not text or "eyJ" not in text:
         return
-    for m in _JWT_RX.finditer(text):
+    for m in _JWT_SCAN_RX.finditer(text):
         if len(out) >= limit:
             return
         parts = _jwt_parts(m.group(0))
@@ -375,7 +389,7 @@ def _mask_jwts_in_text(text: str, mode: str) -> str:
             return token                                   # JWT 가 아닌 eyJ 문자열은 키 규칙에 맡긴다
         return _mask_jwt(token, mode)
 
-    return _JWT_RX.sub(repl, text)
+    return _JWT_SCAN_RX.sub(repl, text)
 
 
 # ---------------------------------------------------------------------------- 헤더·URL·본문 마스킹
@@ -420,12 +434,12 @@ def _mask_header_urls(name: str, value: str, mode: str, token_params: list[str])
 
 def _mask_header_pairs(headers: list[list[str]], mode: str, enabled: bool = True, token_params: list[str] | None = None) -> list[list[str]]:
     """[이름, 값] 목록 (순서·중복 유지). 자격증명 헤더는 _mask_header_value, 그 밖의 헤더는 값 안의 JWT(_mask_jwts_in_text)와 URL
-    (_mask_header_urls)을 가린다. token_params 를 주면 헤더 URL 의 토큰 쿼리 키를 모은다. enabled=False 면 원문 사본
-    (xraygun_mask_headers=false, 서버 수집 단계에서 마스킹)."""
+    (_mask_header_urls)을 가린다. token_params 를 주면 헤더 URL 의 토큰 쿼리 키를 모은다. enabled=False 또는 off 모드면 원문 사본
+    (xraygun_mask_headers=false 는 서버 수집 단계에서 traffic.mask_mode 에 따라 처리)."""
     params = token_params if token_params is not None else []
     out: list[list[str]] = []
     for name, value in headers:
-        if enabled:
+        if enabled and mode != "off":
             if _header_needs_mask(name):
                 value = _mask_header_value(name, value, mode)
             else:
@@ -509,9 +523,40 @@ def _looks_like_form(text: str, content_type: str) -> bool:
     return "=" in sample and "{" not in sample and "<" not in sample and " " not in sample and "\n" not in sample
 
 
+def _mask_json_lists(text: str, mode: str) -> str:
+    """자격증명 키의 JSON 배열 값: 닫힐 때까지 중첩 배열과 객체 안의 값까지 가린다. 첫 원소가 객체인 레코드 목록은 안쪽 키를 따로 본다.
+    개인정보 형식의 값은 서버가 가리면서 근거로 기록하도록 남긴다."""
+    pieces: list[str] = []
+    copied = at = 0
+    while "[" in text and (m := _JSON_LIST_RX.search(text, at)):
+        at = m.end()
+        first = _JSON_TOKEN_RX.match(text, at)
+        if first is None or first["open"] or first["close"] or first["name"] or not _sensitive_key(m["key"]):
+            continue
+        nesting, bare = ["["] * m["open"].count("["), 0
+        for token in _JSON_TOKEN_RX.finditer(text, at):
+            at = token.end()
+            if token["open"]:
+                nesting.append(token["open"])
+            elif token["close"]:
+                nesting.pop()
+                if not nesting:
+                    break
+            elif not (token["name"] and nesting[-1] == "{"):
+                raw = token["text"] or token["bare"]
+                value = raw[1:].removesuffix('"') if token["text"] else raw
+                if value and raw not in ("null", "true", "false") and not _is_placeholder(value) and not _PERSONAL_VALUE_RX.fullmatch(value):
+                    pieces += [text[copied:token.start()], f'"{_mask_secret_value(value, mode)}"', token["name"] or ""]
+                    copied = at
+                bare += bool(token["bare"]) and raw not in ("null", "true", "false") and not _JSON_NUMBER_RX.fullmatch(raw)
+                if bare >= _JSON_BARE_LIMIT:
+                    break
+    return "".join(pieces) + text[copied:]
+
+
 def _mask_text(text: str, mode: str, content_type: str = "") -> str:
-    """본문·WebSocket 텍스트: JWT → 자격증명 키의 JSON·폼·multipart·XML 값 순서로 가린다 (개인정보 패턴·마커는 서버 몫)."""
-    if not text:
+    """본문·WebSocket 텍스트: JWT → 자격증명 키의 JSON·폼·multipart·XML 값 순서로 가린다 (개인정보 패턴·마커는 서버 몫). off 는 원문."""
+    if not text or mode == "off":
         return text
     text = _mask_jwts_in_text(text, mode)
     low_ct = content_type.lower()
@@ -527,6 +572,7 @@ def _mask_text(text: str, mode: str, content_type: str = "") -> str:
 
     if "{" in text or "[" in text:
         text = _JSON_SCALAR_RX.sub(json_repl, text)
+        text = _mask_json_lists(text, mode)
     if _looks_like_form(text, content_type):
         def form_repl(m: re.Match[str]) -> str:
             key = urllib.parse.unquote_plus(m.group("key"))
@@ -881,7 +927,8 @@ def _snap_bytes(snap: dict[str, Any]) -> int:
 # ---------------------------------------------------------------------------- 작업 스레드 쪽 정규화
 
 def build_event(snap: dict[str, Any], settings: ForwarderSettings, *, source: dict[str, Any] | None = None) -> dict[str, Any]:
-    """후크 스냅숏 → xraygun.flow/1 이벤트 사전 (파생 정보 추출 후 마스킹). 이미 완성된 이벤트(kind=event)는 공통 필드만 채운다."""
+    """후크 스냅숏 → xraygun.flow/1 이벤트 사전 (파생 정보 추출 후 마스킹, off 는 원문 전송에 파생 정보는 full 과 같음). 이미 완성된
+    이벤트(kind=event)는 공통 필드만 채운다."""
     cfg = snap.get("cfg") or {}
     session = cfg.get("session", settings.session)
     if snap.get("kind") == "event":
@@ -899,9 +946,12 @@ def build_event(snap: dict[str, Any], settings: ForwarderSettings, *, source: di
         if "eyJ" in value:
             low = name.lower()
             _derive_jwt(value, low if low in ("authorization", "cookie") else f"header:{low}", jwt)
-    path = _mask_path(req.get("path") or "/", mode, token_params)
-    url = _mask_url(req.get("url") or "", mode, token_params)
-    pretty_url = _mask_url(req.get("pretty_url") or req.get("url") or "", mode, token_params)
+    raw_target = (req.get("path") or "/", req.get("url") or "", req.get("pretty_url") or req.get("url") or "")
+    path = _mask_path(raw_target[0], mode, token_params)
+    url = _mask_url(raw_target[1], mode, token_params)
+    pretty_url = _mask_url(raw_target[2], mode, token_params)
+    if mode == "off":                                  # 위 호출에서 토큰 쿼리 키만 쓰고 값은 원문
+        path, url, pretty_url = raw_target
     _base, _q, query_raw = (req.get("path") or "").partition("?")
     public_keys: list[str] = []
     for _k, value in urllib.parse.parse_qsl(query_raw, keep_blank_values=True):
@@ -987,7 +1037,7 @@ def _strip_bodies(evt: dict[str, Any]) -> dict[str, Any]:
 def _detail(body: bytes) -> str:
     try:
         value = json.loads(body.decode("utf-8", "replace"))
-    except ValueError:
+    except (ValueError, RecursionError):
         return body.decode("utf-8", "replace").strip()[:200]
     if isinstance(value, dict) and value.get("detail") is not None:
         return str(value["detail"])[:200]
@@ -1013,7 +1063,7 @@ def _event_bytes(evt: dict[str, Any]) -> int:
 
 
 class XraygunForwarder:
-    """mitmproxy 애드온. 후크는 참조만 담아 큐에 넣고, 전용 스레드가 정규화·마스킹·배치·전송을 맡는다.
+    """mitmproxy 애드온. 후크는 참조만 담아 큐에 넣고, 전용 스레드가 정규화·마스킹(xraygun_mask_mode)·배치·전송을 맡는다.
 
     계수: sent (서버가 수락한 배치의 이벤트 수), failed (서버가 거부해 전송하지 못한 이벤트 수), dropped (큐 포화·용량 상한·정규화
     오류로 버린 이벤트 수), rejected (서버 응답 rejected 항목 수), posts (성공한 POST 수), held (연결 실패로 보존 중인 이벤트 수).
@@ -1064,9 +1114,9 @@ class XraygunForwarder:
         loader.add_option("xraygun_token", str, "", "수집 Bearer 토큰 (비우면 환경 변수 XRAYGUN_INGEST_TOKEN, 명령줄 지정은 프로세스 목록에 노출)")
         loader.add_option("xraygun_session", str, "auto", "캡처 세션 id (auto: 서버의 활성 세션)")
         loader.add_option("xraygun_body_limit", int, 262144, "메시지별 전송 본문 상한 바이트 (전체 본문의 크기·SHA-256 은 항상 전송)")
-        loader.add_option("xraygun_mask_headers", bool, True, "자격증명 헤더 값 마스킹 (false 이면 원문 전송, 서버 수집 단계에서 마스킹)")
-        loader.add_option("xraygun_mask_mode", str, "full", "마스킹 수준 full | partial (partial: JWT 헤더·클레임 유지, 서명만 마스킹)",
-                          choices=list(_MASK_MODES))
+        loader.add_option("xraygun_mask_headers", bool, True, "자격증명 헤더 값 마스킹 (xraygun_mask_mode 가 partial·full 일 때만 적용, false 이면 원문 전송)")
+        loader.add_option("xraygun_mask_mode", str, "off", "전송값 off | partial | full (off: 원문, partial: JWT 헤더·클레임 유지·서명만 "
+                          "마스킹, full: 비밀값 전체 마스킹)", choices=list(_MASK_MODES))
         loader.add_option("xraygun_batch_size", int, 20, "배치당 이벤트 수 (1 이상 500 이하)")
         loader.add_option("xraygun_batch_ms", int, 200, "배치 최대 대기 시간 ms")
         loader.add_option("xraygun_queue", int, 10000, "전송 대기열 상한 (초과 이벤트 폐기)")
@@ -1623,8 +1673,9 @@ async def _selftest_cases(sink: _Sink, results: list[str]) -> XraygunForwarder:
     addon = XraygunForwarder(sleep=lambda seconds: time.sleep(min(seconds, 0.02)))     # 재시도 대기는 짧게 (판정과 무관)
     os.environ.pop(_TOKEN_ENV, None)
     with taddons.context(addon) as tctx:
+        check("기본 전송값 원문", addon.settings.mask_mode == "off", addon.settings.mask_mode)
         tctx.configure(addon, xraygun_url=sink.url, xraygun_session="selftest", xraygun_body_limit=48, xraygun_batch_size=4,
-                       xraygun_batch_ms=30, xraygun_token="selftest-token-0123456789")
+                       xraygun_batch_ms=30, xraygun_token="selftest-token-0123456789", xraygun_mask_mode="full")
         check("옵션 등록·검증", addon.settings.url == sink.url and addon.settings.batch_size == 4 and addon.settings.body_limit == 48)
         try:
             tctx.configure(addon, xraygun_batch_size=0)
@@ -1812,7 +1863,7 @@ async def _selftest_cases(sink: _Sink, results: list[str]) -> XraygunForwarder:
         check("TLS 통과 TCP 대기", await _wait_for(lambda: tcp_tls.id in {x.get("flow_id") for x in sink.accepted()}))
         check("TLS 통과 TCP payload_tls", next(x for x in sink.accepted() if x.get("flow_id") == tcp_tls.id).get("payload_tls") is True)
 
-        # (9) partial 모드: JWT 헤더·클레임 유지, 서명만 마스킹 / full 모드: 전체 마스킹, 파생 정보는 두 모드 모두 유지
+        # (9) partial 모드: JWT 헤더·클레임 유지, 서명만 마스킹 / full 모드: 전체 마스킹 / off 모드: 원문 전송, 파생 정보는 모든 모드에서 유지
         token = _jwt({"sub": "user-1", "iat": 1700000000, "exp": 1700003600})
         signature = token.rsplit(".", 1)[1]
         unsigned = _jwt({"sub": "user-2"}, alg="none", signature="")
@@ -1838,6 +1889,34 @@ async def _selftest_cases(sink: _Sink, results: list[str]) -> XraygunForwarder:
               and any(j["alg"] == "none" and j["signed"] is False for j in jwt_info), str(jwt_info))
         q_auth = dict((k.lower(), v) for k, v in by_id[q.id]["request"]["headers"])["authorization"]
         check("full: JWT 전체 마스킹", q_auth == f"Bearer <masked:{len(token)}>" and by_id[q.id]["derived"]["jwt"][0]["exp"] == 1700003600, q_auth)
+
+        def open_flow() -> Any:
+            r = tflow.tflow(resp=True, ws=True)
+            r.request.path = "/v1/login?access_token=abcdef0123456789&lang=ko"
+            r.request.headers["authorization"] = f"Bearer {token}"
+            r.request.headers["cookie"] = "sid=s3cr3t-cookie"
+            r.request.headers["content-type"] = "application/x-www-form-urlencoded"
+            r.request.content = b"user=alice&password=hunter2"
+            r.response.headers["content-type"] = "application/json"
+            r.response.content = json.dumps({"id_token": token, "otp": "482913"}).encode()
+            r.websocket.messages[-1].content = b'{"password":"hunter2"}'
+            return r
+
+        o_full, o_off = open_flow(), open_flow()
+        addon.websocket_message(o_full)
+        check("off: full 비교 이벤트 대기", await _wait_for(lambda: o_full.id in {x.get("flow_id") for x in sink.accepted()}))
+        tctx.configure(addon, xraygun_mask_mode="off")
+        addon.websocket_message(o_off)
+        check("off: 원문 이벤트 대기", await _wait_for(lambda: o_off.id in {x.get("flow_id") for x in sink.accepted()}))
+        by_id = {x.get("flow_id"): x for x in sink.accepted()}
+        o_evt, f_evt = by_id[o_off.id], by_id[o_full.id]
+        check("off: 헤더·URL·쿼리 원문", o_evt["request"]["headers"] == [list(kv) for kv in o_off.request.headers.items(multi=True)]
+              and o_evt["request"]["path"] == o_off.request.path and o_evt["request"]["url"] == o_off.request.url
+              and ["access_token", "abcdef0123456789"] in o_evt["request"]["query"], str(o_evt["request"]))
+        check("off: 본문·WebSocket 원문", o_evt["request"]["body"]["text"] == "user=alice&password=hunter2"
+              and o_evt["response"]["body"]["text"] == o_off.response.text and o_evt["websocket_message"]["text"] == '{"password":"hunter2"}')
+        check("off: 파생 정보는 full 과 같음", o_evt["derived"] == {**f_evt["derived"], "mask_mode": "off"} and bool(o_evt["derived"]["jwt"])
+              and o_evt["derived"]["token_params"] == ["access_token"] and "hunter2" not in json.dumps(f_evt), str(o_evt["derived"]))
 
         # (10) 토큰 헤더: 옵션 값, 환경 변수 XRAYGUN_INGEST_TOKEN
         before = len(sink.records)

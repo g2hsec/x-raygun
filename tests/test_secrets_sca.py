@@ -9,6 +9,7 @@ if str(ROOT) not in sys.path:  # 패키지를 설치하지 않은 환경에서�
     sys.path.insert(0, str(ROOT))
 
 import io
+import json
 import re
 import shutil
 import struct
@@ -19,7 +20,6 @@ import pytest
 
 from xraygun.checks import REGISTRY, CheckContext, get_check
 from xraygun.checks import sca, secrets
-from xraygun.checks.base import mask
 from xraygun.checks.secrets import iter_binary_strings, scan_text, shannon_entropy
 from xraygun.models import CheckItem, Target
 
@@ -32,8 +32,16 @@ AWS_SECRET = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
 GOOGLE_KEY = "AIzaSyD-FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAK"
 SLACK = "xoxb-123456789012-ABCDEFGHIJKLMNOPQRSTUVWX"
 HIGH_ENTROPY = "q7Zr2pL9xV4sW8nB1kM6tY3uH0jF5gD2"
+KEY16 = "vB7k2Nq9Xw4Zt6Lm"                 # 이름으로는 나오지 않는 16자 값
 JWT = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+ANON_JWT = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" + ".eyJyb2xlIjoiYW5vbiJ9.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"      # {"role":"anon"}
+MAPBOX_PUBLIC = "pk" + ".eyJ1IjoiZml4dHVyZSJ9.fixture0fixture0"                                                               # {"u":"fixture"}
 PEM_BODY = "MIIEowIBAAKCAQEAfakefakefakefakefakefakefakefakefake"
+# 형식만 맞춘 가짜 LLM 서비스 키 (문자·숫자 순열)
+FAKE_CHARS = "aB3dE6gH9jK2mN5pQ8sT1vW4yZ7" * 8
+OPENAI_KEY = "sk-proj-" + FAKE_CHARS[:74] + "T3BlbkFJ" + FAKE_CHARS[3:77]
+ANTHROPIC_KEY = "sk-ant-api03-" + FAKE_CHARS[:93] + "AA"
+HF_TOKEN = "hf_" + re.sub(r"\d", "x", FAKE_CHARS)[:34]
 
 
 # ---------------------------------------------------------------------------
@@ -103,6 +111,7 @@ def install_fake_post(monkeypatch, vulns_by_name: dict[str, list[str]] | None = 
         return FakeResponse({"results": results}, status)
 
     monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(sca, "osv_tls_context", lambda: True)         # 이 PC 의 인증서 목록과 무관하게 실행 (tests/test_osv_tls.py 에서 시험)
     return calls
 
 
@@ -126,9 +135,13 @@ RULE_CASES = [
     (f"aws_access_key_id = {AWS_KEY}", "AWS Access Key ID", AWS_KEY),
     (f"aws_secret_access_key = {AWS_SECRET}", "AWS Secret Access Key", AWS_SECRET),
     (f'String googleKey = "{GOOGLE_KEY}";', "Google API 키", GOOGLE_KEY),
+    ('String KAKAO_APP_KEY = "3f8a1c9e7b24d605af1e8c7d2b6394f0";', "SDK 앱 키", "3f8a1c9e7b24d605af1e8c7d2b6394f0"),
+    (f'String push = "AAAAx7k2m9q:APA91b{"Hx9KdQm2pL" * 13}";', "FCM 서버 키", "AAAAx7k2m9q:APA91b" + "Hx9KdQm2pL" * 13),
     ('<string name="db">https://sample-fixture-default-rtdb.firebaseio.com</string>', "Firebase Realtime Database URL",
      "sample-fixture-default-rtdb"),
     ('"https://app-1234.asia-southeast1.firebasedatabase.app/users"', "Firebase Realtime Database URL", "app-1234"),
+    ('"https://fixture-files.s3.ap-northeast-2.amazonaws.com/a.png"', "클라우드 저장소 주소", "fixture-files.s3"),
+    ('"gs://app-1234.appspot.com"', "클라우드 저장소 주소", "app-1234.appspot.com"),
     ('{"type": "service_account", "private_key": "-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\\n-----END PRIVATE KEY-----\\n"}',
      "GCP 서비스 계정 private_key", "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC"),
     (f'slack = "{SLACK}"', "Slack 토큰", SLACK),
@@ -140,6 +153,8 @@ RULE_CASES = [
      "github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz"),
     (f'key = "-----BEGIN RSA PRIVATE KEY-----\\n{PEM_BODY}\\n"', "PEM 개인키 블록", PEM_BODY),
     (f'val jwt = "{JWT}"', "JWT 토큰", JWT),
+    (f'val anon = "{ANON_JWT}"', secrets.ANON_KEY, ANON_JWT),
+    (f'val map = "{MAPBOX_PUBLIC}"', "Mapbox 공개 토큰", MAPBOX_PUBLIC),
     (f'private static final String CLIENT_SECRET = "{HIGH_ENTROPY}";', "시크릿 변수 고엔트로피 리터럴", HIGH_ENTROPY),
     (f'val apiKey: String = "{HIGH_ENTROPY}"', "시크릿 변수 고엔트로피 리터럴", HIGH_ENTROPY),
     (f'NSString *authToken = @"{HIGH_ENTROPY}";', "시크릿 변수 고엔트로피 리터럴", HIGH_ENTROPY),
@@ -152,17 +167,40 @@ RULE_CASES = [
     ('String 비밀번호 = "Qwerty!2345";', "한국어 비밀번호·인증키 할당", "Qwerty!2345"),
     ("인증키: ABCD1234efgh5678", "한국어 비밀번호·인증키 할당", "ABCD1234efgh5678"),
     ("패스워드='P@ssw0rd99'", "한국어 비밀번호·인증키 할당", "P@ssw0rd99"),
+    (f'val llm = "{OPENAI_KEY}"', "OpenAI API 키", OPENAI_KEY),
+    (f'val llm = "{ANTHROPIC_KEY}"', "Anthropic API 키", ANTHROPIC_KEY),
+    (f'val hub = "{HF_TOKEN}"', "Hugging Face 토큰", HF_TOKEN),
+    ('SQLiteDatabase.openOrCreateDatabase(file, "Tr0ub4dor-fixture", null);', "하드코딩 DB 암호화 키", "Tr0ub4dor-fixture"),
+    (f'private static final String AES_KEY = "{KEY16}";', "하드코딩 암호화 키", KEY16),
+    ('static final String HMAC_KEY = "00112233445566778899aabbccddeeff";', "하드코딩 암호화 키", "00112233445566778899aabbccddeeff"),
+    ('private const val ENC_KEY: String = "k9!Fq2#Lz8"', "하드코딩 암호화 키", "k9!Fq2#Lz8"),
+    (f'.field private static final AES_KEY:Ljava/lang/String; = "{KEY16}"', "하드코딩 암호화 키", KEY16),
+    (f'<string name="aes_key">{KEY16}</string>', "하드코딩 암호화 키", KEY16),
+    (f"app.aes.key={KEY16}", "하드코딩 암호화 키", KEY16),
+    ('new SecretKeySpec(Base64.decode("bXlGaXh0dXJlS2V5MTIzNA==", 0), "AES");', "하드코딩 암호화 키", "bXlGaXh0dXJlS2V5MTIzNA=="),
+    ('ks.load(in, "Fixture2024!".toCharArray());', "하드코딩 키 저장소·키 유도 비밀번호", "Fixture2024!"),
+    ('new PBEKeySpec("fixture1".toCharArray(), salt, 1000, 256);', "하드코딩 키 저장소·키 유도 비밀번호", "fixture1"),
+    ('r.header("Authorization", "Basic YWRtaW46Rml4dHVyZSEyMw==");', "Basic 인증 헤더 자격증명", "(admin:Fixture!23)"),
+    ('api.login("admin", "Fixture99x");', "하드코딩 비밀번호", "Fixture99x"),
+    ('api.loginWithEmailAndPassword("a@example.org", "Fixture99x");', "하드코딩 비밀번호", "Fixture99x"),
+    (f'if (password.equals("{KEY16}")) {{', "시크릿 변수 고엔트로피 리터럴", KEY16),
+    (f'if ("{KEY16}".equals(password)) {{', "하드코딩 비밀번호", KEY16),
+    (f'if (etPassword.getText().toString().equals("{KEY16}")) {{', "하드코딩 비밀번호", KEY16),
+    (f'if user.password == "{KEY16}" {{', "하드코딩 비밀번호", KEY16),
+    ('Credentials.basic("fixture", "s3cret")', "하드코딩 비밀번호", "s3cret"),
+    (f'm.put("client_secret", "{HIGH_ENTROPY}");', "시크릿 이름의 인자 리터럴", HIGH_ENTROPY),
+    (f'mapOf("client_secret" to "{HIGH_ENTROPY}")', "시크릿 이름의 인자 리터럴", HIGH_ENTROPY),
 ]
 
 
 @pytest.mark.parametrize("line,rule,raw", RULE_CASES, ids=[c[1] + "/" + str(i) for i, c in enumerate(RULE_CASES)])
-def test_each_rule_detects_and_masks(line, rule, raw):
-    hits = scan_text(line, "src/App.java")
+def test_each_rule_detects_and_shows_the_value(line, rule, raw):
+    location = "src/App.java" if any(mark in line for mark in "\"'") else "app.properties"      # 따옴표 없는 값은 설정 파일의 표기이다
+    hits = scan_text(line, location)
     assert len(hits) == 1, hits
     ev = hits[0]
-    assert ev.startswith("src/App.java:1: " + rule + " "), ev
-    assert raw not in ev, ev                      # 원문 값은 마스킹으로 가려짐
-    assert "*" in ev
+    assert ev.startswith(f"{location}:1: {rule} "), ev
+    assert raw in ev, ev
 
 
 def test_all_builtin_rules_covered_by_cases():
@@ -186,12 +224,106 @@ NEGATIVE_CASES = [
     "opacity_token = opacity_tokens[0]",
     "AKIAIOSFODNN7EXAMPLEXYZ",                        # 경계 불일치 (키 길이 초과)
     f"checksum = {AWS_SECRET}",                       # aws 문맥·시크릿 키워드 없는 40자 문자열
+    'String AES_KEY_ALIAS = "fixture_aes_key_v2_2021";',                   # 키 이름의 별칭
+    'String ENC_KEY = "enc_key";',                                         # 저장 이름
+    'String aesKey = "AES/GCM/NoPadding";',                                # 알고리즘 표기
+    'String signKey = "HmacSHA256";',
+    'String designKey = "Zk7Lq2vNw9Tb4XcR";',                              # sign 이 들어간 다른 낱말
+    "int AES_KEY_SIZE = 256;",
+    "encKey = settings.key2024x",                                          # 따옴표 없는 식
+    "CRYPT_KEY = 0x00000100",
+    "ks.load(null, null);",
+    'ks.load(in, "changeit".toCharArray());',                              # 공개된 JDK 기본값
+    "ks.load(in, pw.toCharArray());",
+    'new SecretKeySpec(key.getEncoded(), "AES");',
+    '"Basic Authentication required for this resource"',
+    '"Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="',                                # RFC 7617 의 예시
+    'if (password.equals("password")) {',
+    'if (type.equals("textPassword")) {',
+    'login("kakao", "profile_nickname");',
+    'track("login", "Step2Done99");',
+    'logInfo("Sync", "step1:Done!2");',                                    # log_?in 으로 시작하는 다른 이름
+    'Logger.logInfo("Player", "Buffering 50% done, Track 2");',
+    'analytics.logInteraction("home", "Banner_01 Clicked");',
+    'logInstall("ga4", "v1.2.3-Release"); logInit("Ads", "AdMob-SDK:22.6.0"); logIndex("search", "Top-10 Result");',
+    'signInt("a", "Sha256-Digest"); signInButton("Google", "Continue with Google (v2)");',
+    'loginWith("google", "OAuth2.0"); signInWithProvider("apple.com", "OAuth2-Apple");',
+    'response.authenticate("Digest", "MD5-sess,Auth");',
+    'KeyStore ks = KeyStore.getInstance("AndroidKeyStore"); ks.load(null, "x".toCharArray());',      # 저장소를 열지 않으므로 비밀번호가 쓰이지 않는다
+    'static final String SIGNATURE_KEY = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEo8vL2k3n5m1";',           # 공개키
+    'static final String PUBLIC_SIGN_KEY = "00112233445566778899aabbccddeeff";',
+    'static final String SECRET_KEY = "/v2/secret/key/issue";',            # 경로
+    "aesKey = keys!!.aes256Master",                                        # Kotlin·Swift·JS 의 식
+    "aesKey = bundle!.key256.data",
+    "this.encKey = o.key256||this.defaultKey1",
+    "signingKey = baseKey256+saltValue1",
+    'i.putExtra("api_key", "api_key");',
 ]
 
 
 @pytest.mark.parametrize("line", NEGATIVE_CASES)
 def test_negative_lines_not_flagged(line):
-    assert scan_text(line) == []
+    assert scan_text(line, "src/App.kt") == [] and scan_text(line, "src/App.java") == []
+
+
+# 키·비밀번호 자리의 값이지만 이름·문구·규칙일 수도 있는 줄: 취약으로 단정하지 않고 확인할 후보로 남긴다
+SUSPECT_CASES = [
+    ('static final String AES_KEY = "AcmeShopAes256Key";', "Keystore.java"), ('static final String AES_KEY = "myFixtureKey1234";', "Keys.java"),
+    ('.field public static final ENC_KEY:Ljava/lang/String; = "AcmeShopAes256Key"', "Keys.smali"), ('static final String SIGN_KEY = "sign_v2_hmac_sha256";', "Keys.java"),
+    ('static final String ENC_KEY = "ENC_KEY_7f3a";', "Keys.java"), ('{"encryption_key": "Tap 3 times to Copy"}', "assets/en.json"),
+    ('{"signature_key": "Ed25519-SHA512"}', "assets/en.json"), ("aes_key=256bits-AES-GCM", "app.cfg"),
+    ('rules.put("password", "required|min:8|max:20");', "Rules.java"), ('errors.put("password", "Use 8 to 20 Characters");', "Rules.java"),
+    ('errors.put("invalid_secret", "ERR_4012:Secret");', "Rules.java"), ('mapOf("sign_key" to "SHA256withRSA/PSS")', "Rules.kt"),
+    ('b.set("login_token", "Type:Kakao#1");', "Track.java"), ('strings.put("password", "Password (8+ chars)");', "Text.java"),
+    ('if (password.equals("Password1!")) { showWeak(); }', "Weak.java"), ('if (mode.password().equals("Numeric#4")) {', "Mode.java"),
+    ('api.login("admin", "Tap 3 times to Copy");', "Login.java"),
+]
+
+
+def suspects_of(line: str, location: str) -> list[str]:
+    scanner = secrets.SecretScanner()
+    scanner.scan_code(line.splitlines(), location)
+    assert scanner.hits == {}, scanner.hits
+    return scanner.suspects
+
+
+@pytest.mark.parametrize("line, location", SUSPECT_CASES)
+def test_names_and_texts_at_a_secret_position_are_only_candidates(line, location):
+    assert suspects_of(line, location) == [f"{location}:1: {line}"]
+
+
+@pytest.mark.parametrize("line", [
+    'assertTrue(vm.login("user", "Abcd1234!"));', f'assertTrue("{KEY16}".equals(password));', 'req.addHeader("Authorization", "Basic YWRtaW46Rml4dHVyZSEyMw==");',
+    'SQLiteDatabase.openOrCreateDatabase(file, "Tr0ub4dor-fixture", null);', 'ks.load(in, "Fixture2024!".toCharArray());',
+])
+def test_values_in_test_sources_and_comments_are_only_candidates(line):
+    """시험 소스와 주석은 앱에 들어가지 않는다. 자리만 보고 찾은 값은 후보로 남기고, 같은 줄이 앱 코드에 있으면 취약이다."""
+    for path in ("app/src/test/java/a/LoginTest.java", "app/src/androidTest/java/a/LoginTest.java"):
+        assert suspects_of(line, path) == [f"{path}:1: {line} (시험 소스)"]
+    assert suspects_of(f"// {line}", "src/App.java") == [f"src/App.java:1: // {line} (주석)"]
+    assert len(scan_text(line, "app/src/main/java/a/Login.java")) == 1
+    assert len(scan_text(f'Uri u = Uri.parse("https://a.example.org"); {line}', "src/App.java")) == 1        # URL 의 // 는 주석이 아니다
+
+
+def test_key_found_by_its_format_in_test_sources_is_a_candidate():
+    """형식으로 확인되는 키도 시험 소스에만 있으면 앱에 들어간다는 근거가 없어 취약으로 세지 않는다. 찾은 줄은 후보로 남는다."""
+    line = f'String k = "{GOOGLE_KEY}";'
+    assert scan_text(line, "app/src/test/java/a/ATest.java") == []
+    assert len(scan_text(line, "app/src/main/java/a/A.java")) == 1
+
+
+def test_name_like_value_passed_to_a_key_api_is_a_key():
+    """이름처럼 보이는 값도 같은 파일에서 암호화 API 에 넘기면 실제 키이다. 시험 소스에서는 후보로만 남긴다."""
+    code = 'class Keys {\n    static final String AES_KEY = "myFixtureKey1234";\n    void a() {\n        new SecretKeySpec(AES_KEY.getBytes(), "AES");\n    }\n}'
+    hits = scan_text(code, "src/Keys.java")
+    assert len(hits) == 1 and "하드코딩 암호화 키 myFixtureKey1234" in hits[0], hits
+    assert any("(시험 소스)" in s for s in suspects_of(code, "app/src/test/java/a/KeysTest.java"))
+
+
+def test_password_written_with_a_new_key_store_is_reported():
+    """load(null, …) 로 만든 저장소도 store 에 넘긴 비밀번호로 보호된다."""
+    hits = scan_text('ks.load(null, "Fixture2024!".toCharArray());\nks.store(out, "Fixture2024!".toCharArray());', "src/App.java")
+    assert len(hits) == 1 and hits[0].startswith("src/App.java:2: 하드코딩 키 저장소"), hits
 
 
 def test_entropy_helper_and_threshold():
@@ -208,15 +340,15 @@ def test_pem_header_only_line_picks_up_next_line_body():
     hits = scan_text(text, "keys/server.pem")
     assert len(hits) == 1
     assert hits[0].startswith("keys/server.pem:1: PEM 개인키 블록 -----BEGIN RSA PRIVATE KEY----- MIIE")
-    assert PEM_BODY not in hits[0]
+    assert PEM_BODY[:60] in hits[0]
 
 
-def test_dedupe_by_rule_and_masked_value_and_counts():
+def test_dedupe_by_rule_and_value_and_counts():
     text = f"a = {AWS_KEY}\nb = {AWS_KEY}\n"
     sc = secrets.SecretScanner()
     sc.scan_lines(text.splitlines(), "x.properties")
     assert len(sc.hits) == 1 and sc.total == 2 and sc.counts == {"AWS Access Key ID": 2}
-    assert sc.evidence[0] == f"x.properties:1: AWS Access Key ID {mask(AWS_KEY)}"
+    assert sc.evidence[0] == f"x.properties:1: AWS Access Key ID {AWS_KEY}"
 
 
 def test_specific_rule_wins_over_generic_on_same_span():
@@ -228,9 +360,9 @@ def test_specific_rule_wins_over_generic_on_same_span():
 
 def test_extra_patterns_param():
     hits = scan_text("ticket INTERNAL-123456 issued", extra_patterns=[{"regex": r"INTERNAL-[0-9]{6}", "desc": "내부 티켓 토큰"}])
-    assert hits == [f"text:1: 내부 티켓 토큰 {mask('INTERNAL-123456')}"]
+    assert hits == [f"text:1: 내부 티켓 토큰 INTERNAL-123456"]
     hits = scan_text("ticket internal-123456", extra_patterns=[{"regex": r"internal-([0-9]{6})", "desc": "티켓", "flags": "i"}])
-    assert hits == [f"text:1: 티켓 {mask('123456')}"]
+    assert hits == [f"text:1: 티켓 123456"]
 
 
 def test_iter_binary_strings_spans_chunk_boundary():
@@ -254,7 +386,7 @@ def write_source_tree(root: Path) -> None:
     (root / "Main.java").write_text('public class Main { String url = "https://api.example.com"; }\n', encoding="utf-8")
 
 
-def test_scan_source_dir_fails_with_masked_evidence(tmp_path):
+def test_scan_source_dir_fails_with_evidence(tmp_path):
     src = tmp_path / "proj" / "src"
     src.mkdir(parents=True)
     write_source_tree(src)
@@ -262,11 +394,10 @@ def test_scan_source_dir_fails_with_masked_evidence(tmp_path):
     assert res.status == "fail"
     assert_wording(res)
     joined = "\n".join(res.evidence)
-    assert f"credentials:2: AWS Access Key ID {mask(AWS_KEY)}" in res.evidence
-    assert f"credentials:3: AWS Secret Access Key {mask(AWS_SECRET)}" in res.evidence
-    assert f"app/src/main/res/values/strings.xml:3: Google API 키 {mask(GOOGLE_KEY)}" in res.evidence
-    for raw in (AWS_KEY, AWS_SECRET, GOOGLE_KEY, SLACK, HIGH_ENTROPY):
-        assert raw not in joined
+    assert f"credentials:2: AWS Access Key ID {AWS_KEY}" in res.evidence
+    assert f"credentials:3: AWS Secret Access Key {AWS_SECRET}" in res.evidence
+    assert f"app/src/main/res/values/strings.xml:3: Google API 키 {GOOGLE_KEY}" in res.evidence
+    assert SLACK not in joined and HIGH_ENTROPY not in joined                  # 제외한 디렉터리·확장자
     assert "generated.properties" not in joined and "logo.png" not in joined   # build/ 제외, 미대상 확장자 제외
     assert res.data["unique"] == 3 and res.data["scanned"] == 3                # strings.xml, credentials, Main.java
     assert all(re.match(r"^[^:]+:\d+: .+ \S+$", e) for e in res.evidence)
@@ -277,7 +408,7 @@ def test_scan_clean_source_dir_passes(tmp_path):
     (src / "com" / "x").mkdir(parents=True)
     (src / "com" / "x" / "A.java").write_text('class A { String s = "hello world"; int keyCount = 3; }\n', encoding="utf-8")
     res = run("secrets.scan", make_ctx(Target(platform="android", source_dir=str(src))))
-    assert res.status == "pass"
+    assert res.status == "pass" and res.data["support_only"] is True          # 스캔은 부재를 증명하지 못한다
     assert_wording(res)
     assert res.data["scanned"] == 1 and res.evidence
 
@@ -294,9 +425,9 @@ def test_scan_apk_entries(tmp_path):
     res = run("secrets.scan", make_ctx(Target(platform="android", apk=str(FX / "sample.apk"))))
     assert res.status == "fail"
     assert_wording(res)
-    assert f"sample.apk!classes.dex: AWS Access Key ID {mask(AWS_KEY)}" in res.evidence
-    assert f"sample.apk!assets/config.json:1: 시크릿 변수 고엔트로피 리터럴 {mask(HIGH_ENTROPY)}" in res.evidence
-    assert f"sample.apk!lib/arm64-v8a/libnative.so: Slack 토큰 {mask(SLACK)}" in res.evidence
+    assert f"sample.apk!classes.dex: AWS Access Key ID {AWS_KEY}" in res.evidence
+    assert f"sample.apk!assets/config.json:1: 시크릿 변수 고엔트로피 리터럴 {HIGH_ENTROPY}" in res.evidence
+    assert f"sample.apk!lib/arm64-v8a/libnative.so: Slack 토큰 {SLACK}" in res.evidence
     # classes.dex, resources.arsc, assets/config.json, res/raw/keep.xml, lib/.../libnative.so, pom.properties 2건
     assert res.data["scanned"] == 7
     assert "resources.arsc" not in "\n".join(res.evidence)   # 픽스처의 arsc 는 무작위 바이트 → 탐지 없음 (스캔은 수행)
@@ -306,7 +437,7 @@ def test_scan_ipa_entries():
     res = run("secrets.scan", make_ctx(Target(platform="ios", ipa=str(FX / "sample.ipa"))))
     assert res.status == "fail"
     assert_wording(res)
-    assert f"sample.ipa!Payload/Sample.app/Sample: Google API 키 {mask(GOOGLE_KEY)}" in res.evidence
+    assert f"sample.ipa!Payload/Sample.app/Sample: Google API 키 {GOOGLE_KEY}" in res.evidence
     pem = [e for e in res.evidence if "PEM 개인키 블록" in e]
     assert pem and pem[0].startswith("sample.ipa!Payload/Sample.app/Sample: PEM 개인키 블록 -----BEGIN RSA PRIVATE KEY----- MIIE")
     assert any(e.startswith("sample.ipa!Payload/Sample.app/GoogleService-Info.plist:") and "Firebase Realtime Database URL" in e
@@ -319,7 +450,7 @@ def test_scan_app_dir_and_payload_parent(tmp_path):
     app = extract_ipa(tmp_path / "proj")
     res = run("secrets.scan", make_ctx(Target(platform="ios", app_dir=str(app))))
     assert res.status == "fail"
-    assert f"Sample.app/Sample: Google API 키 {mask(GOOGLE_KEY)}" in res.evidence
+    assert f"Sample.app/Sample: Google API 키 {GOOGLE_KEY}" in res.evidence
     assert res.data["scanned"] == 7
     # Payload 상위 디렉터리를 app_dir 로 지정해도 번들을 찾는다
     res2 = run("secrets.scan", make_ctx(Target(platform="ios", app_dir=str(tmp_path / "proj"))))
@@ -418,10 +549,10 @@ def test_scan_apk_detects_keys_only_present_in_resources_arsc(tmp_path):
     res = run("secrets.scan", make_ctx(Target(platform="android", apk=str(apk))))
     assert res.status == "fail"
     assert_wording(res)
-    assert f"strings-only.apk!resources.arsc: Google API 키 {mask(GOOGLE_KEY)}" in res.evidence
-    assert f"strings-only.apk!resources.arsc: 시크릿 변수 고엔트로피 리터럴 {mask(HIGH_ENTROPY)}" in res.evidence   # <string name=...> 키워드 규칙
-    assert f"strings-only.apk!resources.arsc: AWS Access Key ID {mask(AWS_KEY)}" in res.evidence
-    assert GOOGLE_KEY not in "\n".join(res.evidence)
+    assert f"strings-only.apk!resources.arsc: Google API 키 {GOOGLE_KEY}" in res.evidence
+    assert f"strings-only.apk!resources.arsc: 시크릿 변수 고엔트로피 리터럴 {HIGH_ENTROPY}" in res.evidence   # <string name=...> 키워드 규칙
+    assert f"strings-only.apk!resources.arsc: AWS Access Key ID {AWS_KEY}" in res.evidence
+    assert GOOGLE_KEY in "\n".join(res.evidence)
 
 
 # --- Firebase 공개 설정 (SEC-01) ---------------------------------------------
@@ -445,23 +576,23 @@ def test_firebase_client_config_alone_is_review_not_fail(tmp_path):
     res = run("secrets.scan", make_ctx(Target(platform="android", source_dir=str(src))))
     assert res.status == "review"
     assert_wording(res)
-    assert "공개 설정 식별자" in res.summary and "Realtime Database 보안 규칙" in res.summary
+    assert "공개용 앱 키 1건·공개 설정 식별자 1건 탐지" in res.summary, res.summary
+    assert "키 사용 제한(패키지 이름, 서명, 허용 API) 및 Realtime Database 보안 규칙 확인" in res.summary, res.summary
     assert res.data["credentials"] == 0 and res.data["public_config"] == 2 and res.data["unique"] == 2
     assert any("Google API 키" in e for e in res.evidence) and any("Firebase Realtime Database URL" in e for e in res.evidence)
-    assert GOOGLE_KEY not in "\n".join(res.evidence)
+    assert GOOGLE_KEY in "\n".join(res.evidence)
 
 
-def test_google_key_outside_firebase_config_stays_fail(tmp_path):
+def test_google_key_outside_firebase_config_is_judged_by_its_name(tmp_path):
+    """앱에 넣는 Google API 키는 어느 파일에 있든 공개용이고, 서버·관리자 이름으로도 쓰이면 자격증명이다."""
     src = tmp_path / "src"
     write_firebase_config(src)
     (src / "Main.java").write_text(f'String maps = "{GOOGLE_KEY}";\n', encoding="utf-8")
     res = run("secrets.scan", make_ctx(Target(platform="android", source_dir=str(src))))
-    assert res.status == "fail" and res.data["credentials"] == 1        # 같은 키가 코드에도 있으면 자격증명으로 취급
-    src2 = tmp_path / "src2"
-    src2.mkdir()
-    (src2 / "strings.xml").write_text(f'<string name="maps_key">{GOOGLE_KEY}</string>\n', encoding="utf-8")
-    res2 = run("secrets.scan", make_ctx(Target(platform="android", source_dir=str(src2))))
-    assert res2.status == "fail"
+    assert res.status == "review" and res.data["credentials"] == 0, res.summary
+    (src / "strings.xml").write_text(f'<string name="maps_server_key">{GOOGLE_KEY}</string>\n', encoding="utf-8")
+    res = run("secrets.scan", make_ctx(Target(platform="android", source_dir=str(src))))
+    assert res.status == "fail" and res.data["credentials"] == 1, res.summary
 
 
 # --- 파일 수 상한 (GREP-01) ----------------------------------------------------
@@ -650,11 +781,12 @@ def test_osv_reports_vulnerabilities(monkeypatch):
     assert {"package": {"name": "androidx.core:core", "ecosystem": "Maven"}, "version": "1.9.0"} in queries
 
 
-def test_osv_passes_when_no_vulns_and_notes_inventory_only(monkeypatch):
+def test_osv_review_when_components_are_not_queryable(monkeypatch):
+    """취약점이 없어도 조회하지 못한 컴포넌트(CocoaPods·버전 미상)가 있으면 양호가 아니라 확인필요."""
     calls = install_fake_post(monkeypatch, {})
     ctx = make_ctx(Target(platform="ios", source_dir=str(FX / "kts")))
     res = run("sca.osv", ctx, {})
-    assert res.status == "pass"
+    assert res.status == "review"
     assert_wording(res)
     queries = [q for c in calls for q in c["json"]["queries"]]
     ecosystems = {q["package"]["ecosystem"] for q in queries}
@@ -781,7 +913,7 @@ def test_sdk_group_prefix_heuristics():
     assert sca.sdk_group("com.google.firebase.analytics") == ("com.google.firebase", "Firebase")
     assert sca.sdk_group("com.google.android.gms.ads") == ("com.google.android.gms", "Google Play Services")
     assert sca.sdk_group("com.acme.lib.util") == ("com.acme.lib", None)
-    assert sca.sdk_group("okio.internal") == ("okio.internal", None)
+    assert sca.sdk_group("okio.internal") == ("okio", "Okio")
     assert sca.sdk_group("retrofit2") == ("retrofit2", "Retrofit")
 
 
@@ -827,24 +959,123 @@ def test_sdk_inventory_never_passes(tmp_path):
 # 증적 발췌문 마스킹 (ios.binary_strings 등 원문 발췌 플러그인용)
 # ---------------------------------------------------------------------------
 
-def test_redact_secrets_masks_values_keeps_names_and_preserves_length():
-    from xraygun.checks.secrets import redact_secrets, secret_spans
 
-    for plain in ("ptrace", "kSecAttrAccessibleAlways", "/Applications/Cydia.app", "login user=%@ password=%@",
-                  "-----BEGIN PRIVATE KEY-----", "token: {0}", "api_key=${API_KEY}"):
-        assert redact_secrets(plain) == plain, plain
-    assert secret_spans("nothing here") == []
-    assert redact_secrets("password=hunter22") == "password=h******2"
-    aws = "aws_access_key_id=AKIAIOSFODNN7EXAMPLE"
-    assert redact_secrets(aws) == "aws_access_key_id=AK****************LE" and len(redact_secrets(aws)) == len(aws)
-    basic = redact_secrets("Authorization: Basic dXNlcjpzdXBlcnNlY3JldA==")
-    assert basic.startswith("Authorization: Basic dXNl") and "dXNlcjpzdXBlcnNlY3JldA==" not in basic
-    bare = redact_secrets("Basic dXNlcjpzdXBlcnNlY3JldA== rest")
-    assert bare.startswith("Basic dXNl") and bare.endswith(" rest") and "cjpzdXBlcnNl" not in bare
-    url = redact_secrets("https://svc:Secr3tPass@legacy.example.com/api")
-    assert url.startswith("https://svc:S") and url.endswith("@legacy.example.com/api") and "Secr3tPass" not in url
-    jwt = "prefix eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456ghi789 suffix"
-    out = redact_secrets(jwt)
-    assert len(out) == len(jwt) and out.startswith("prefix eyJh") and out.endswith(" suffix") and "eyJzdWIi" not in out
-    assert "900101-1234567" not in redact_secrets("rrn=900101-1234567") and "1234-5678-9012-3456" not in redact_secrets("card 1234-5678-9012-3456")
-    assert redact_secrets("AIzaSyA0123456789abcdefghijklmnopqrstuv").startswith("AIza") and "0123456789abcdef" not in redact_secrets("AIzaSyA0123456789abcdefghijklmnopqrstuv")
+# ---------------------------------------------------------------------------
+# sca.osv: 잠금 파일이 있어도 조회 목록 밖의 의존성이 있으면 양호 근거가 아니다
+# ---------------------------------------------------------------------------
+
+LOCK = "com.squareup.okhttp3:okhttp:4.12.0=releaseCompileClasspath,releaseRuntimeClasspath\nempty=\n"
+OKHTTP = "    implementation 'com.squareup.okhttp3:okhttp:4.12.0'\n"
+CATALOG = """# 버전 카탈로그
+[versions]
+log4j = "2.14.0"
+moshi = { strictly = "1.15.0" }
+
+[libraries]
+okhttp = { module = "com.squareup.okhttp3:okhttp", version = "4.12.0" }
+log4j-core = { group = "org.apache.logging.log4j", name = "log4j-core", version.ref = "log4j" }
+moshi = { module = "com.squareup.moshi:moshi", version.ref = "moshi" }
+gson = "com.google.code.gson:gson:2.10"
+bom = { module = "androidx.compose:compose-bom", version = "2024.01.00" }
+
+[bundles]
+json = ["moshi", "gson"]
+"""
+
+
+def gradle_project(tmp_path: Path, files: dict[str, str | bytes]) -> Path:
+    root = tmp_path / "proj"
+    for rel, body in {"settings.gradle": "include ':app'\n", "app/build.gradle": f"dependencies {{\n{OKHTTP}}}\n", "app/gradle.lockfile": LOCK, **files}.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body if isinstance(body, bytes) else body.encode("utf-8"))
+    return root
+
+
+def osv_on(monkeypatch, root: Path, **target):
+    calls = install_fake_post(monkeypatch, {})
+    res = run("sca.osv", make_ctx(Target(platform="android", source_dir=str(root), **target)))
+    assert_wording(res)
+    return res, {q["package"]["name"]: q.get("version") for c in calls for q in c["json"]["queries"]}
+
+
+def test_control_locked_project_without_other_sources_passes(monkeypatch, tmp_path):
+    """모든 모듈의 선언이 잠금 파일에 있고 목록 밖의 라이브러리가 없다. BOM·모듈·시험용 선언·빌드 도구의 의존성은 배포되는 라이브러리가 아니다."""
+    root = gradle_project(tmp_path, {
+        "gradle/libs.versions.toml": CATALOG,
+        "pay/build.gradle.kts": 'dependencies {\n    implementation(platform(libs.bom))\n    api(project(":core"))\n    implementation(\n        libs.okhttp\n    )\n'
+                                '    // implementation(libs.gson)\n    testImplementation(libs.gson)\n    ksp(libs.moshi)\n}\n',
+        "buildSrc/build.gradle.kts": 'dependencies { implementation("com.android.tools.build:gradle:8.5.0") }\n',
+        "gradle/wrapper/gradle-wrapper.jar": b"PK\x03\x04",
+    })
+    res, asked = osv_on(monkeypatch, root)
+    assert res.status == "pass" and not res.data.get("support_only")
+    assert asked["com.squareup.okhttp3:okhttp"] == "4.12.0" and "com.google.code.gson:gson" not in asked
+
+
+@pytest.mark.parametrize("build,missing,asked", [
+    ("dependencies { implementation(libs.log4j.core) }", ["org.apache.logging.log4j:log4j-core"], {"org.apache.logging.log4j:log4j-core": "2.14.0"}),
+    ("dependencies {\n  api(libs.bundles.json)\n}", ["com.squareup.moshi:moshi", "com.google.code.gson:gson"],
+     {"com.squareup.moshi:moshi": "1.15.0", "com.google.code.gson:gson": "2.10"}),
+    ("dependencies {\n  freeImplementation 'org.example:pay:1.0'\n}", ["org.example:pay"], {}),
+    ("dependencies {\n  runtimeOnly group: 'org.example', name: 'pay', version: '1.0'\n}", ["org.example:pay"], {"org.example:pay": "1.0"}),
+    ("dependencies {\n  implementation deps.crypto\n}", ["좌표를 해석하지 못한 선언 deps.crypto"], {}),
+])
+def test_module_declaration_outside_the_lock_file_is_review(monkeypatch, tmp_path, build, missing, asked):
+    root = gradle_project(tmp_path, {"gradle/libs.versions.toml": CATALOG, "pay/build.gradle.kts": build})
+    res, queried = osv_on(monkeypatch, root)
+    assert res.status == "review" and len(res.data["gaps"]) == len(missing)
+    for gap, text in zip(res.data["gaps"], missing):
+        assert gap.startswith("pay/build.gradle.kts: ") and text in gap
+    if "group:" not in build:                                    # 버전을 알 수 있는 선언은 조회에도 넣는다
+        assert asked.items() <= queried.items()
+
+
+@pytest.mark.parametrize("files,text", [
+    ({"app/libs/legacy-xstream-1.4.6.jar": b"PK"}, "app/libs/legacy-xstream-1.4.6.jar"),
+    ({"app/libs/vendor.aar": b"PK"}, "app/libs/vendor.aar"),
+    ({"app/src/main/jniLibs/arm64-v8a/libssl.so": b"\x7fELF\0OpenSSL 1.0.2k  26 Jan 2017\0"}, "libssl.so (OpenSSL 1.0.2k)"),
+    ({"app/src/main/jniLibs/arm64-v8a/libvendor.so": b"\x7fELF\0"}, "jniLibs/arm64-v8a/libvendor.so"),
+    ({"package.json": "{}"}, "조회하지 않는 패키지 목록 package.json"),
+])
+def test_library_outside_the_dependency_list_is_review(monkeypatch, tmp_path, files, text):
+    res, _ = osv_on(monkeypatch, gradle_project(tmp_path, files))
+    assert res.status == "review" and len(res.data["gaps"]) == 1 and text in res.data["gaps"][0] and res.data["gaps"][0] in res.evidence
+
+
+def test_native_library_of_the_apk_is_named_only_with_a_third_party_version(monkeypatch, tmp_path):
+    root = gradle_project(tmp_path, {})
+    for body, status in ((b"\x7fELF own code", "pass"), (b"\x7fELF\0 deflate 1.2.11 Copyright 1995-2017 Jean-loup Gailly\0", "review")):
+        apk = tmp_path / "app.apk"
+        with zipfile.ZipFile(apk, "w") as zf:
+            zf.writestr("lib/arm64-v8a/libapp.so", body)
+        res, _ = osv_on(monkeypatch, root, apk=str(apk))
+        assert res.status == status, res.data.get("gaps")
+    assert "app.apk!lib/arm64-v8a/libapp.so (deflate 1.2.11)" in res.data["gaps"][0]
+
+
+@pytest.mark.parametrize("name,body", [
+    ("buildscript-gradle.lockfile", "com.android.tools.build:gradle:8.5.0=classpath\nempty=\n"),
+    ("settings-gradle.lockfile", "com.gradle:plugin:3.0=classpath\nempty=\n"),
+    ("app/gradle.lockfile", "com.squareup.okhttp3:okhttp:4.12.0=debugRuntimeClasspath,testRuntimeClasspath\nempty=\n"),
+])
+def test_lock_file_without_the_release_runtime_is_only_supporting_evidence(monkeypatch, tmp_path, name, body):
+    root = gradle_project(tmp_path, {})
+    (root / "app" / "gradle.lockfile").unlink()
+    (root / name).write_text(body, encoding="utf-8")
+    res, _ = osv_on(monkeypatch, root)
+    assert res.status == "pass" and res.data["support_only"] is True and "잠금 파일 없음" in res.summary
+
+
+def test_framework_outside_the_swift_package_list_is_review(monkeypatch, tmp_path):
+    install_fake_post(monkeypatch, {})
+    proj = tmp_path / "ios"
+    (proj / "App.xcodeproj").mkdir(parents=True)
+    pin = {"identity": "alamofire", "location": "https://github.com/Alamofire/Alamofire.git", "state": {"version": "5.6.4"}}
+    (proj / "Package.resolved").write_text(json.dumps({"pins": [pin], "version": 2}), encoding="utf-8")
+    (proj / "Frameworks" / "Alamofire.framework").mkdir(parents=True)
+    ctx = make_ctx(Target(platform="ios", source_dir=str(proj)))
+    assert run("sca.osv", ctx).status == "pass"
+    (proj / "Frameworks" / "VendorPay.xcframework").mkdir()
+    res = run("sca.osv", ctx)
+    assert res.status == "review" and "Frameworks/VendorPay.xcframework" in res.data["gaps"][0]

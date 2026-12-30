@@ -1,149 +1,86 @@
-"""대시보드 플로우 상세의 귀속 근거별 줄 (P13 F3 귀속 상향 근거의 표시).
+"""대시보드 트래픽 탭의 `보낸 앱`: 앱이 보낸 요청이라는 근거마다 관찰한 사실과 판단을 한 줄로 적는다 (traffic.js 의 senderLines).
 
-`attributionEvidenceRows(attr)` 는 flows/attribution.py 의 근거 객체(socket_owner·wireguard·hook_match)를 `귀속` 절의 줄로 옮긴다.
-라벨은 flows/model.py ATTRIBUTION_SOURCE_KO 와 같아야 하고(README·SPEC 이 같은 이름으로 안내), 값은 `<관찰 사실> → <판단>` 형식이다.
-node 가 있으면 app.js 의 함수 원문을 그대로 실행해 줄 문자열을 확인한다.
+근거 객체(socket_owner, wireguard, hook_match)는 flows/attribution.py 가 만들고, 어느 근거가 수준을 정하는지는 그 모듈의 규칙을 따른다.
+화면은 판단에 쓰이지 않은 근거에 그 사실을 적어야 한다 (docs/SPEC.md 8절).
 """
 from __future__ import annotations
 
 import json
 import re
-import shutil
-import subprocess
 import sys
 from pathlib import Path
-
-import pytest
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-if str(ROOT / "tests") not in sys.path:
-    sys.path.insert(0, str(ROOT / "tests"))
+sys.path.insert(0, str(ROOT))
 
-from test_web_static import fn_body  # noqa: E402
+from test_web_shell import WEB, needs_node, run_node  # noqa: E402
 
 from xraygun.flows import model  # noqa: E402
+from xraygun.flows.attribution import ISOLATED_REASON, SDK_SANDBOX_REASON  # noqa: E402
 
-JS = (ROOT / "xraygun" / "web" / "app.js").read_text(encoding="utf-8")
-CONSTANTS = ("ATTRIBUTION_SOURCE_KO", "SOCKET_OWNER_MATCH_KO", "WIREGUARD_MATCH_KO", "HOOK_JOIN_KIND_KO")
+pytestmark = needs_node
 POLITE = re.compile(r"[가-힣](합니다|습니다|입니다|세요|십시오|해요)")
 BAD_MARKS = re.compile(r"[!~！～〜]|->|=>|[←↔⇒]")
-
-
-def js_object(name: str) -> dict[str, str]:
-    """app.js 의 한 줄 상수 `const NAME = { key: '값', … };` → 사전."""
-    m = re.search(rf"\n  const {name} = \{{(.*?)\}};\n", JS)
-    assert m, f"{name} 없음"
-    return dict(re.findall(r"(\w+): '((?:[^'\\]|\\.)*)'", m.group(1)))
-
-
-def run_rows(attr: object) -> list[list[str]] | None:
-    """app.js 의 attributionEvidenceRows() 와 상수 정의를 node 로 그대로 실행한 결과 (node 가 없으면 None)."""
-    node = shutil.which("node")
-    if node is None:
-        return None
-    consts = "\n".join(re.search(rf"\n  (const {name} = \{{.*?\}};)\n", JS).group(1) for name in CONSTANTS)
-    body = fn_body(JS, "attributionEvidenceRows")
-    program = f"{consts}\n{body}\nconsole.log(JSON.stringify(attributionEvidenceRows({json.dumps(attr, ensure_ascii=False)})));"
-    out = subprocess.run([node, "-e", program], capture_output=True, text=True, encoding="utf-8", timeout=30, check=True)
-    return json.loads(out.stdout)
-
-
-def test_dashboard_source_labels_equal_the_flow_model_labels():
-    assert js_object("ATTRIBUTION_SOURCE_KO") == model.ATTRIBUTION_SOURCE_KO
-    assert set(js_object("SOCKET_OWNER_MATCH_KO")) == set(js_object("WIREGUARD_MATCH_KO")) == {"app", "shared", "other", "unknown"}
-    assert js_object("HOOK_JOIN_KIND_KO") == {"url": "URL", "connect": "접속"}
-    assert set(model.ATTRIBUTION_EVIDENCE_KEYS) == {"socket_owner", "wireguard", "hook_match"}
-    body = fn_body(JS, "attributionEvidenceRows")
-    for key in model.ATTRIBUTION_EVIDENCE_KEYS:
-        assert f"a.{key}" in body, key
-
-
-def test_flow_detail_attribution_section_lists_the_evidence_rows_after_the_methods():
-    detail = fn_body(JS, "renderFlowDetail")
-    section = detail[detail.index("el('h4', null, '귀속')"):detail.index("el('h4', null, '토큰(JWT)')")]
-    assert section.index("['근거'") < section.index("...attributionEvidenceRows(attr)") < section.index("['전면 앱'")
-
-
-def test_new_strings_follow_the_writing_rules():
-    texts = [v for name in CONSTANTS for v in js_object(name).values()]
-    body = fn_body(JS, "attributionEvidenceRows")
-    texts += re.findall(r"'([^'\n]*)'", body) + re.findall(r"`([^`]*)`", body)
-    korean = [t for t in texts if re.search(r"[가-힣]", t)]
-    assert korean and not [t for t in korean if POLITE.search(t) or BAD_MARKS.search(t)]
-    assert "innerHTML" not in body
-
-
 SOCKET_APP = {"uid": 10123, "packages": ["com.example.demoapp"], "local": "192.168.0.23:40562", "remote": "192.168.0.10:8080",
               "state": "ESTABLISHED", "match": "app", "ts": 1763460000.0}
+OWNER_FACTS = "소켓 소유자: uid 10123, com.example.demoapp, 기기 192.168.0.23:40562, 서버 192.168.0.10:8080, ESTABLISHED"
+TUNNEL = {"peer": "10.0.0.1", "apps": ["com.example.demoapp"], "match": "app", "mode": "wireguard"}
+HOOK = {"script": "network_apis_android", "event": "hk-20261118-170102-4242:17", "api": "java.net.Socket.connect", "kind": "connect",
+        "target": "api.demo.test:443", "delta_ms": -120}
 
 
-def test_rows_render_each_evidence_object_with_its_judgement():
-    rows = run_rows({"level": "exact", "score": 1.0, "methods": ["session", "uid:com.example.demoapp", "hook_connect"],
-                     "socket_owner": SOCKET_APP,
-                     "hook_match": {"script": "network_apis_android", "event": "hk-20261118-170102-4242:17", "api": "java.net.Socket.connect",
-                                    "kind": "connect", "target": "api.demo.test:443", "delta_ms": -120}})
-    if rows is None:
-        pytest.skip("node 없음")
-    assert rows == [
-        ["소켓 소유자 UID", "uid 10123 (com.example.demoapp) · 로컬 192.168.0.23:40562 · 원격 192.168.0.10:8080 · ESTABLISHED → 대상 앱 연결"],
-        ["후킹 접속 조인", ("network_apis_android 접속 api.demo.test:443 (java.net.Socket.connect, 이벤트 hk-20261118-170102-4242:17, 시각 차 -120 ms)"
-                     " → 호스트·시각 일치 (연결 단위 증명 아님)")],
-    ]
+def lines(*values: Any) -> list[list[list[str]]]:
+    """근거마다 [사실, 판단]. 첫 줄(수준)과 판단이 없는 줄은 [글, ""]."""
+    module = json.dumps((WEB / "js/tabs/traffic.js").as_uri())
+    return run_node(f"const {{ senderLines }} = await import({module}); result = {json.dumps(values)}.map((one) => senderLines(one).map(({{ text, verdict = '' }}) => [text, verdict]));")
 
 
-def test_contradicting_connection_evidence_marks_the_hook_join_as_evidence_only():
+def test_every_evidence_object_of_the_server_has_a_line_with_facts_and_a_judgement():
+    got, = lines({"level": "exact", "score": 1.0, "methods": ["session", "uid:com.example.demoapp", "hook_connect"], "socket_owner": SOCKET_APP, "wireguard": TUNNEL, "hook_match": HOOK})
+    assert got == [
+        ["대상 앱: 확정 (점수 1)", ""], ["캡처 세션 중에 기록됨", ""], ["후킹에서 본 접속과 일치", ""], [OWNER_FACTS, "대상 앱의 연결"],
+        ["WireGuard 터널: 피어 10.0.0.1, 포함 앱 com.example.demoapp", "대상 앱만 쓰는 터널"],
+        ["후킹에서 본 접속: 네트워크 접속, api.demo.test:443, java.net.Socket.connect, 이벤트 hk-20261118-170102-4242:17, 시각 차이 -120 ms",
+         "서버와 시각이 일치 (같은 연결이라는 증명은 아님)"]]
+    alone = lines(*({key: value} for key, value in (("socket_owner", SOCKET_APP), ("wireguard", TUNNEL), ("hook_match", HOOK))))
+    assert set(model.ATTRIBUTION_EVIDENCE_KEYS) == {"socket_owner", "wireguard", "hook_match"} and [len(one) for one in alone] == [2, 2, 2]
+
+
+def test_a_connection_of_another_app_leaves_the_other_evidence_unused():
     other = dict(SOCKET_APP, uid=10124, packages=["com.example.other"], match="other")
-    rows = run_rows({"socket_owner": other, "wireguard": {"peer": "10.0.0.1", "apps": ["com.example.other"], "match": "other", "mode": "wireguard"},
-                     "hook_match": {"script": "network_apis_ios", "event": "7", "api": "-[NSURLSession dataTaskWithRequest:]", "kind": "url",
-                                    "target": "api.demo.test:443", "delta_ms": 250}})
-    if rows is None:
-        pytest.skip("node 없음")
-    assert [r[0] for r in rows] == ["소켓 소유자 UID", "WireGuard 앱별 터널", "후킹 접속 조인"]
-    assert rows[0][1].endswith("→ 대상 앱 외 연결, 근거만 기록")
-    assert rows[1][1] == "피어 10.0.0.1 · 포함 앱 com.example.other → 대상 앱 미포함, 근거만 기록"
-    assert "시각 차 +250 ms" in rows[2][1] and rows[2][1].endswith("→ 연결 단위 근거와 불일치, 근거만 기록")
-    assert run_rows({"wireguard": {"peer": "10.0.0.1", "apps": ["com.example.demoapp", "com.example.other"], "match": "shared"}}) == [
-        ["WireGuard 앱별 터널", "피어 10.0.0.1 · 포함 앱 com.example.demoapp, com.example.other → 대상 앱 외 앱 포함, 근거만 기록"]]
+    got = lines({"socket_owner": other, "wireguard": dict(TUNNEL, apps=["com.example.other"], match="other"), "hook_match": dict(HOOK, delta_ms=250)},
+                {"wireguard": dict(TUNNEL, apps=["com.example.other"], match="other"), "hook_match": HOOK}, {"wireguard": dict(TUNNEL, apps=["com.example.demoapp", "com.example.other"], match="shared"), "hook_match": HOOK})
+    assert [one[1] for one in got[0][1:]] == ["다른 앱의 연결, 판단에는 쓰지 않음", "대상 앱이 쓰지 않는 터널, 판단에는 쓰지 않음", "소켓 소유자나 터널과 맞지 않음, 판단에는 쓰지 않음"]
+    assert "시각 차이 +250 ms" in got[0][3][0]
+    assert got[1][2][1] == "소켓 소유자나 터널과 맞지 않음, 판단에는 쓰지 않음"
+    assert got[2][1] == ["WireGuard 터널: 피어 10.0.0.1, 포함 앱 com.example.demoapp com.example.other", "다른 앱도 쓰는 터널, 판단에는 쓰지 않음"] and got[2][2][1].startswith("서버와 시각이 일치")
 
 
-def test_wireguard_declaration_contradicted_by_the_socket_owner_is_shown_as_evidence_only():
-    """FIX-flows R2 (P13 최종 수정): 대상 앱 단독 WireGuard 선언이어도 측정한 소켓 소유자가 다른 앱·미확인 UID 면 서비스는 선언 상향을 적용하지 않으므로
-    (WG_CONTRADICTED_LOG) 근거 줄도 '대상 앱 단독 터널' 대신 불일치·근거만으로 표시한다. 소유자가 대상 앱·공유 UID 면 선언 판단 그대로."""
-    wg = {"peer": "10.0.0.1", "apps": ["com.example.demoapp"], "match": "app", "mode": "wireguard"}
-    for match in ("other", "unknown"):
-        rows = run_rows({"socket_owner": dict(SOCKET_APP, uid=10124, packages=["com.example.other"], match=match), "wireguard": wg})
-        if rows is None:
-            pytest.skip("node 없음")
-        assert rows[1] == ["WireGuard 앱별 터널", "피어 10.0.0.1 · 포함 앱 com.example.demoapp → 소켓 소유자와 불일치, 근거만 기록"], match
-    for owner in (SOCKET_APP, dict(SOCKET_APP, match="shared"), None):
-        attr = {"wireguard": wg} if owner is None else {"socket_owner": owner, "wireguard": wg}
-        assert run_rows(attr)[-1] == ["WireGuard 앱별 터널", "피어 10.0.0.1 · 포함 앱 com.example.demoapp → 대상 앱 단독 터널"]
+def test_a_tunnel_declared_for_the_app_does_not_count_against_the_measured_owner():
+    """대상 앱만 쓴다고 선언한 터널이라도 측정한 소켓 소유자가 다른 앱이나 모르는 UID 면 서비스는 선언을 쓰지 않는다."""
+    got = lines(*({"socket_owner": dict(SOCKET_APP, match=match), "wireguard": TUNNEL} for match in ("other", "unknown", "app", "shared")), {"wireguard": TUNNEL})
+    assert [one[-1][1] for one in got] == ["소켓 소유자와 맞지 않음, 판단에는 쓰지 않음"] * 2 + ["대상 앱만 쓰는 터널"] * 3
 
 
-def test_flows_without_evidence_objects_keep_the_previous_detail_rows():
-    for attr in ({"level": "probable", "score": 0.6, "methods": ["session", "listener"]}, {}, None, [],
-                 {"socket_owner": None, "wireguard": "x", "hook_match": []}):
-        rows = run_rows(attr)
-        if rows is None:
-            pytest.skip("node 없음")
-        assert rows == [], attr
-    rows = run_rows({"socket_owner": {"uid": 10200, "packages": [], "match": "unknown"}})
-    assert rows == [["소켓 소유자 UID", "uid 10200 (패키지 미상) · 로컬 - · 원격 - → 패키지 미확인 UID, 근거만 기록"]]
+def test_missing_and_broken_evidence_adds_no_line():
+    got = lines({"level": "probable", "score": 0.6, "methods": ["session", "listener"]}, {}, None, [], {"socket_owner": None, "wireguard": "x", "hook_match": []},
+                {"socket_owner": {"uid": 10200, "packages": [], "match": "unknown"}})
+    assert [one[0] for one in got[0]] == ["대상 앱: 가능성 중간 (점수 0.6)", "캡처 세션 중에 기록됨", "대상 앱용 프록시 포트로 들어옴"]
+    assert got[2:4] == [[], []] and [len(one) for one in (got[1], got[4])] == [1, 1]
+    assert got[5][1] == ["소켓 소유자: uid 10200, 앱 이름 모름", "어느 앱인지 알 수 없는 UID, 판단에는 쓰지 않음"]
 
 
-def test_socket_owner_reason_for_sdk_sandbox_and_isolated_uids_is_shown_before_the_judgement():
-    """P14-5(a): SDK 샌드박스 uid(소유 앱 uid 로 판정)·격리 프로세스 uid(판별 불가)의 사유(socket_owner.reason)를 판단 앞에 표시."""
-    from xraygun.flows.attribution import ISOLATED_REASON, SDK_SANDBOX_REASON
+def test_reason_for_sandbox_and_isolated_uids_stands_before_the_judgement():
+    sandbox = SDK_SANDBOX_REASON.format(owner=10123)
+    got = lines({"socket_owner": dict(SOCKET_APP, uid=20123, owner_uid=10123, reason=sandbox)}, {"socket_owner": dict(SOCKET_APP, uid=99012, packages=[], match="unknown", reason=ISOLATED_REASON)})
+    assert got[0][1][0].startswith("소켓 소유자: uid 20123, ") and got[0][1][0].endswith(f"ESTABLISHED, {sandbox}") and got[0][1][1] == "대상 앱의 연결"
+    assert got[1][1][0].startswith("소켓 소유자: uid 99012, 앱 이름 모름, ") and got[1][1][0].endswith(ISOLATED_REASON) and got[1][1][1].startswith("어느 앱인지 알 수 없는 UID")
 
-    sandbox = dict(SOCKET_APP, uid=20123, owner_uid=10123, reason=SDK_SANDBOX_REASON.format(owner=10123))
-    isolated = dict(SOCKET_APP, uid=99012, packages=[], match="unknown", reason=ISOLATED_REASON)
-    rows = run_rows({"socket_owner": sandbox})
-    if rows is None:
-        pytest.skip("node 없음")
-    assert rows == [["소켓 소유자 UID", "uid 20123 (com.example.demoapp) · 로컬 192.168.0.23:40562 · 원격 192.168.0.10:8080 · ESTABLISHED"
-                     " · SDK 샌드박스 프로세스 (소유 앱 uid 10123) → 대상 앱 연결"]]
-    assert run_rows({"socket_owner": isolated}) == [["소켓 소유자 UID", "uid 99012 (패키지 미상) · 로컬 192.168.0.23:40562 · 원격 192.168.0.10:8080"
-                                                    f" · ESTABLISHED · {ISOLATED_REASON} → 패키지 미확인 UID, 근거만 기록"]]
-    assert not POLITE.search(SDK_SANDBOX_REASON + ISOLATED_REASON) and not BAD_MARKS.search(SDK_SANDBOX_REASON + ISOLATED_REASON)
+
+def test_every_level_and_judgement_has_a_name_in_plain_words():
+    matches = ("app", "shared", "other", "unknown")
+    got = lines(*({"level": level} for level in model.ATTRIBUTION_LEVELS), *({"socket_owner": dict(SOCKET_APP, match=match)} for match in matches), *({"wireguard": dict(TUNNEL, match=match)} for match in matches))
+    texts = [one[0][0].removeprefix("대상 앱: ") for one in got[:len(model.ATTRIBUTION_LEVELS)]] + [one[1][1] for one in got[len(model.ATTRIBUTION_LEVELS):]]
+    assert len(set(texts)) == len(texts) and all(re.search(r"[가-힣]", text) for text in texts)
+    assert not [text for text in (*texts, SDK_SANDBOX_REASON, ISOLATED_REASON) if POLITE.search(text) or BAD_MARKS.search(text)]

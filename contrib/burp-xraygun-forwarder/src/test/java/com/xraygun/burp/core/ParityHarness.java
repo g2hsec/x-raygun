@@ -81,6 +81,8 @@ public final class ParityHarness {
                 List<String> tp = new ArrayList<>();
                 return withOut(Masking.maskHeaderPairs(pairs(a.get(0)), (String) a.get(1), (Boolean) a.get(2), tp), tp);
             }
+            case "event":
+                return EnvelopeBuilder.build(Cases.exchange((Map<String, Object>) a.get(0), (String) a.get(1)));
             case "maskText":
                 return Masking.maskText((String) a.get(0), (String) a.get(1), (String) a.get(2));
             case "descriptor": {

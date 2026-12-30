@@ -7,14 +7,17 @@
 // @xraygun priority: 52
 // @xraygun bridges: objc
 // @xraygun params: {"rate": 10, "poll_seconds": 5, "summary_seconds": 60, "backtrace_frames": 6}
-// @xraygun description: UIPasteboard 일반·이름 지정 pasteboard 기록(setString·setItems·setData 등)과 localOnly·만료 옵션 관측, 기록 문자열 민감 패턴 태그(마스킹), 앱 전경 중 changeCount 변화 감시(내용은 읽지 않음)
+// @xraygun description: UIPasteboard 일반·이름 지정 pasteboard 기록(setString·setItems·setData 등)과 localOnly·만료 옵션 관측, 기록 문자열 민감 패턴 태그, 앱 전경 중 changeCount 변화 감시(내용은 읽지 않음)
 // @xraygun version: 1
 //
 // MASTG-TEST-0277 (sensitive data in the iOS general pasteboard at runtime; MASTG-TECH-0134 pasteboard monitoring) with the option
 // evidence of MASTG-TEST-0279/0280 (expiration, local-only). Every write the app performs is recorded with the pasteboard name, the
-// written type and a masked head of the text; secret shapes are tagged sensitive in-script. poll_seconds > 0 additionally watches the
-// general pasteboard changeCount and has* flags on the main queue while the app stays in the foreground (changes made by other apps
-// while it is in the background are ignored); the content is never read by the poll, so no paste prompt appears. Nothing is altered.
+// written type and the head of the text (masked unless mask_mode is off); secret shapes are tagged sensitive in-script
+// by the rule clipboard_android uses (xr.value.copied; an e-mail address, a mobile number or a bare 6-8 digit number alone is
+// contact-or-code, review). poll_seconds > 0
+// additionally watches the general pasteboard changeCount and has* flags on the main queue while the app stays in the foreground (changes
+// made by other apps while it is in the background are ignored); the content is never read by the poll, so no paste prompt appears. Nothing
+// is altered.
 (function () {
   const P = xr.params || {};
   const RATE = Number(P.rate || 10);
@@ -22,7 +25,9 @@
   const SUMMARY_MS = Math.max(0, Number(P.summary_seconds === undefined ? 60 : P.summary_seconds)) * 1000;
   const BT = Number(P.backtrace_frames || 6);
   const GENERAL = "com.apple.UIKit.pboard.general";
-  const SENSITIVE_RX = /(pass(word|wd|phrase)?|pwd|secret|token|auth(orization)?|session|cookie|otp|pin|api[_-]?key|private[_-]?key|비밀번호|주민|계좌|인증번호)[\x22\x27]?\s*[:=]\s*\S+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|Bearer\s+[A-Za-z0-9._\-=]{16,}|\b\d{6}-[1-4]\d{6}\b|\b(?:\d{4}[- ]?){3}\d{4}\b|\b01[016789]-?\d{3,4}-?\d{4}\b|^[A-Za-z0-9+\/=]{32,}$|^\d{6,8}$/i;
+  const GUARDED_RX = /(pass(word|wd|phrase)?|pwd|secret|token|auth(orization)?|session|cookie|otp|pin|api[_-]?key|private[_-]?key|비밀번호|주민|계좌|인증번호)[\x22\x27]?\s*[:=]\s*\S+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|Bearer\s+[A-Za-z0-9._\-=]{16,}|\b\d{6}-[1-4]\d{6}\b|\b(?:\d{4}[- ]?){3}\d{4}\b|\b01[016789]-?\d{3,4}-?\d{4}\b|^[A-Za-z0-9+\/=]{32,}$|^\d{6,8}$/i;
+  const CONTACT_RX = new RegExp("[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\\.[A-Za-z]{2,}|" + xr.value.PHONE_RX.source, "g");
+  const CONTACT_NOTE = "연락처나 숫자뿐인 글, 누구의 어떤 값인지 확인";
   const JS_TID = Process.getCurrentThreadId();
   const depth = {};       // tid → 쓰기 API 중첩 (setString → setItems 내부 호출 중복 제거)
   const stats = {};
@@ -51,13 +56,14 @@
     try {
       const imp = method.implementation;
       const key = imp.toString() + "|" + sel;
-      if (attachedImps[key]) return true;
+      if (attachedImps[key]) { xr.applied(cls, sel); return true; }
       const out = {};
       if (callbacks.onEnter) out.onEnter = guard(cls + " " + sel, callbacks.onEnter);
       if (callbacks.onLeave) out.onLeave = guard(cls + " " + sel, callbacks.onLeave);
-      Interceptor.attach(imp, out);
+      xr.attach(imp, out);
       attachedImps[key] = true;
       hooked++;
+      xr.applied(cls, sel);
       return true;
     } catch (e) { failed++; xr.log("warn", cls + " " + sel + " 후킹 실패: " + e); return false; }
   }
@@ -79,7 +85,7 @@
   function pasteboardName(selfPtr) {
     try { const n = new ObjC.Object(selfPtr).name(); return n === null ? "?" : n.toString(); } catch (e) { return "?"; }
   }
-  function sensitive(text) { return !!text && (SENSITIVE_RX.test(text) || xr.maskLike(text) !== text); }
+  function guarded(text) { return GUARDED_RX.test(text) || xr.looksSensitive(text); }      // 마스킹 사용 시 가릴 글: 태그의 근거(xr.value.copied)보다 넓다
   function dataText(dataPtr) {
     // NSData 의 ASCII 출력 가능 구간 (민감 판단 전용)
     try {
@@ -132,19 +138,26 @@
   }
 
   // ---------------------------------------------------------------- 기록 보고
+  function contactOrCode(text) {
+    // 민감하다고 본 근거가 이메일 주소·휴대폰 번호나 여섯~여덟 자리 숫자뿐인지. 연락처의 자리에 비밀번호로 볼 수 있는 글을 넣어, password=kim@demo.test 처럼
+    // 비밀값의 이름과 함께 적은 것은 그대로 민감하게 둔다
+    const rest = text.replace(CONTACT_RX, "Ab9#x");
+    return /^\d{6,8}$/.test(rest) || !xr.value.copied(rest);
+  }
   function write(api, selfPtr, type, text, flags, ctx) {
     const name = pasteboardName(selfPtr);
     const general = name === GENERAL;
     const tags = ["pasteboard", general ? "general" : "named"];
-    if (sensitive(text)) tags.push("sensitive");
+    const found = !!text && xr.value.copied(text), contact = found && contactOrCode(text), note = !text ? "" : contact ? CONTACT_NOTE : found ? "" : xr.value.copiedDoubt(text);
+    if (found) tags.push(contact ? "contact-or-code" : "sensitive");
     if (flags && flags.localOnly) tags.push("local-only");
     if (flags && flags.expires) tags.push("expires");
     count(api + " " + (general ? "general" : "named") + (tags.indexOf("sensitive") >= 0 ? " sensitive" : ""));
     if (!xr.ratelimit("pasteboard", RATE)) return;
     const flat = text ? text.replace(/\s+/g, " ") : "";
-    const shownText = !text ? "-" : (tags.indexOf("sensitive") >= 0 ? "<masked:" + flat.length + ">" : xr.maskLike(xr.trunc(flat, 48)));
+    const shownText = !text ? "-" : (xr.mask !== "off" && (found || guarded(text)) ? "<masked:" + flat.length + ">" : xr.maskLike(xr.trunc(flat, 48)));
     const shown = [general ? "general" : "named:" + xr.maskLike(xr.trunc(name, 60)), "type=" + type, "text=" + shownText,
-      "localOnly=" + !!(flags && flags.localOnly), "expires=" + !!(flags && flags.expires)];
+      "localOnly=" + !!(flags && flags.localOnly), "expires=" + !!(flags && flags.expires)].concat(note ? [note] : []);
     xr.evidence(api, shown, { tags: tags, test: "MASTG-TEST-0277", items: ["PLATFORM-03"], backtrace: xr.bt(ctx, BT) });
   }
   function writer(sel, describe) {
@@ -249,6 +262,7 @@
   }
   if (SUMMARY_MS > 0) setInterval(guard("summary", sendSummary), SUMMARY_MS);
 
+  xr.require(["- setString:", "- setItems:options:", "- setData:forPasteboardType:"].map(function (sel) { return "UIPasteboard " + sel + "|_UIConcretePasteboard " + sel; }));
   if (hooked === 0) xr.progress("unsupported", { detail: "UIPasteboard 미로드" });
   else xr.progress("hooked", { hooked: hooked, failed: failed });
 })();

@@ -1,0 +1,308 @@
+# 네트워크 항목의 취약점 설명 (체크리스트 04_network.yaml 과 같은 ID)
+# title_fail 은 해당 항목이 취약으로 판정되는 모든 경우에 맞는 문구여야 함. ios 블록은 같은 키를 iOS 화면에서 바꿔 쓰는 값.
+
+NETWORK-01:
+  title_fail: 암호화하지 않은 통신을 허용함
+  title_review: HTTP·소켓·문자·블루투스 통신 확인 필요
+  risk: 같은 와이파이에 있는 사람이 통신을 엿보고 바꿀 수 있음
+  what: >-
+    앱 설정이 HTTP 통신을 허용하거나, 앱이 HTTP나 문자, 블루투스로 정보를 암호화 없이 보내는 취약점
+  why: >-
+    HTTP는 내용을 암호화하지 않아 지나가는 길목의 누구나 읽고 바꿀 수 있음. 안드로이드 9부터는 기본으로 막히지만, 앱 설정으로 허용하거나 targetSdk가 28보다 낮으면 그대로 나감.
+  attack:
+    - 카페 같은 공용 와이파이에 함께 접속하거나 가짜 공유기 설치
+    - 앱이 보내는 HTTP 통신 수집
+    - 로그인 정보를 읽거나 응답을 바꿔 앱에 거짓 데이터 전달
+  impact: 통신 내용 노출과 응답 변조
+  fix:
+    - http:// 주소를 모두 https://로 바꾸고 서버에도 TLS 적용
+    - network_security_config.xml의 cleartextTrafficPermitted="true" 삭제
+    - 매니페스트의 usesCleartextTraffic도 false로 변경. 통신 설정 파일이 있으면 안드로이드 7 이상은 그 파일을 우선함
+    - 소켓을 직접 쓰는 통신은 이 설정이 적용되지 않으므로 SSLSocket이나 HTTPS로 교체
+  retest: >-
+    앱의 모든 기능을 실행하며 통신을 수집해 http:// 요청과 암호화되지 않은 소켓 통신이 한 건도 없는지 확인
+  basis: 같은 네트워크에 접속하는 것만으로 엿보기와 변조가 모두 되므로 높음
+  ease: 1
+  cwe: [CWE-319]
+  code:
+    android:
+      lang: xml
+      bad: |-
+        <network-security-config>
+            <base-config cleartextTrafficPermitted="true" />
+        </network-security-config>
+      good: |-
+        <!-- 평문을 허용하던 domain-config도 함께 삭제 -->
+        <network-security-config>
+            <base-config cleartextTrafficPermitted="false" />
+        </network-security-config>
+
+NETWORK-02:
+  title_fail: 암호화 없는 통신이나 옛 TLS를 허용함
+  title_review: ATS 예외와 HTTP·블루투스·문자 확인 필요
+  risk: 같은 와이파이에 있는 사람이 통신을 엿보고 바꿀 수 있음
+  what: >-
+    iOS가 기본으로 켜 둔 통신 보호(ATS)를 Info.plist에서 끄거나 완화해 HTTP와 옛 TLS 버전을 허용하는 취약점
+  why: >-
+    ATS는 HTTPS와 TLS 1.2 이상만 쓰게 하는 장치임. NSAllowsArbitraryLoads를 켜면 모든 주소에서, 예외 도메인에 HTTP나 옛 TLS를 허용하면 그 주소에서 보호가 사라짐.
+  attack:
+    - 공용 와이파이에 함께 접속하거나 가짜 공유기 설치
+    - HTTP나 옛 TLS로 오가는 앱 통신 수집
+    - 로그인 정보를 읽거나 응답을 바꿔 앱에 거짓 데이터 전달
+  impact: 통신 내용 노출과 응답 변조
+  fix:
+    - Info.plist에서 NSAllowsArbitraryLoads 삭제
+    - 서버에 TLS 1.2 이상을 적용한 뒤 NSExceptionAllowsInsecureHTTPLoads와 NSExceptionMinimumTLSVersion 예외 삭제
+    - 웹뷰에서 외부 HTTP 페이지를 꼭 열어야 하면 NSAllowsArbitraryLoadsInWebContent만 사용
+    - Network.framework나 소켓을 직접 쓰는 통신은 ATS가 적용되지 않으므로 TLS를 따로 지정
+  retest: >-
+    새 앱의 Info.plist에 ATS 예외가 없고, 모든 기능을 실행한 통신 기록에 HTTP 요청이 없는지 확인
+  basis: 설정 하나로 앱 전체의 통신 보호가 풀릴 수 있어 높음
+  ease: 1
+  cwe: [CWE-319]
+  code:
+    ios:
+      lang: xml
+      bad: |-
+        <key>NSAppTransportSecurity</key>
+        <dict>
+            <key>NSAllowsArbitraryLoads</key>
+            <true/>
+        </dict>
+      good: |-
+        <!-- NSAppTransportSecurity 항목을 지우면 기본 보호 적용 -->
+        <!-- 웹뷰의 외부 페이지만 예외가 필요한 경우 -->
+        <key>NSAppTransportSecurity</key>
+        <dict>
+            <key>NSAllowsArbitraryLoadsInWebContent</key>
+            <true/>
+        </dict>
+
+NETWORK-03:
+  title_fail: 암호화 없이 통신하거나 옛 TLS 버전을 허용함
+  title_review: 실제 통신과 서버 TLS 설정 확인 필요
+  risk: 같은 네트워크에 있는 사람이 오가는 정보를 읽거나 바꿈
+  what: >-
+    앱이 실제로 암호화 없이 통신하거나, 앱이나 서버가 옛 버전인 TLS 1.0과 1.1을 받아들이는 취약점
+  why: >-
+    암호화가 없으면 길목에 있는 누구나 내용을 볼 수 있음. TLS 1.0과 1.1은 약점이 알려져 사용이 중단된 버전임.
+  attack:
+    - 공용 와이파이에서 사용자와 같은 네트워크에 접속
+    - 암호화 없는 통신은 그대로 읽고, 앱과 서버가 모두 옛 TLS를 받아들이면 낮은 버전으로 연결되게 유도
+    - 통신 내용을 확인하거나 바꿔 전달
+  impact: 로그인 정보와 개인정보 노출, 응답 변조
+  fix:
+    - 암호화 없이 보내던 요청을 모두 HTTPS로 전환
+    - 서버에서 TLS 1.0과 1.1을 끄고 1.2와 1.3만 허용
+    - 앱의 통신 코드에서도 TLS 1.2 이상만 지정
+  retest: >-
+    모든 기능을 다시 실행해 암호화 없는 통신이 없고, TLS 1.1 이하로만 접속하면 서버가 거부하는지 확인
+  basis: 특별한 장비 없이 같은 네트워크에서 내용을 볼 수 있어 높음
+  ease: 2
+  cwe: [CWE-319, CWE-757]
+  code:
+    android:
+      lang: java
+      bad: |-
+        ConnectionSpec spec = new ConnectionSpec.Builder(ConnectionSpec.COMPATIBLE_TLS)
+                .tlsVersions(TlsVersion.TLS_1_2, TlsVersion.TLS_1_0)
+                .build();
+      good: |-
+        ConnectionSpec spec = new ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
+                .tlsVersions(TlsVersion.TLS_1_3, TlsVersion.TLS_1_2)
+                .build();
+        OkHttpClient client = new OkHttpClient.Builder()
+                .connectionSpecs(Collections.singletonList(spec))
+                .build();
+    ios:
+      lang: swift
+      bad: |-
+        config.tlsMinimumSupportedProtocolVersion = .TLSv10
+      good: |-
+        let config = URLSessionConfiguration.default
+        config.tlsMinimumSupportedProtocolVersion = .TLSv12
+        let session = URLSession(configuration: config)
+
+NETWORK-04:
+  title_fail: 가짜 서버 인증서도 받아들임
+  title_review: 서버 인증서를 검사하는지 확인 필요
+  risk: 가짜 서버가 끼어들어 HTTPS 내용을 모두 볼 수 있음
+  what: >-
+    서버 인증서나 주소를 검사하지 않고 통과시켜, 아무나 만든 인증서로도 HTTPS 연결이 되는 취약점
+  why: >-
+    HTTPS는 인증서를 검사해야 상대가 진짜 서버인지 알 수 있음. 검사를 비워 둔 코드가 하나라도 쓰이면 암호화된 상대가 공격자여도 앱은 알아채지 못함.
+  attack:
+    - 공용 와이파이나 가짜 공유기로 앱 통신을 공격자 서버로 유도
+    - 직접 만든 인증서로 응답
+    - 앱이 그대로 연결하면 요청과 응답을 원문으로 확인하고 변경
+  impact: 비밀번호, 토큰, 거래 요청의 노출과 변조
+  fix:
+    - 모두 통과시키는 TrustManager와 HostnameVerifier를 삭제하고 기본 검사 사용
+    - WebView의 onReceivedSslError에서는 proceed()를 부르지 않고 cancel() 호출
+    - 개발 서버의 사설 인증서는 network_security_config.xml의 debug-overrides에만 등록
+    - SSLSocket을 직접 쓰면 서버 주소 검사를 따로 추가
+  retest: >-
+    인증서를 설치하지 않은 휴대폰을 프록시에 연결해 앱의 모든 요청이 실패하고 프록시에 내용이 보이지 않는지 확인. 다른 주소용으로 정상 발급된 인증서도 거부하는지 확인.
+  basis: 사용자가 아무것도 설치하지 않아도 HTTPS 전체가 뚫리므로 높음
+  ease: 2
+  cwe: [CWE-295, CWE-297]
+  code:
+    android:
+      lang: java
+      bad: |-
+        builder.sslSocketFactory(trustAllFactory, trustAllManager)
+                .hostnameVerifier((host, session) -> true);
+      good: |-
+        // TrustManager와 HostnameVerifier를 따로 지정하지 않으면 기본 검사 적용
+        OkHttpClient client = new OkHttpClient.Builder().build();
+    ios:
+      lang: swift
+      bad: |-
+        func urlSession(_ session: URLSession,
+                        didReceive challenge: URLAuthenticationChallenge,
+                        completionHandler: @escaping (URLSession.AuthChallengeDisposition,
+                                                      URLCredential?) -> Void) {
+            let trust = challenge.protectionSpace.serverTrust!
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        }
+      good: |-
+        func urlSession(_ session: URLSession,
+                        didReceive challenge: URLAuthenticationChallenge,
+                        completionHandler: @escaping (URLSession.AuthChallengeDisposition,
+                                                      URLCredential?) -> Void) {
+            completionHandler(.performDefaultHandling, nil)   // 시스템 기본 검사
+        }
+  ios:
+    fix:
+      - 인증 챌린지 처리에서 무조건 useCredential을 돌려주는 코드를 삭제하고 performDefaultHandling 사용
+      - 직접 검사해야 하면 SecTrustEvaluateWithError가 성공했을 때만 연결
+      - WKWebView의 챌린지 처리와 외부 라이브러리의 검사 끄기 옵션도 함께 확인
+    retest: >-
+      인증서를 설치하지 않은 아이폰을 프록시에 연결해 앱의 모든 요청이 실패하고 프록시에 내용이 보이지 않는지 확인. 다른 주소용으로 정상 발급된 인증서도 거부하는지 확인.
+
+NETWORK-05:
+  title_fail: 사용자가 설치한 인증서도 믿음
+  title_review: 사용자 인증서를 믿는지 확인 필요
+  risk: 속아서 설치한 인증서 하나로 HTTPS 내용이 풀림
+  what: >-
+    안드로이드가 관리하는 인증 기관뿐 아니라 사용자가 휴대폰에 직접 설치한 인증서까지 믿는 취약점
+  why: >-
+    사용자 인증서는 누구나 만들어 설치를 권할 수 있음. 앱이 이를 믿으면 그 인증서로 만든 가짜 서버도 진짜로 통과함. targetSdk 24 이상은 기본으로 믿지 않지만 통신 설정에서 다시 허용할 수 있음.
+  attack:
+    - 와이파이 접속용이나 보안 프로그램이라고 속여 공격자 인증서를 설치하게 함
+    - 같은 네트워크에서 앱 통신을 공격자 서버로 유도
+    - 설치된 인증서로 HTTPS를 풀어 내용 확인과 변조
+  impact: 로그인 정보와 거래 요청이 HTTPS 안에서도 노출
+  fix:
+    - network_security_config.xml의 base-config와 domain-config에서 <certificates src="user" /> 삭제
+    - 개발과 점검에 필요하면 debug-overrides 안에만 선언
+    - targetSdk를 24 이상으로 올리고, 안드로이드 6 이하 지원이 필요 없으면 minSdk도 24 이상으로 변경
+  retest: >-
+    프록시 인증서를 사용자 인증서로 설치한 휴대폰에서 배포 빌드를 실행해 HTTPS 연결이 실패하는지 확인
+  basis: 사용자를 속여 인증서를 설치하게 해야 하므로 중간
+  ease: 2
+  cwe: [CWE-295]
+  code:
+    android:
+      lang: xml
+      bad: |-
+        <base-config>
+            <trust-anchors>
+                <certificates src="system" />
+                <certificates src="user" />
+            </trust-anchors>
+        </base-config>
+      good: |-
+        <base-config>
+            <trust-anchors>
+                <certificates src="system" />
+            </trust-anchors>
+        </base-config>
+        <!-- 디버그 빌드에만 적용 -->
+        <debug-overrides>
+            <trust-anchors>
+                <certificates src="user" />
+            </trust-anchors>
+        </debug-overrides>
+
+NETWORK-06:
+  title_fail: 인증서 고정(피닝)이 빠졌거나 작동하지 않음
+  title_review: 인증서 고정(피닝) 적용 범위 확인 필요
+  risk: 기기가 믿는 다른 인증서로 통신을 가로챌 수 있음
+  what: >-
+    직접 운영하는 서버의 인증서를 앱에 고정하지 않았거나, 고정한 정보가 만료되어 검사가 꺼진 약점
+  why: >-
+    기본 검사는 휴대폰이 믿는 인증 기관이 발급했는지만 봄. 피닝은 그중에서도 우리 서버의 키가 맞는지까지 확인하는 장치라, 없으면 인증 기관 하나가 뚫렸을 때 막을 방법이 없음.
+  attack:
+    - 인증 기관에서 잘못 발급된 인증서를 얻거나, 루팅된 휴대폰의 시스템 인증서에 공격자 인증서 추가
+    - 같은 네트워크에서 앱 통신을 중간에서 받음
+    - 요청과 응답을 풀어 보거나 고쳐서 전달
+  impact: 서버와 주고받는 요청과 응답 노출
+  fix:
+    - 직접 운영하는 모든 서버 주소에 pin-set이나 OkHttp CertificatePinner 적용
+    - 예비 키의 핀을 하나 이상 함께 등록
+    - expiration 날짜가 지나면 검사가 꺼지므로 그 전에 앱 업데이트 배포
+  retest: >-
+    프록시 인증서를 시스템 인증서로 넣은 휴대폰에서 모든 자사 서버 연결이 실패하고, pin-set 만료일이 남아 있는지 확인
+  basis: HTTPS 기본 검사가 이미 있고 이를 넘는 조건이 더 필요해서 중간
+  ease: 3
+  cwe: [CWE-295]
+  code:
+    android:
+      lang: xml
+      bad: |-
+        <domain-config>
+            <domain includeSubdomains="true">example.com</domain>
+        </domain-config>
+      good: |-
+        <domain-config>
+            <domain includeSubdomains="true">example.com</domain>
+            <pin-set expiration="2028-06-30">
+                <pin digest="SHA-256">운영 중인 공개 키의 해시</pin>
+                <pin digest="SHA-256">예비 공개 키의 해시</pin>
+            </pin-set>
+        </domain-config>
+    ios:
+      lang: xml
+      bad: |-
+        <key>NSAppTransportSecurity</key>
+        <dict/>
+      good: |-
+        <key>NSAppTransportSecurity</key>
+        <dict>
+            <key>NSPinnedDomains</key>
+            <dict>
+                <key>example.com</key>
+                <dict>
+                    <key>NSIncludesSubdomains</key>
+                    <true/>
+                    <key>NSPinnedLeafIdentities</key>
+                    <array>
+                        <dict>
+                            <key>SPKI-SHA256-BASE64</key>
+                            <string>운영 중인 공개 키의 해시</string>
+                        </dict>
+                        <dict>
+                            <key>SPKI-SHA256-BASE64</key>
+                            <string>예비 공개 키의 해시</string>
+                        </dict>
+                    </array>
+                </dict>
+            </dict>
+        </dict>
+  ios:
+    what: >-
+      직접 운영하는 서버의 인증서를 앱에 고정하지 않았거나, 일부 주소가 빠져 검사가 되지 않는 약점
+    why: >-
+      기본 검사는 아이폰이 믿는 인증 기관이 발급했는지만 봄. 피닝은 그중에서도 우리 서버의 키가 맞는지까지 확인하는 장치라, 없으면 인증 기관 하나가 뚫렸을 때 막을 방법이 없음.
+    attack:
+      - 인증 기관에서 잘못 발급된 인증서를 얻거나, 사용자를 속여 공격자 인증서를 설치하고 신뢰하게 함
+      - 같은 네트워크에서 앱 통신을 중간에서 받음
+      - 요청과 응답을 풀어 보거나 고쳐서 전달
+    fix:
+      - 직접 운영하는 모든 서버 주소를 Info.plist의 NSPinnedDomains(iOS 14 이상)에 등록
+      - 예비 키의 해시를 하나 이상 함께 등록
+      - NSPinnedDomains가 적용되지 않는 통신 라이브러리는 그 라이브러리의 피닝 기능 사용
+      - 서버 키를 바꾸기 전에 새 해시를 넣은 앱부터 배포
+    retest: >-
+      프록시 인증서를 설치하고 신뢰로 설정한 아이폰에서 모든 자사 서버 연결이 실패하는지 확인

@@ -6,15 +6,15 @@
 // @xraygun priority: 80
 // @xraygun bridges: objc
 // @xraygun params: {"rate": 10, "install_id_window_ms": 1000, "backtrace_frames": 6}
-// @xraygun description: 식별자 수집 API 관측: IDFA·광고 추적 허용 여부·ATT 상태, IDFV, DeviceCheck 토큰, UUID 생성 직후 저장(설치 식별자), 통신사 정보, 기기 이름, 공유 Keychain 접근 그룹 식별자 (값은 해시 접두만)
+// @xraygun description: 식별자 수집 API 관측: IDFA·광고 추적 허용 여부·ATT 상태, IDFV, DeviceCheck 토큰, UUID 생성 직후 저장(설치 식별자), 통신사 정보, 기기 이름, 공유 Keychain 접근 그룹 식별자 (마스킹 사용 시 값은 해시 접두만)
 // @xraygun version: 1
 //
-// Evidence for PRIVACY-04 on iOS (MASWE-0068; no MASTG dynamic test). IDFA and IDFV values are reduced to their shape (all-zero when ATT
-// denies) and a sha256 prefix, never the identifier itself; the ATT status read or requested next to an IDFA read is recorded. A UUID
-// generated (NSUUID, Swift UUID via uuid_generate_random, CFUUIDCreate) and written to NSUserDefaults or the Keychain on the same thread
-// within install_id_window_ms is an install identifier. Keychain items with an explicit shared access group whose name or value looks like
-// an identifier are shared identifiers (cross-app tracking). Calls made inside system frameworks are not counted; embedded SDK callers
-// are named. Nothing is altered.
+// Evidence for PRIVACY-04 on iOS (MASWE-0068; no MASTG dynamic test). An all-zero IDFA (ATT denied) is reported as zero, any other
+// identifier as its value, reduced to a sha256 prefix unless mask_mode is off; the ATT status read or requested next to an IDFA read is
+// recorded. A UUID generated (NSUUID, Swift UUID via uuid_generate_random, CFUUIDCreate) and written to NSUserDefaults or the Keychain on
+// the same thread within install_id_window_ms is an install identifier. Keychain items with an explicit shared access group whose name or
+// value looks like an identifier are shared identifiers (cross-app tracking). Calls made inside system frameworks are not counted; embedded
+// SDK callers are named. Nothing is altered.
 (function () {
   const P = xr.params || {};
   const RATE = Number(P.rate || 10);
@@ -50,6 +50,10 @@
     const h = xr.hash(s);
     return "sha256:" + (h ? h.slice(0, 12) : "?") + " len=" + s.length;
   }
+  function shown(text) {
+    const shape = shapeOf(text);
+    return xr.mask === "off" && shape.indexOf("sha256:") === 0 ? xr.trunc(String(text), 80) : shape;
+  }
   function uuidText(p) {
     try { if (p.isNull()) return null; const o = new ObjC.Object(p); return o.respondsToSelector_(ObjC.selector("UUIDString")) ? o.UUIDString().toString() : o.toString(); } catch (e) { return null; }
   }
@@ -69,7 +73,7 @@
   // ---------------------------------------------------------------- 광고 식별자·추적 허용
   post("ASIdentifierManager", "- advertisingIdentifier", function (a, ret, ctx) {
     const v = uuidText(ret);
-    report("-[ASIdentifierManager advertisingIdentifier]", TAG.idfa, [], shapeOf(v), ctx.context, ctx.returnAddress, shapeOf(v).slice(0, 4));
+    report("-[ASIdentifierManager advertisingIdentifier]", TAG.idfa, [], shown(v), ctx.context, ctx.returnAddress, shapeOf(v).slice(0, 4));
   });
   post("ASIdentifierManager", "- isAdvertisingTrackingEnabled", function (a, ret, ctx) {
     report("-[ASIdentifierManager isAdvertisingTrackingEnabled]", TAG.att, [], String((ret.toInt32() & 0xff) !== 0), ctx.context, ctx.returnAddress, null);
@@ -83,7 +87,7 @@
   });
   // ---------------------------------------------------------------- IDFV·DeviceCheck·기기 이름·통신사
   post("UIDevice", "- identifierForVendor", function (a, ret, ctx) {
-    report("-[UIDevice identifierForVendor]", TAG.idfv, [], shapeOf(uuidText(ret)), ctx.context, ctx.returnAddress, null);
+    report("-[UIDevice identifierForVendor]", TAG.idfv, [], shown(uuidText(ret)), ctx.context, ctx.returnAddress, null);
   });
   post("DCDevice", "- generateTokenWithCompletionHandler:", function (a, ret, ctx) {
     report("-[DCDevice generateTokenWithCompletionHandler:]", TAG.devicecheck, ["token requested"], null, ctx.context, ctx.returnAddress, null);
@@ -94,13 +98,14 @@
   post("UIDevice", "- name", function (a, ret, ctx) {
     let n = "";
     try { n = ret.isNull() ? "" : new ObjC.Object(ret).toString(); } catch (e) { n = ""; }
-    // iOS 16 이상은 권한 없이 일반 이름(iPhone 등)만 반환한다: 사용자 지정 이름이면 길이만 기록
+    // iOS 16 이상은 권한 없이 일반 이름(iPhone 등)만 반환한다: 사용자 지정 이름이면 이름(마스킹 사용 시 길이만) 기록
     const generic = /^(iPhone|iPad|iPod touch)$/.test(n);
-    report("-[UIDevice name]", TAG.deviceName, [], generic ? "generic:" + n : "custom len=" + n.length, ctx.context, ctx.returnAddress, null);
+    report("-[UIDevice name]", TAG.deviceName, [], generic ? "generic:" + n : (xr.mask === "off" ? "custom:" + xr.trunc(n, 60) : "custom len=" + n.length), ctx.context, ctx.returnAddress, null);
   });
   ["- carrierName", "- mobileCountryCode", "- mobileNetworkCode", "- isoCountryCode"].forEach(function (sel) {
     post("CTCarrier", sel, function (a, ret, ctx) {
-      report("-[CTCarrier " + sel.slice(2) + "]", TAG.carrier, [], ret.isNull() ? "nil" : "value", ctx.context, ctx.returnAddress, null);
+      const value = ret.isNull() ? "nil" : (xr.mask === "off" ? xr.trunc(new ObjC.Object(ret).toString(), 60) : "value");
+      report("-[CTCarrier " + sel.slice(2) + "]", TAG.carrier, [], value, ctx.context, ctx.returnAddress, null);
     });
   });
   ["- serviceSubscriberCellularProviders", "- subscriberCellularProvider"].forEach(function (sel) {
@@ -124,10 +129,10 @@
     if (value === null || !UUID_RX.test(value)) return;
     let key = "?";
     try { key = new ObjC.Object(a[3]).toString(); } catch (e) { key = "?"; }
-    report("-[NSUserDefaults setObject:forKey:]", TAG.installId, ["key=" + xr.maskLike(xr.trunc(key, 60)), "store=NSUserDefaults"], shapeOf(value), ctx.context, ctx.returnAddress, key);
+    report("-[NSUserDefaults setObject:forKey:]", TAG.installId, ["key=" + xr.maskLike(xr.trunc(key, 60)), "store=NSUserDefaults"], shown(value), ctx.context, ctx.returnAddress, key);
   });
   function keychainInfo(dictPtr) {
-    const info = { group: null, account: "", service: "", uuidValue: false };
+    const info = { group: null, account: "", service: "", uuidValue: false, raw: [] };
     if (dictPtr.isNull()) return info;
     try {
       const d = new ObjC.Object(dictPtr);
@@ -135,7 +140,11 @@
       const acct = d.objectForKey_("acct"); if (acct !== null) info.account = acct.toString();
       const svce = d.objectForKey_("svce"); if (svce !== null) info.service = svce.toString();
       const data = d.objectForKey_("v_Data");
-      if (data !== null && Number(data.length()) === 36) info.uuidValue = UUID_RX.test(data.bytes().readUtf8String(36) || "");
+      if (data !== null && Number(data.length()) === 36) {
+        const value = data.bytes().readUtf8String(36) || "";
+        info.uuidValue = UUID_RX.test(value);
+        if (xr.mask === "off" && info.uuidValue) info.raw.push("value=" + value);
+      }
     } catch (e) { /* 속성 해석 불가 */ }
     return info;
   }
@@ -144,10 +153,10 @@
     const info = keychainInfo(a[0]);
     const named = ID_NAME_RX.test(info.account + " " + info.service);
     if (info.group !== null && (named || info.uuidValue)) {
-      report("SecItemAdd", TAG.sharedId, ["accessGroup=" + xr.maskLike(xr.trunc(info.group, 60)), "account=" + xr.maskLike(xr.trunc(info.account, 40))], "status=" + ret.toInt32(),
+      report("SecItemAdd", TAG.sharedId, ["accessGroup=" + xr.maskLike(xr.trunc(info.group, 60)), "account=" + xr.maskLike(xr.trunc(info.account, 40))].concat(info.raw), "status=" + ret.toInt32(),
         ctx.context, ctx.returnAddress, info.group + info.account);
     } else if (freshUuid(ctx.threadId) && (named || info.uuidValue)) {
-      report("SecItemAdd", TAG.installId, ["service=" + xr.maskLike(xr.trunc(info.service, 40)), "store=Keychain"], "status=" + ret.toInt32(), ctx.context, ctx.returnAddress,
+      report("SecItemAdd", TAG.installId, ["service=" + xr.maskLike(xr.trunc(info.service, 40)), "store=Keychain"].concat(info.raw), "status=" + ret.toInt32(), ctx.context, ctx.returnAddress,
         info.service + info.account);
     }
   });

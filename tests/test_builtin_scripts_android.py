@@ -30,16 +30,16 @@ NAMES = ["external_storage_android", "strictmode_android", "screen_lock_android"
          "webview_bridge_android", "webview_debug_android", "text_fields_android", "notifications_android", "screenshot_flags_android",
          "accessibility_android", "enforced_update_android", "sdk_data_android", "emulator_detection_android", "debugger_detection_android",
          "permissions_android", "identifiers_android"]
-COMMON_TAGS = {"sensitive", "raw", "unsupported"}
+COMMON_TAGS = {"sensitive", "raw", "unsupported", "undetermined"}
 # §5.6 고정 태그 어휘 (스크립트와 YAML 사이의 계약)
 VOCAB: dict[str, set[str]] = {
     "external_storage_android": {"external", "external-sensitive", "app-specific", "shared"},
-    "strictmode_android": {"strictmode"},
+    "strictmode_android": {"strictmode", "strictmode-lib", "strictmode-policy"},
     "screen_lock_android": {"screen-lock-check"},
     "biometric_android": {"biometric", "cryptoobject", "no-cryptoobject", "device-credential", "no-confirmation", "validity-positive", "invalidate-false",
                           "invalidate-true"},
     "deeplink_android": {"deeplink", "webview-redirect", "parsed"},
-    "clipboard_android": {"clipboard", "sensitive", "is-sensitive-flag"},
+    "clipboard_android": {"clipboard", "sensitive", "contact-or-code", "is-sensitive-flag"},
     "implicit_intents_android": {"implicit", "explicit", "mutable-pi", "sensitive-extra", "no-permission"},
     "intent_results_android": {"result-intent", "path-separator", "dotdot", "path-traversal-sink"},
     "webview_settings_android": {"webview-setting", "js-on", "file-access", "file-url-access", "universal-access", "content-access", "file-access-combo",
@@ -48,12 +48,12 @@ VOCAB: dict[str, set[str]] = {
     "webview_urlloading_android": {"url-handler", "validated", "unvalidated"},
     "webview_bridge_android": {"bridge", "message-listener"},
     "webview_debug_android": {"debug-enabled", "debug-conditional"},
-    "text_fields_android": {"input-type", "password", "no-suggestions", "unmasked", "unmasked-toggle", "card-field"},
+    "text_fields_android": {"input-type", "password", "no-suggestions", "unmasked", "unmasked-toggle", "personal-field", "card-field", "one-time-code", "cache-eligible"},
     "notifications_android": {"notification", "sensitive", "private-visibility"},
     "screenshot_flags_android": {"secure-set", "secure-cleared"},
-    "accessibility_android": {"a11y-setting", "hierarchy", "sensitive-view-not-protected", "overlay-protection", "unsupported"},
+    "accessibility_android": {"a11y-setting", "hierarchy", "sensitive-view-not-protected", "sensitive-view-unconfirmed", "overlay-protection", "unsupported"},
     "enforced_update_android": {"in-app-update", "store-redirect"},
-    "sdk_data_android": {"sdk-call", "pii-pattern", "marker"},
+    "sdk_data_android": {"sdk-call", "pii-pattern", "marker", "id-number"},
     "emulator_detection_android": {"emu-check", "emu-check-telephony", "emu-check-prop", "emu-check-file", "emu-check-package", "emu-check-gl", "emu-check-generic"},
     "debugger_detection_android": {"dbg-check", "dbg-check-api", "dbg-check-ptrace", "dbg-check-procfs", "dbg-check-timing", "dbg-check-fork"},
     "permissions_android": {"permission-request", "sdk-caller", "rationale"},
@@ -61,7 +61,7 @@ VOCAB: dict[str, set[str]] = {
 }
 FIXTURES = ["clipboard_android", "webview_settings_android", "identifiers_android", "sdk_data_android"]
 FIXTURE_VERDICTS = [("clipboard_android", "PLATFORM-03", "fail"), ("webview_settings_android", "PLATFORM-09", "fail"),
-                    ("identifiers_android", "PRIVACY-04", "review"), ("sdk_data_android", "PRIVACY-09", "fail")]
+                    ("identifiers_android", "PRIVACY-04", "review"), ("sdk_data_android", "PRIVACY-09", "review")]
 
 # §4.5 머리말 문법 (자체 복사본)
 HEADER_RX = re.compile(r"^\s*//\s*@xraygun\s+(?P<key>[a-z_]+)\s*:\s*(?P<value>.*?)\s*$")
@@ -75,8 +75,9 @@ TAG_RX = re.compile(r"^[a-z0-9:_-]{1,40}$")
 FILE_NAME_RX = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 DESCRIPTION_LIMIT = 200
 # §4.7 프리루드 API (Appendix A) + 프리루드 상수 (package, osVersion)
-PRELUDE_API = {"send", "evidence", "finding", "verdict", "log", "file", "progress", "str", "maskLike", "trunc", "hash", "bt", "bridgeState", "ratelimit", "once",
-               "javaUse", "hookAll", "objcHook", "cHook", "hello", "params", "stage", "platform", "apiLevel", "package", "osVersion", "session", "script"}
+PRELUDE_API = {"send", "evidence", "finding", "verdict", "log", "file", "progress", "str", "javaText", "mask", "argList", "maskLike", "looksSensitive", "redact", "trunc", "hash", "bt", "bridgeState", "ratelimit", "once", "onRelease",
+               "applied", "require", "gap", "watchLibs", "ownExport", "watchClasses", "isAppModule", "fromApp", "sdkCaller", "namedCaller", "generalCaller",
+               "javaUse", "attach", "hookAll", "objcHook", "cHook", "hello", "params", "stage", "platform", "apiLevel", "package", "osVersion", "session", "script", "value"}
 XR_MEMBER_RX = re.compile(r"\bxr\.([A-Za-z_]+)")
 # Frida 16 전용 API·GumJS 미지원 전역 (§4.5 lint 휴리스틱)
 FRIDA16_RXS = [re.compile(r"Module\.(getExportByName|findExportByName|ensureInitialized|findBaseAddress|getBaseAddress|enumerateExports|enumerateImports|"
@@ -90,7 +91,6 @@ POLITE = re.compile(r"[가-힣](합니다|습니다|입니다|세요|십시오|�
 FORBIDDEN_WORDS = re.compile(r"(?<![A-Za-z])AI(?![A-Za-z])|인공지능|스마트")
 FORBIDDEN_ARROWS = re.compile("[←↔⇒]|->|=>")
 HANGUL_EXCLAMATION = re.compile(r"[가-힣].*!|!.*[가-힣]")
-RAW_SECRET = re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|Bearer\s+[A-Za-z0-9._\-=]{16,}|(password|token|secret)=(?!<masked)[A-Za-z0-9@!#$%^&*_-]{6,}", re.I)
 HYPHEN_LITERAL_RX = re.compile(r'"([a-z0-9]+(?:-[a-z0-9]+)+)"')
 BRACKET_RX = re.compile(r"\[([^\]]*)\]")
 PUSH_RX = re.compile(r"\.push\(([^)]*)\)")
@@ -325,6 +325,24 @@ def test_every_line_follows_the_writing_rules(name):
         assert_code_line_rules(line, (name, idx, line.strip()[:100]))
 
 
+def test_class_searches_skip_the_boot_loader_classes():
+    """실기기 회귀: `*!checkServerTrusted` 처럼 시스템 클래스까지 훑는 탐색은 첫 질의에 약 10초가 걸려 부착이 늦어졌다 → 모든 탐색 질의는 "/u"(앱
+    클래스만)로 끝난다. 앱이 직접 넘기는 플랫폼의 구형 Apache 검증기는 trust_eval_android 가 이름으로 후킹한다."""
+    literal = re.compile(r'"([A-Za-z0-9_.*$]*\*!)([A-Za-z]*)(/[a-z]+)?"')
+    found: dict[str, int] = {}
+    for path in sorted(BUILTIN.glob("*_android.js")):
+        for number, line in code_lines(path.read_text(encoding="utf-8")):
+            for m in literal.finditer(line):
+                found[path.stem] = found.get(path.stem, 0) + 1
+                assert (m.group(3) == "/u") if m.group(2) else ('+ "/u"' in line), (path.name, number, line.strip())
+    assert found == {"biometric_android": 1, "enforced_update_android": 1, "identifiers_android": 1, "trust_eval_android": 1,
+                     "webview_cleanup_android": 4}
+    source = source_of("trust_eval_android")
+    # 참·거짓을 돌려주는 verify(String, SSLSession) 은 상위 클래스 AbstractVerifier 에만 있다 (나머지는 void verify)
+    for name in ("AbstractVerifier", "AllowAllHostnameVerifier", "BrowserCompatHostnameVerifier", "StrictHostnameVerifier"):
+        assert f'"org.apache.http.conn.ssl.{name}"' in source, name
+
+
 @pytest.mark.parametrize("name", NAMES)
 def test_scripts_pass_the_demo_driver_brace_check(name):
     assert check_braces(source_of(name)) is None, name
@@ -421,11 +439,11 @@ def test_fixture_lines_follow_the_message_schema_with_one_invalid_and_one_file(n
 
 
 @pytest.mark.parametrize("name", FIXTURES)
-def test_fixture_text_is_masked_and_follows_the_writing_rules(name):
+def test_fixture_text_holds_raw_fictitious_values_and_follows_the_writing_rules(name):
     for entry in fixture_lines(name):
         for value in strings_of(entry):
             assert_writing_rules(value, (name, value))
-            assert not RAW_SECRET.search(value), (name, value)
+            assert "<masked:" not in value and "<marker:" not in value, (name, value)      # 스크립트의 기본 출력(원문)과 같은 형태의 가상 값
     evidence = [e["message"]["payload"] for e in fixture_lines(name) if e["message"]["payload"]["kind"] == "evidence" and "api" in e["message"]["payload"]]
     tags = {t for p in evidence for t in p.get("tags", [])}
     expected = {"clipboard_android": {"clipboard", "sensitive", "is-sensitive-flag"},
@@ -433,10 +451,6 @@ def test_fixture_text_is_masked_and_follows_the_writing_rules(name):
                 "identifiers_android": {"hardware-id", "advertising-id", "lat-ignored", "install-id", "account"},
                 "sdk_data_android": {"sdk-call", "pii-pattern", "marker"}}[name]
     assert expected <= tags, (name, sorted(tags))
-    if name != "webview_settings_android":        # 설정 값·URL 만 담는 고정 파일에는 비밀값이 없다
-        masked = [a for p in evidence for a in p["args"] if "<masked:" in a or "<marker:" in a or a.startswith("sha256:") or "sha256:" in (p.get("ret") or "")]
-        assert masked, name
-    assert not any("<masked" in a or "<marker" in a for p in evidence for a in p["args"] if name == "webview_settings_android"), name
 
 
 @pytest.mark.parametrize("name,item,expected", FIXTURE_VERDICTS, ids=[f"{n}:{i}" for n, i, _e in FIXTURE_VERDICTS])
@@ -459,9 +473,10 @@ NODE = shutil.which("node")
 # 직접 호출한다. send() 로 나간 메시지만 검사한다 (호스트 마스킹 전 = 스크립트가 보내는 값).
 NODE_HARNESS = r"""
 // 개발 전용 스텁: 실제 프리루드 + 스크립트를 node 에서 실행한다. xr.javaUse 는 오버로드 객체(overload().implementation 대입 포함)를 흉내 내고,
-// 호출 명세는 {hook, args, ret, self, bt, repeat} 또는 {hook: "impl:<cls>.<method>", ...} (스크립트가 대입한 implementation 을 this=self 로 호출).
+// 호출 명세는 {hook, args, ret, self, bt, repeat}, {hook: "libc:<함수>", args, ret, null_ret: NULL 포인터 반환, from: 호출 모듈 경로} (Interceptor 로 건 네이티브 훅) 또는 {hook: "impl:<cls>.<method>", ...} (스크립트가 대입한 implementation 을 this=self 로 호출).
 // 값 명세: 원시값·배열 그대로, {"__obj__": {...}} 는 메서드(함수)·__props__(속성)를 가진 객체, {"__sockaddr__": {family, ip, port}} 는
-// sockaddr 를 가리키는 NativePointer 스텁. 환경 변수 XRAYGUN_STUB_MODULES(JSON [{name, path}]) 가 Process.enumerateModules() 결과다.
+// sockaddr 를 가리키는 NativePointer 스텁. 환경 변수 XRAYGUN_STUB_MODULES(JSON [{name, path}]) 가 Process.enumerateModules() 결과이고
+// XRAYGUN_STUB_MISSING(JSON [이름]) 은 그 기기에 없는 클래스·메서드다.
 const fs = require("fs");
 const crypto = require("crypto");
 const [preludePath, scriptPath, initJson, callsJson] = process.argv.slice(2);
@@ -470,20 +485,22 @@ const hooks = {};
 const impls = {};
 let btFrames = [];
 globalThis.__RET__ = null;
-globalThis.send = function (body) { sent.push(JSON.parse(JSON.stringify(body))); };
+globalThis.send = function (body, data) { sent.push(Object.assign(JSON.parse(JSON.stringify(body)), data ? { data: Buffer.from(data).toString("utf8") } : {})); };
 globalThis.recv = function () { return { wait: function () {} }; };
 globalThis.setTimeout = function () { return 0; };
 globalThis.setInterval = function () { return 0; };
 globalThis.clearInterval = function () {};
+const natives = {}, NATIVE_LIBS = ["libc.so", "liblog.so"];
 const modules = process.env.XRAYGUN_STUB_MODULES ? JSON.parse(process.env.XRAYGUN_STUB_MODULES) : [];
 globalThis.Process = { id: 4242, arch: "arm64", platform: "linux", getCurrentThreadId: function () { return 7; },
-  findModuleByName: function () { return null; }, getModuleByName: function (n) { throw new Error("module not found: " + n); },
+  findModuleByName: function (n) { return NATIVE_LIBS.indexOf(n) < 0 ? null : { name: n, path: "/system/lib64/" + n, findExportByName: function (sym) { return { sym: sym }; } }; },
+  findModuleByAddress: function (a) { return { name: "caller", path: a }; }, getModuleByName: function (n) { throw new Error("module not found: " + n); },
   enumerateModules: function () { return modules; } };
 globalThis.Frida = { version: "17.26.2" };
 globalThis.Script = { runtime: "QJS" };
 globalThis.Checksum = { compute: function (alg, v) { return crypto.createHash(alg).update(typeof v === "string" ? v : Buffer.from(v)).digest("hex"); } };
 globalThis.Module = { findGlobalExportByName: function () { return null; } };
-globalThis.Interceptor = { attach: function () { return { detach: function () {} }; } };
+globalThis.Interceptor = { attach: function (target, listener) { if (target && target.sym) natives[target.sym] = Object.assign({}, natives[target.sym], listener); return { detach: function () {} }; } };
 globalThis.Thread = { backtrace: function () { return []; } };
 globalThis.Backtracer = { ACCURATE: 0, FUZZY: 1 };
 globalThis.DebugSymbol = { fromAddress: function (a) { return String(a); } };
@@ -501,7 +518,7 @@ function methodObj(cls, name) {
 }
 function stubClass(name) {
   const target = { $className: name, class: { isInterface: function () { return false; }, isAssignableFrom: function () { return false; },
-    isInstance: function (o) { return !!(o && o.__cls__ === name); }, getDeclaredMethods: function () { return []; } } };
+    isInstance: function (o) { return !!(o && o.__cls__ === name); }, getDeclaredMethods: function () { return /WebViewClient$/.test(name) ? [{ getName: function () { return "shouldOverrideUrlLoading"; } }] : []; } } };
   return new Proxy(target, { get: function (t, p) { if (p in t) return t[p]; if (typeof p !== "string") return undefined; return methodObj(name, p); } });
 }
 globalThis.Java = { available: true, perform: function (fn) { fn(); }, performNow: function (fn) { fn(); }, use: stubClass,
@@ -510,10 +527,11 @@ globalThis.Java = { available: true, perform: function (fn) { fn(); }, performNo
 globalThis.__XRAYGUN__ = JSON.parse(initJson);
 (0, eval)(fs.readFileSync(preludePath, "utf8"));
 const xr = globalThis.xr;
-xr.javaUse = stubClass;
-xr.hookAll = function (cls, method, fn) { hooks[(cls && cls.$className) + "." + method] = fn; return 1; };
-xr.cHook = function (mod, sym, fn) { hooks["native:" + sym] = fn; return { detach: function () {} }; };
-xr.objcHook = function (cls, sel, fn) { hooks["objc:" + cls + " " + sel] = fn; return { detach: function () {} }; };
+const missing = process.env.XRAYGUN_STUB_MISSING ? JSON.parse(process.env.XRAYGUN_STUB_MISSING) : [];      // 없는 클래스 또는 "클래스.메서드"
+xr.javaUse = function (name) { return missing.indexOf(name) < 0 ? stubClass(name) : null; };
+xr.hookAll = function (cls, method, fn) { if (!cls || missing.indexOf(cls.$className + "." + method) >= 0) return 0; hooks[(cls && cls.$className) + "." + method] = fn; if (xr.applied) xr.applied(cls, method); return 1; };
+xr.cHook = function (mod, sym, fn) { hooks["native:" + sym] = fn; if (xr.applied) xr.applied(sym); return { detach: function () {} }; };
+xr.objcHook = function (cls, sel, fn) { hooks["objc:" + cls + " " + sel] = fn; if (xr.applied) xr.applied(cls, sel); return { detach: function () {} }; };
 xr.bt = function () { return btFrames.slice(); };
 (0, eval)(fs.readFileSync(scriptPath, "utf8"));
 function ptrOf(bytes) {
@@ -530,6 +548,16 @@ function sockaddrBytes(spec) {
   else { const parts = String(spec.ip).split(":"); parts.forEach(function (h, i) { const v = parseInt(h || "0", 16); bytes[8 + 2 * i] = v >> 8; bytes[9 + 2 * i] = v & 0xff; }); }
   return bytes;
 }
+function mapObj(entries, cls) {                                  // Bundle·ContentValues 모양: 키 순회와 값 조회
+  const keys = Object.keys(entries), get = function (k) { return entries[k]; };
+  return { getClass: function () { return { getName: function () { return cls || "android.os.Bundle"; } }; }, get: get, getCharSequence: get,
+    containsKey: function (k) { return keys.indexOf(k) >= 0; }, toString: function () { return keys.map(function (k) { return k + "=" + entries[k]; }).join(" "); },
+    keySet: function () {
+      let i = 0;
+      return { toString: function () { return "[" + keys.join(", ") + "]"; },
+        iterator: function () { return { hasNext: function () { return i < keys.length; }, next: function () { return keys[i++]; } }; } };
+    } };
+}
 function buildObj(spec) {
   const obj = {};
   for (const k of Object.keys(spec)) {
@@ -541,7 +569,12 @@ function buildObj(spec) {
 }
 function buildFn(spec) {
   if (spec !== null && typeof spec === "object" && !Array.isArray(spec)) {
-    if (spec.__obj__ !== undefined) { const inner = buildObj(spec.__obj__); const f = function () { return inner; }; Object.assign(f, inner); return f; }
+    if (spec.__obj__ !== undefined || spec.__map__ !== undefined) {
+      const inner = spec.__map__ ? mapObj(spec.__map__, spec.cls) : buildObj(spec.__obj__);
+      const f = function () { return inner; };
+      Object.assign(f, inner);
+      return f;
+    }
     const inner = buildObj(spec);
     const f = function () { return inner; };
     Object.assign(f, inner);
@@ -554,6 +587,7 @@ function buildFn(spec) {
 function value(spec) {
   if (spec !== null && typeof spec === "object" && !Array.isArray(spec)) {
     if (spec.__obj__ !== undefined) return buildObj(spec.__obj__);
+    if (spec.__map__ !== undefined) return mapObj(spec.__map__, spec.cls);
     if (spec.__sockaddr__ !== undefined) return ptrOf(sockaddrBytes(spec.__sockaddr__));
   }
   return spec;
@@ -564,6 +598,16 @@ for (const c of JSON.parse(callsJson)) {
   const ret = c.ret === undefined ? null : value(c.ret);
   const self = c.self === undefined ? null : buildObj(c.self);
   globalThis.__RET__ = ret;
+  if (c.hook.indexOf("libc:") === 0) {
+    const listener = natives[c.hook.slice(5)];
+    if (!listener) { process.stdout.write(JSON.stringify({ missing: c.hook, known: Object.keys(natives) })); process.exit(3); }
+    const native = function (v) { return { isNull: function () { return v === null; }, toInt32: function () { return Number(v); }, toString: function () { return String(v); },
+      readUtf8String: function () { return String(v); }, readCString: function () { return String(v); } }; };
+    const state = { threadId: 7, context: {}, returnAddress: c.from || "/system/lib64/libc.so" }, nargs = (c.args || []).map(native);
+    if (listener.onEnter) listener.onEnter.call(state, nargs);
+    if (listener.onLeave) listener.onLeave.call(state, native(c.null_ret ? null : ret === null ? 0 : ret));
+    continue;
+  }
   if (c.hook.indexOf("impl:") === 0) {
     const fn = impls[c.hook.slice(5)];
     if (!fn) { process.stdout.write(JSON.stringify({ missing: c.hook, known: Object.keys(impls) })); process.exit(3); }
@@ -576,26 +620,84 @@ for (const c of JSON.parse(callsJson)) {
 }
 process.stdout.write(JSON.stringify(sent));
 """
+node_only = pytest.mark.skipif(NODE is None, reason="node 없음 → 스크립트 실행 검사 생략")
 SECRETS = ("Zx9TfQ2pL7mN4vB8kQ", "hunter2-Passw0rd!", "8f14e45fceea167a5a36dedd4bea2543", "482913", "A1B2C3D4E5F6", "Zx9TfQ2pL7mN4vB8")
 EDITOR = "android.app.SharedPreferencesImpl$EditorImpl"
 
 
 def run_with_stubs(tmp_path: Path, name: str, calls: list[dict], *, params: dict | None = None, modules: list[dict] | None = None,
-                   stage: str = "late") -> list[dict]:
+                   stage: str = "late", mask: str = "full", ui: list[dict] | None = None, missing: list[str] | None = None,
+                   package: str = "com.example.demoapp") -> list[dict]:
+    """mask: 호스트가 넘기는 표시 방식 (traffic.mask_mode). ui: UI 스레드 작업을 실행하고 Java.choose 가 이 인스턴스들을 돌려준다."""
     import os
     values, _dups, _unknown = parse_header(source_of(name))
     merged = json.loads(values.get("params", "{}"))
     merged.update(params or {})
     init = {"params": merged, "script": name, "session": "hk-test", "stage": stage, "platform": "android",
-            "package": "com.example.demoapp", "apiLevel": 34, "osVersion": "14", "frida": "17.26.2", "maxEvents": 5000}
+            "package": package, "apiLevel": 34, "osVersion": "14", "frida": "17.26.2", "maxEvents": 5000, "mask": mask}
     harness = tmp_path / "harness.js"
-    harness.write_text(NODE_HARNESS, encoding="utf-8")
+    source = NODE_HARNESS
+    if ui is not None:
+        load, last = '(0, eval)(fs.readFileSync(scriptPath, "utf8"));\n', "process.stdout.write(JSON.stringify(sent));"
+        choose = "Java.choose = function (name, cb) { %s.forEach(function (o) { cb.onMatch(buildObj(o)); }); cb.onComplete(); };\n" % json.dumps(ui)
+        source = source.replace(load, RUNNABLE_STUBS + choose + load).replace(last, "queue.forEach(function (q) { q[1].run(); }); " + last)
+    harness.write_text(source, encoding="utf-8")
     env = dict(os.environ)
     env["XRAYGUN_STUB_MODULES"] = json.dumps(modules or [])
+    env["XRAYGUN_STUB_MISSING"] = json.dumps(missing or [])
     proc = subprocess.run([NODE, str(harness), str(BUILTIN / "_prelude.js"), str(BUILTIN / f"{name}.js"), json.dumps(init), json.dumps(calls)],
-                          capture_output=True, text=True, timeout=60, env=env)
+                          capture_output=True, encoding="utf-8", timeout=60, env=env)      # node 출력은 시스템 코드 페이지와 무관하게 UTF-8
     assert proc.returncode == 0, (proc.returncode, proc.stdout[:500], proc.stderr[:500])
     return [m for m in json.loads(proc.stdout) if isinstance(m, dict)]
+
+
+RUNNABLE_STUBS = r"""
+let queue = [], handlers = 0;
+globalThis.setTimeout = function (fn) { fn(); return 1; };
+globalThis.setInterval = function (fn) { fn(); fn(); return 1; };
+const plainUse = Java.use;
+function newHandler() {
+  const id = handlers++;                                       // 기기처럼 Handler 마다 자기가 넣은 항목만 뺀다
+  return { post: function (r) { queue.push([id, r]); return true; },
+    removeCallbacksAndMessages: function (token) { if (token === null) queue = queue.filter(function (q) { return q[0] !== id; }); } };
+}
+Java.use = function (name) {
+  if (name === "android.os.Looper") return { getMainLooper: function () { return {}; } };
+  return name === "android.os.Handler" ? { $new: { overload: function () { return { call: newHandler }; } } } : plainUse(name);
+};
+Java.registerClass = function (spec) { return { $new: function () { return { run: spec.methods.run }; } }; };
+Java.retain = function (o) { return o; };
+Java.choose = function (name, cb) { cb.onMatch({}); cb.onComplete(); };
+"""
+
+
+@pytest.mark.skipif(NODE is None, reason="node 미설치 → 해제 준비 검사 생략")
+@pytest.mark.parametrize("name,hook", [("accessibility_android", "android.app.Instrumentation.callActivityOnResume"), ("webview_settings_android", None)])
+def test_queued_ui_work_is_removed_before_the_script_is_unloaded(tmp_path, name, hook):
+    """실기기 회귀: UI 스레드 대기열에 남은 Runnable 이 스크립트가 내려간 뒤 실행되면 해제된 코드로 들어가 앱이 종료됐다 → 해제 요청 때 대기열에서 뺀다."""
+    harness = tmp_path / "harness.js"
+    load = '(0, eval)(fs.readFileSync(scriptPath, "utf8"));\n'
+    last = "process.stdout.write(JSON.stringify(sent));"
+    assert NODE_HARNESS.count(load) == 1 and NODE_HARNESS.count(last) == 1
+    harness.write_text(NODE_HARNESS.replace(load, RUNNABLE_STUBS + load).replace(
+        last, "const queued = queue.length; xr._release.forEach(function (fn) { fn(); }); process.stdout.write(JSON.stringify([queued, queue.length]));"),
+        encoding="utf-8")
+    values, _dups, _unknown = parse_header(source_of(name))
+    init = {"params": json.loads(values.get("params", "{}")), "script": name, "session": "hk-test", "stage": "late", "platform": "android", "package": "com.example.demoapp",
+            "apiLevel": 34, "osVersion": "14", "frida": "17.26.2", "maxEvents": 5000}
+    calls = [{"hook": hook, "args": [{"__obj__": {}}], "repeat": 3}] if hook else []
+    proc = subprocess.run([NODE, str(harness), str(BUILTIN / "_prelude.js"), str(BUILTIN / f"{name}.js"), json.dumps(init), json.dumps(calls)],
+                          capture_output=True, encoding="utf-8", timeout=60)
+    assert proc.returncode == 0, (proc.stdout[:500], proc.stderr[:800])
+    queued, left = json.loads(proc.stdout)
+    assert queued == (3 if hook else 2) and left == 0
+
+
+def test_ui_thread_runnables_always_have_a_release_cleanup():
+    for path in sorted(BUILTIN.glob("*_android.js")):
+        source = path.read_text(encoding="utf-8")
+        if "Java.registerClass(" in source:
+            assert "xr.onRelease(" in source and "removeCallbacksAndMessages(null)" in source, path.name
 
 
 def evidence_of(sent: list[dict], api_prefix: str = "") -> list[tuple[str, list, list[str]]]:
@@ -642,6 +744,187 @@ def test_logging_android_hides_secret_key_values_in_messages(tmp_path):
     assert not any(secret in json.dumps(sent, ensure_ascii=False) for secret in SECRETS)
 
 
+APP_BT = ["at com.example.demoapp.util.DeviceInfo.read(DeviceInfo.java:20)"]
+TOKEN, JWT_DEMO = "Zx9TfQ2pL7mN4vB8kQ", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl"
+UI_PIN = {"__cls__": "android.widget.TextView", "getClass": {"getName": "android.widget.EditText"}, "getId": 7, "getResources": {"getResourceEntryName": "code_input"},
+          "getHint": {"__obj__": {"toString": "예: 010-1234-5678"}}, "getInputType": 0x81}
+UI_WEBVIEW = {"getSettings": {"__obj__": {"hashCode": 9, "getClass": {"getName": "com.android.webview.chromium.ContentSettingsAdapter"}, "getJavaScriptEnabled": True,
+                                          "getAllowFileAccess": False, "getAllowFileAccessFromFileURLs": False, "getAllowUniversalAccessFromFileURLs": False,
+                                          "getAllowContentAccess": True, "getMixedContentMode": 1, "getDomStorageEnabled": True, "getDatabaseEnabled": False}}, "getUrl": f"https://www.demo.test/pay?session={TOKEN}"}
+
+
+def intent(uri: str | None = None, **extras) -> dict:
+    out: dict = {"getAction": "android.intent.action.VIEW", "getComponent": None, "getPackage": None, "getClipData": None, "getData": None, "getExtras": None}
+    if uri:
+        out["getData"] = {"__obj__": {"toString": uri}}
+    if extras:
+        out["getExtras"] = {"__map__": extras}
+    return {"__obj__": out}
+
+
+# mask_mode off 시나리오: raw 는 off 에서 보이고 full 에서는 보이지 않아야 하는 시험 값 (모두 지어낸 값)
+OFF_MODE: dict[str, dict] = {
+    "accessibility_android": dict(ui=[], raw=["010-1234-5678"], calls=[
+        {"hook": "android.app.Instrumentation.callActivityOnResume",
+         "args": [{"__obj__": {"getClass": {"getName": "com.example.demoapp.PayActivity"}, "getWindow": {"getDecorView": {"__obj__": UI_PIN}}}}]}]),
+    "clipboard_android": dict(raw=[JWT_DEMO], calls=[{"hook": "android.content.ClipboardManager.setText", "args": [JWT_DEMO]}]),
+    "notifications_android": dict(raw=["010-1234-5678"], calls=[
+        {"hook": "android.app.NotificationManager.notify", "args": [5, {"__obj__": {"extras": {"value": {"__map__": {
+            "android.title": "인증번호 482913", "android.text": "받는 번호 010-1234-5678"}}}, "visibility": 1, "getChannelId": "otp"}}]}]),
+    "logging_android": dict(raw=[TOKEN, "hunter2-Passw0rd!", "alice@demo.test"], params={"pii_markers": ["alice@demo.test"]}, calls=[
+        {"hook": "android.util.Log.d", "args": ["Auth", f"session={TOKEN} user_pw=hunter2-Passw0rd!"]},
+        {"hook": "android.util.Log.i", "args": ["User", "login alice@demo.test ok"]}, {"hook": "android.util.Log.i", "args": ["Net", "auth=success"]}]),
+    "identifiers_android": dict(raw=["a1b2c3d4e5f60718", "02:1a:2b:3c:4d:5e", "38400000-8cf0-11bd-b23e-10b96e40000d", "0a0b0c0d", "350000000000006"], calls=[
+        {"hook": "android.provider.Settings$Secure.getString", "args": [None, "android_id"], "ret": "a1b2c3d4e5f60718", "bt": APP_BT},
+        {"hook": "java.net.NetworkInterface.getHardwareAddress", "ret": [2, 26, 43, 60, 77, 94], "self": {"getName": "wlan0"}, "bt": APP_BT},
+        {"hook": "com.google.android.gms.ads.identifier.AdvertisingIdClient$Info.getId", "ret": "38400000-8cf0-11bd-b23e-10b96e40000d", "self": {"hashCode": 4}},
+        {"hook": "android.media.MediaDrm.getPropertyByteArray", "args": ["deviceUniqueId"], "ret": [10, 11, 12, 13]},
+        {"hook": "impl:android.telephony.TelephonyManager.getImei", "ret": "350000000000006"}]),
+    "deeplink_android": dict(raw=["token=reset-4f9a&next=home", "https://evil.demo.test/?u=reset-4f9a"], calls=[
+        {"hook": "android.app.Instrumentation.callActivityOnNewIntent", "args": [{"__obj__": {"getClass": {"getName": "com.example.demoapp.LinkActivity"}}},
+                                                                                 intent("demoapp://reset/start?token=reset-4f9a&next=home")]},
+        {"hook": "android.webkit.WebView.loadUrl", "args": ["https://evil.demo.test/?u=reset-4f9a"]}]),
+    "webview_urlloading_android": dict(raw=["code=77aa88bb"], calls=[
+        {"hook": "android.webkit.WebView.setWebViewClient", "args": [{"__obj__": {"getClass": {"__obj__": {"getName": "com.example.demoapp.PayWebViewClient", "getSuperclass": None}}}}]},
+        {"hook": "impl:com.example.demoapp.PayWebViewClient.shouldOverrideUrlLoading", "args": [None, "https://www.demo.test/cb?code=77aa88bb"], "ret": False}]),
+    "network_apis_android": dict(raw=[f"Basic {TOKEN}"], calls=[{"hook": "java.net.URLConnection.setRequestProperty", "args": ["Authorization", f"Basic {TOKEN}"]},
+                                                                {"hook": "java.net.URL.$init", "args": ["http://api.demo.test/login?id=demo"]}]),
+    "implicit_intents_android": dict(raw=["user_token=" + TOKEN, "ref=abc-1"], calls=[
+        {"hook": "android.app.ContextImpl.sendBroadcast", "args": [intent("https://www.demo.test/open?ref=abc-1", user_token=TOKEN, page=3)]}]),
+    "intent_results_android": dict(raw=["result_code=" + TOKEN, "sig=abc-1"], calls=[
+        {"hook": "android.app.Activity.dispatchActivityResult", "args": ["who", 7, -1, intent("content://docs.demo.test/doc?sig=abc-1", result_code=TOKEN)]},
+        {"hook": "android.content.ContentResolver.openInputStream", "args": [{"__obj__": {"toString": "content://docs.demo.test/doc?sig=abc-1"}}]}]),
+    "crypto_params_android": dict(raw=["raw=00112233445566778899aabbccddeeff", "iv=0102030405060708090a0b0c"], calls=[
+        {"hook": "javax.crypto.Cipher.init", "args": [1, {"__obj__": {"getAlgorithm": "AES", "getEncoded": [0, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187, 204, 221, 238, 255]}},
+                                                      {"__obj__": {"getIV": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]}}], "self": {"getAlgorithm": "AES/GCM/NoPadding"}, "repeat": 2},
+        {"hook": "javax.crypto.spec.SecretKeySpec.$init", "args": [[0, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187, 204, 221, 238, 255], "AES"]}]),
+    "emulator_detection_android": dict(raw=["EMU-SERIAL-7788"], calls=[{"hook": "impl:android.os.Build.getSerial", "ret": "EMU-SERIAL-7788", "bt": APP_BT}]),
+    "external_storage_android": dict(raw=[JWT_DEMO], calls=[
+        {"hook": "impl:java.io.FileOutputStream.$init", "args": ["/sdcard/Download/note.bin"], "self": {"hashCode": 3}},
+        {"hook": "java.io.FileOutputStream.write", "args": [list(f"v {JWT_DEMO}".encode())], "self": {"hashCode": 3}},
+        {"hook": "impl:android.content.ContentResolver.insert", "args": ["content://media/external/images", {"__map__": {"_display_name": "010-1234-5678.png"}}], "ret": None}]),
+    "sdk_data_android": dict(raw=["alice@demo.test", "bob@demo.test", "010-1234-5678"], params={"pii_markers": ["alice@demo.test"]}, calls=[
+        {"hook": "com.google.firebase.analytics.FirebaseAnalytics.setUserId", "args": ["alice@demo.test"]},
+        {"hook": "com.google.firebase.analytics.FirebaseAnalytics.logEvent", "args": ["purchase", {"__map__": {"email": "bob@demo.test", "item": "book"}}]},
+        {"hook": "com.google.firebase.analytics.FirebaseAnalytics.logEvent", "args": ["call", {"__obj__": {"toString": "to 010-1234-5678"}}]}]),
+    "storage_writes_android": dict(raw=[TOKEN, "482913", "'demo-pass-1'", "body=memo-77", "secret-note-1"], calls=[
+        {"hook": f"{EDITOR}.putString", "args": ["auth_token", TOKEN]}, {"hook": f"{EDITOR}.putInt", "args": ["pin", 482913]}, {"hook": f"{EDITOR}.putString", "args": ["theme", "dark"]},
+        {"hook": "androidx.security.crypto.EncryptedSharedPreferences$Editor.putString", "args": ["note", "secret-note-1"]},
+        {"hook": "android.database.sqlite.SQLiteDatabase.execSQL", "args": ["INSERT INTO users VALUES (1, 'demo-pass-1')"]},
+        {"hook": "android.database.sqlite.SQLiteDatabase.insert", "args": ["notes", None, {"__map__": {"user_token": TOKEN, "body": "memo-77"}}]}]),
+    "webview_settings_android": dict(ui=[UI_WEBVIEW], raw=["pay?session=" + TOKEN, "help?ticket=abc-1"], calls=[
+        {"hook": "android.webkit.WebView.loadUrl", "args": ["https://www.demo.test/help?ticket=abc-1"],
+         "self": {"getSettings": {"__obj__": {"hashCode": 9, "getClass": {"getName": "com.android.webview.chromium.ContentSettingsAdapter"}}}}}]),
+    "hook_detection_probe_android": dict(raw=["706179", "wallet_key"], calls=[
+        {"hook": "javax.crypto.Cipher.doFinal", "args": [[1, 2]], "ret": [112, 97, 121]}, {"hook": "java.security.KeyStore.getKey", "args": ["wallet_key", None], "ret": {"__obj__": {"toString": "key"}}}]),
+}
+
+
+@node_only
+@pytest.mark.parametrize("name", sorted(OFF_MODE))
+def test_mask_mode_off_shows_the_original_values_with_the_same_judgement(tmp_path, name):
+    """mask_mode off: 값은 원문 그대로 표시, 이벤트 수·API·태그·항목·테스트 ID 는 full 과 같다 (판단 근거는 표시 방식과 무관)."""
+    spec = OFF_MODE[name]
+    full, off = (run_with_stubs(tmp_path, name, spec["calls"], params=spec.get("params"), ui=spec.get("ui"), mask=mode) for mode in ("full", "off"))
+
+    def judged(sent: list[dict]) -> list[tuple]:
+        return [(m.get("kind"), m.get("api"), m.get("tags"), m.get("items"), m.get("test"), m.get("status")) for m in sent]
+
+    assert judged(off) == judged(full) and any(m.get("kind") == "evidence" for m in off), name
+    assert not [m for m in off + full if m.get("kind") == "log" and m.get("level") == "warn"], name
+    shown, hidden = (json.dumps([m for m in sent if m.get("kind") in ("evidence", "file")], ensure_ascii=False) for sent in (off, full))
+    for value in spec["raw"]:
+        assert value in shown, (name, value, shown[:1500])
+        assert value not in hidden, (name, value)
+    assert "<masked:" not in shown and "<marker:" not in shown, name
+
+
+LONG_VALUES = {f"field_number_{i}": f"value-{i}-" + "x" * 40 for i in range(9)} | {"auth_token": TOKEN}
+LONG_LISTS: dict[str, list[dict]] = {
+    "implicit_intents_android": [{"hook": "android.app.ContextImpl.sendBroadcast", "args": [intent(**LONG_VALUES)]}],
+    "intent_results_android": [{"hook": "android.app.Activity.dispatchActivityResult", "args": ["w", 1, -1, intent(**LONG_VALUES)]}],
+    "storage_writes_android": [{"hook": "android.database.sqlite.SQLiteDatabase.insert", "args": ["users", None, {"__map__": LONG_VALUES}]}],
+    "deeplink_android": [{"hook": "android.app.Instrumentation.callActivityOnNewIntent", "args": [
+        {"__obj__": {"getClass": {"getName": "com.example.demoapp.LinkActivity"}}}, intent("demoapp://reset?" + "&".join(f"{k}={v}" for k, v in LONG_VALUES.items()))]}],
+}
+
+
+@node_only
+@pytest.mark.parametrize("name", sorted(LONG_LISTS))
+def test_mask_mode_off_keeps_every_name_and_value_of_a_long_list(tmp_path, name):
+    """이름=값 목록이 인자 1개의 256자 절단을 넘으면 뒤 항목의 이름(민감 태그의 근거 포함)과 값이 함께 사라지던 결함: off 는 여러 인자로 나눈다."""
+    full, off = ([m for m in run_with_stubs(tmp_path, name, LONG_LISTS[name], mask=mode) if m.get("kind") == "evidence"] for mode in ("full", "off"))
+    assert len(off) == len(full) == 1 and [m["tags"] for m in off] == [m["tags"] for m in full], name
+    shown, args = "\n".join(off[0]["args"]), off[0]["args"]
+    assert all(f"{k}={v}" in shown for k, v in LONG_VALUES.items()), (name, args)
+    assert len(args) <= 32 and max(len(a) for a in args) <= 256, (name, args)
+    listed = "\n".join(full[0]["args"])
+    assert all(k in listed for k in list(LONG_VALUES)[:5]) and TOKEN not in listed and "x" * 40 not in listed, (name, full[0]["args"])
+
+
+@node_only
+def test_storage_writes_android_falls_back_to_the_text_of_unreadable_content_values(tmp_path):
+    """값 조회가 실패하는 ContentValues 변형에서도 이벤트는 남는다 (off 표시용 순회 실패 → toString)."""
+    values = {"__obj__": {"keySet": {"__obj__": {"toString": "[user_token]"}}, "toString": f"user_token={TOKEN}"}}
+    calls = [{"hook": "android.database.sqlite.SQLiteDatabase.insert", "args": ["users", None, values]}]
+    full, off = ([m for m in run_with_stubs(tmp_path, "storage_writes_android", calls, mask=mode) if m.get("kind") == "evidence"] for mode in ("full", "off"))
+    assert [m["args"] for m in full] == [["users", "[user_token]"]] and [m["args"] for m in off] == [["users", f"user_token={TOKEN}"]]
+    assert [m["tags"] for m in off] == [m["tags"] for m in full] == [["sqlite-write", "plaintext"]]
+
+
+@node_only
+@pytest.mark.parametrize("method, args", [
+    ("insert", ["users", None, "V"]), ("insertOrThrow", ["users", None, "V"]), ("replace", ["users", None, "V"]),
+    ("insertWithOnConflict", ["users", None, "V", 5]), ("update", ["users", "V", "id=?", ["1"]]), ("update", ["users", "V", None, None]),
+])
+@pytest.mark.parametrize("mask", ["off", "full"])
+def test_storage_writes_android_reads_the_content_values_of_every_sqlite_method(tmp_path, method, args, mask):
+    """마지막 인자를 ContentValues 로 보아 update(조건 인자)·insertWithOnConflict(충돌 정책)의 열과 평문 저장 태그를 놓치던 결함."""
+    call = [{"__map__": {"user_token": TOKEN, "body": "memo-77"}} if a == "V" else a for a in args]
+    sent = run_with_stubs(tmp_path, "storage_writes_android", [{"hook": f"android.database.sqlite.SQLiteDatabase.{method}", "args": call}], mask=mask)
+    [event] = [m for m in sent if m.get("kind") == "evidence"]
+    assert event["api"].endswith("." + method) and event["tags"] == ["sqlite-write", "plaintext"]
+    shown = " ".join(event["args"])
+    assert "user_token" in shown and "body" in shown and (TOKEN in shown) == (mask == "off")
+
+
+@node_only
+@pytest.mark.parametrize("count", [8, 14])
+def test_webview_snapshot_files_over_the_extra_limit_are_sent_as_binary_data(tmp_path, count):
+    """호스트는 extra 가 4 KiB 를 넘는 메시지를 버린다: 원문 URL 로 길어진 스냅샷도 두 모드에서 똑같이 저장 가능한 형태로 보낸다."""
+    views = []
+    for i in range(count):
+        settings = {"__obj__": {**UI_WEBVIEW["getSettings"]["__obj__"], "hashCode": 900000000 + i}}
+        views.append({**UI_WEBVIEW, "getSettings": settings, "getUrl": f"https://www.demo.test/p{i}?session=" + TOKEN * 4})
+    full, off = ([m for m in run_with_stubs(tmp_path, "webview_settings_android", [], ui=views, mask=mode) if m.get("kind") == "file"] for mode in ("full", "off"))
+    assert len(full) == len(off) == 1
+    for sent in (full[0], off[0]):
+        assert len(json.dumps(sent["extra"], ensure_ascii=False)) <= 4096 and bool(sent.get("data")) != bool(sent["extra"].get("text"))
+        assert len(json.loads(sent.get("data") or sent["extra"]["text"])) == count
+    assert "data" in off[0] and all(v["getUrl"] in off[0]["data"] for v in views)
+    assert TOKEN not in json.dumps(full[0])
+
+
+@node_only
+def test_accessibility_view_hierarchy_count_does_not_depend_on_the_mask_mode(tmp_path):
+    """힌트의 개인정보 값만 바뀐 재개는 full 과 같이 같은 계층으로 본다 (변화 판단에 표시 문자열을 쓰지 않음)."""
+    def resume(phone: str) -> dict:
+        root = {**UI_PIN, "getHint": {"__obj__": {"toString": f"예: {phone}"}}}
+        return {"hook": "android.app.Instrumentation.callActivityOnResume", "args": [
+            {"__obj__": {"getClass": {"getName": "com.example.demoapp.PayActivity"}, "getWindow": {"getDecorView": {"__obj__": root}}}}]}
+
+    calls = [resume("010-1234-5678"), resume("010-8765-4321")]
+    full, off = ([m for m in run_with_stubs(tmp_path, "accessibility_android", calls, ui=[], mask=mode)] for mode in ("full", "off"))
+    assert [(m["kind"], m.get("api"), m.get("tags")) for m in off] == [(m["kind"], m.get("api"), m.get("tags")) for m in full]
+    assert len([m for m in off if m["kind"] == "file"]) == 1 and "010-1234-5678" in json.dumps(off) and "010-1234-5678" not in json.dumps(full)
+
+
+def test_builtin_scripts_judge_with_the_mode_independent_detector():
+    """xr.maskLike 는 off 에서 원문을 돌려주므로 결과 비교로 민감 여부를 판단하면 안 된다 → xr.looksSensitive 사용."""
+    for path in sorted(BUILTIN.glob("*.js")):
+        assert not re.search(r"xr\.maskLike\([^()]*\)\s*[!=]==?|[!=]==?\s*xr\.maskLike\(", path.read_text(encoding="utf-8")), path.name
+
+
 def test_logging_scripts_share_the_same_in_script_secret_masking():
     def block(name: str) -> list[str]:
         lines = source_of(name).splitlines()
@@ -664,18 +947,17 @@ def test_hash_identifiers_use_the_sha256_prefix_form_the_collector_keeps():
 
 # ---------------------------------------------------------------------------- gap-hunt r1: 판정 의미 수정 (SEM-03/04/05/06/09/10/11/12/13) — node 스텁 실행 검사
 
-node_only = pytest.mark.skipif(NODE is None, reason="node 없음 → 스크립트 실행 검사 생략")
-
 
 @node_only
 def test_storage_writes_keys_match_on_token_boundaries_and_values_must_look_secret(tmp_path):
     """SEM-03 FP: session_active·last_token_refresh·auth_failures·card_type·pin_enabled 는 상태 플래그라 plaintext-sensitive 가 아니다;
-    auth_token/user_pw/pin(482913)/pin_code 는 그대로 민감."""
+    auth_token/user_pw/pin(482913)/pin_code 는 그대로 민감. sessionId 의 16진수와 무엇에 쓰는지 적지 않은 user_auth 는 가리기만 한다."""
     calls = [{"hook": f"{EDITOR}.putBoolean", "args": ["session_active", True]}, {"hook": f"{EDITOR}.putLong", "args": ["last_token_refresh", 1700000000]},
              {"hook": f"{EDITOR}.putInt", "args": ["auth_failures", 2]}, {"hook": f"{EDITOR}.putString", "args": ["card_type", "VISA"]},
              {"hook": f"{EDITOR}.putBoolean", "args": ["pin_enabled", True]}, {"hook": f"{EDITOR}.putString", "args": ["token", "refreshed"]},
              {"hook": f"{EDITOR}.putString", "args": ["auth_token", "Zx9TfQ2pL7mN4vB8kQ"]}, {"hook": f"{EDITOR}.putString", "args": ["refreshToken", "Zx9TfQ2pL7mN4vB8kQ22"]},
              {"hook": f"{EDITOR}.putInt", "args": ["pin", 482913]}, {"hook": f"{EDITOR}.putString", "args": ["sessionId", "8f14e45fceea167a5a36dedd4bea2543"]},
+             {"hook": f"{EDITOR}.putString", "args": ["session_token", "8f14e45fceea167a5a36dedd4bea2543"]},
              # RT-08: 마지막 토큰이 기간·주소·카드 메타데이터인 키와 auth 단독 키 (공급자 값) 는 비밀이 아니다; auth 의 JWT 값은 값 패턴으로 민감
              {"hook": f"{EDITOR}.putInt", "args": ["access_token_expires_in", 3600]}, {"hook": f"{EDITOR}.putLong", "args": ["token_ttl", 86400]},
              {"hook": f"{EDITOR}.putString", "args": ["card_last4", "4242"]}, {"hook": f"{EDITOR}.putString", "args": ["card_brand", "VISA"]},
@@ -686,9 +968,9 @@ def test_storage_writes_keys_match_on_token_boundaries_and_values_must_look_secr
     rows = evidence_of(run_with_stubs(tmp_path, "storage_writes_android", calls), EDITOR)
     by_key = {args[0]: tags for _api, args, tags in rows}
     for key in ("session_active", "last_token_refresh", "auth_failures", "card_type", "pin_enabled", "token",
-                "access_token_expires_in", "token_ttl", "card_last4", "card_brand", "auth", "token_endpoint", "session_count", "pin_length"):
+                "access_token_expires_in", "token_ttl", "card_last4", "card_brand", "auth", "token_endpoint", "session_count", "pin_length", "sessionId", "user_auth"):
         assert "plaintext-sensitive" not in by_key[key], (key, by_key[key])
-    for key in ("auth_token", "refreshToken", "pin", "sessionId", "Auth", "user_auth"):
+    for key in ("auth_token", "refreshToken", "pin", "session_token", "Auth"):
         assert "plaintext-sensitive" in by_key[key], (key, by_key[key])
     assert by_key["card_last4"] == ["prefs-write", "plaintext"] and by_key["access_token_expires_in"] == ["prefs-write"]
     shown = {args[0]: args[1] for _api, args, _t in rows}
@@ -731,7 +1013,7 @@ def test_crypto_params_does_not_call_rsa_ecb_an_ecb_mode_and_judges_keystore_ecb
              {"hook": "javax.crypto.KeyGenerator.init", "args": [{"__obj__": {"getBlockModes": ["GCM"]}}], "self": {"getAlgorithm": "AES"}},
              {"hook": "javax.crypto.KeyGenerator.init", "args": [256]},
              {"hook": "java.security.KeyStore.setEntry", "args": ["alias", {"__obj__": {"__cls__": "java.security.KeyStore$SecretKeyEntry"}}, {"__obj__": {"getBlockModes": ["ECB"]}}]}]
-    rows = evidence_of(run_with_stubs(tmp_path, "crypto_params_android", calls))
+    rows = evidence_of(run_with_stubs(tmp_path, "crypto_params_android", [{**c, "bt": APP_BT} for c in calls]))
     by_arg = {tuple(args): tags for _api, args, tags in rows}
     assert by_arg[("RSA/ECB/OAEPWithSHA-256AndMGF1Padding",)] == ["cipher", "asymmetric"] and by_arg[("RSA/ECB/PKCS1Padding",)] == ["cipher", "asymmetric"]
     assert by_arg[("AES/ECB/PKCS5Padding",)] == ["cipher", "ecb"] and by_arg[("AES",)] == ["cipher", "ecb-default"]
@@ -739,6 +1021,26 @@ def test_crypto_params_does_not_call_rsa_ecb_an_ecb_mode_and_judges_keystore_ecb
     assert by_arg[("AES", "blockModes=ECB")] == ["keystore-param", "ecb"] and by_arg[("AES", "blockModes=GCM")] == ["keystore-param"]
     assert by_arg[("alias", "blockModes=ECB")] == ["keystore-param", "ecb"]
     assert not any(args == ["256"] for _a, args, _t in rows)
+
+
+@node_only
+def test_crypto_params_calls_a_weak_cipher_a_weakness_unless_a_library_asks_for_it(tmp_path):
+    """Tink 은 AES-CMAC 에 AES/ECB/NoPadding 을 부른다 (EncryptedSharedPreferences). 라이브러리의 호출은 확인필요, 앱 코드와 이름을 모르는 호출자의 ECB·DES 는 취약."""
+    tink = ["at javax.crypto.Cipher.getInstance(Cipher.java:560)", "at com.google.crypto.tink.subtle.PrfAesCmac.instance(PrfAesCmac.java:26)", *APP_BT]
+    api = "javax.crypto.Cipher.getInstance"
+    ecb_key = {"hook": "javax.crypto.KeyGenerator.init", "args": [{"__obj__": {"getBlockModes": ["ECB"]}}], "self": {"getAlgorithm": "AES"}}
+    calls = [{"hook": api, "args": [t], "bt": bt} for t, bt in (("AES/ECB/NoPadding", tink), ("DES", tink), ("AES/ECB/NoPadding", []), ("AES/ECB/NoPadding", ["at a.b.c.a(Unknown Source:12)"]))] + [{**ecb_key, "bt": tink}]
+    rows = [m for m in run_with_stubs(tmp_path, "crypto_params_android", calls) if m.get("kind") == "evidence"]
+    assert [m["tags"] for m in rows] == [["cipher"]] * 4 + [["keystore-param", "cipher"]]
+    assert all("확인" in m["args"][-1] for m in rows) and [len(m["backtrace"]) > 0 for m in rows] == [True, True, False, True, True]
+    calls = [{"hook": api, "args": ["DES"], "bt": bt} for bt in ([], ["at a.b.c.a(Unknown Source:12)"])] + [{**ecb_key, "bt": ["at a.b.c.a(Unknown Source:12)"]}]
+    assert [t for _a, _g, t in evidence_of(run_with_stubs(tmp_path, "crypto_params_android", calls))] == [["cipher", "ecb-default", "broken-alg"]] * 2 + [["keystore-param", "ecb"]]
+    calls = [{"hook": api, "args": [t], "bt": APP_BT} for t in ("AES/ECB/PKCS5Padding", "AES", "DES/CBC/PKCS5Padding", "DESede/ECB/NoPadding")] + [{**ecb_key, "bt": APP_BT}]
+    assert [t for _a, _g, t in evidence_of(run_with_stubs(tmp_path, "crypto_params_android", calls))] == [["cipher", "ecb"], ["cipher", "ecb-default"], ["cipher", "broken-alg"], ["cipher", "ecb", "broken-alg"],
+                                                                                                         ["keystore-param", "ecb"]]
+    # 패키지 이름이 com.android. 로 시작하는 앱의 코드도 앱 코드이다
+    calls = [{"hook": api, "args": ["DES"], "bt": ["at com.android.insecurebankv2.CryptoClass.aes256decrypt(CryptoClass.java:20)"]}]
+    assert [t for _a, _g, t in evidence_of(run_with_stubs(tmp_path, "crypto_params_android", calls, package="com.android.insecurebankv2"))] == [["cipher", "ecb-default", "broken-alg"]]
 
 
 @node_only
@@ -756,45 +1058,46 @@ def test_enforced_update_own_version_read_is_logged_not_evidence(tmp_path):
 @node_only
 def test_root_and_emulator_generic_calls_count_only_next_to_a_specific_indicator(tmp_path):
     """SEM-06: getRunningAppProcesses/getNetworkInterfaces/getSensorList 홀로는 증적이 아니다(로그만); 특정 지표 직후에는 *-generic 로 집계."""
-    am = {"hook": "android.app.ActivityManager.getRunningAppProcesses", "args": [], "ret": {"__obj__": {"size": 12}}}
+    app_bt = ["at com.example.demoapp.util.NetUtils.getLocalIp(NetUtils.java:40)"]
+    am = {"hook": "android.app.ActivityManager.getRunningAppProcesses", "args": [], "ret": {"__obj__": {"size": 12}}, "bt": app_bt}
     alone = run_with_stubs(tmp_path, "root_detection_android", [am])
     assert evidence_of(alone) == [] and any("미집계" in m.get("msg", "") for m in alone if m.get("kind") == "log")
     corroborated = run_with_stubs(tmp_path, "root_detection_android", [
-        {"hook": "java.io.File.exists", "args": [], "ret": True, "self": {"getPath": "/system/xbin/su"}}, am])
+        {"hook": "java.io.File.exists", "args": [], "ret": True, "self": {"getPath": "/system/xbin/su"}, "bt": app_bt}, am])
     tags = [t for _a, _g, t in evidence_of(corroborated)]
     assert tags == [["root-check", "root-check-file"], ["root-check", "root-check-generic"]]
-    app_bt = ["at com.example.demoapp.util.NetUtils.getLocalIp(NetUtils.java:40)"]
     netif = {"hook": "java.net.NetworkInterface.getNetworkInterfaces", "args": [], "bt": app_bt}
     sensors = {"hook": "android.hardware.SensorManager.getSensorList", "args": [-1], "ret": {"__obj__": {"size": 40}}, "bt": app_bt}
     assert evidence_of(run_with_stubs(tmp_path, "emulator_detection_android", [netif, sensors])) == []
     corroborated = run_with_stubs(tmp_path, "emulator_detection_android", [
-        {"hook": "android.os.SystemProperties.get", "args": ["ro.kernel.qemu"], "ret": "1"}, netif, sensors])
+        {"hook": "android.os.SystemProperties.get", "args": ["ro.kernel.qemu"], "ret": "1", "bt": app_bt}, netif, sensors])
     tags = [t for _a, _g, t in evidence_of(corroborated)]
     assert tags == [["emu-check", "emu-check-prop"], ["emu-check", "emu-check-generic"], ["emu-check", "emu-check-generic"]]
 
 
 @node_only
 def test_logging_sensitive_tag_needs_a_secret_looking_value_and_emails_are_candidates(tmp_path):
-    """SEM-10: auth=success·session=null·token: refreshed 는 민감 아님; 32자 토큰·JWT·Bearer 는 민감; 이메일은 pii-candidate, 입력 마커 이메일은 sensitive+marker."""
+    """SEM-10: auth=success·session=null·token: refreshed 는 민감 아님, session=16진수는 확인필요; 32자 토큰·JWT·Bearer 는 민감; 이메일은 pii-candidate, 입력 마커 이메일은 sensitive+marker."""
     calls = [{"hook": "android.util.Log.d", "args": ["Net", "auth=success"]}, {"hook": "android.util.Log.i", "args": ["App", "session=null"]},
              {"hook": "android.util.Log.d", "args": ["Cfg", "token: refreshed"]}, {"hook": "android.util.Log.e", "args": ["Mail", "contact support@example.com for help"]},
-             {"hook": "android.util.Log.d", "args": ["Auth", "session=8f14e45fceea167a5a36dedd4bea2543"]},
+             {"hook": "android.util.Log.d", "args": ["Auth", "session_token=8f14e45fceea167a5a36dedd4bea2543"]},
              {"hook": "android.util.Log.d", "args": ["Auth", "Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123"]},
-             {"hook": "android.util.Log.d", "args": ["User", "login alice@demo.test ok"]}]
+             {"hook": "android.util.Log.d", "args": ["User", "login alice@demo.test ok"]}, {"hook": "android.util.Log.d", "args": ["App", "session=8f14e45fceea167a5a36dedd4bea2543"]}]
     rows = evidence_of(run_with_stubs(tmp_path, "logging_android", calls, params={"pii_markers": ["alice@demo.test"]}))
     tags = [t for _a, _g, t in rows]
     assert tags[0] == ["log"] and tags[1] == ["log"] and tags[2] == ["log"]
     assert tags[3] == ["log", "pii-candidate"] and "sensitive" in tags[4] and "sensitive" in tags[5]
-    assert tags[6] == ["log", "sensitive", "marker"]
+    assert tags[6] == ["log", "sensitive", "marker"] and tags[7] == ["log"]
     blob = json.dumps(rows, ensure_ascii=False)
     assert "8f14e45fceea167a5a36dedd4bea2543" not in blob and "abcdefghijklmnopqrstuvwxyz0123" not in blob and "alice@demo.test" not in blob
 
 
 @node_only
 def test_text_fields_hints_match_tokens_and_card_or_toggle_fields_are_review_not_unmasked(tmp_path):
-    """SEM-11: shipping_address 는 pin 이 아니다; card_number 는 card-field; VISIBLE_PASSWORD 와 표시 전환은 unmasked-toggle; pin_input 은 unmasked."""
+    """SEM-11: shipping_address 는 pin 이 아니다; card_number 는 card-field; VISIBLE_PASSWORD 와 표시 전환은 unmasked-toggle; pin_input 은 화면에 붙은 뒤 unmasked."""
     def view(idname, hint, hc):
-        return {"getClass": {"getName": "android.widget.EditText"}, "getId": 123, "getResources": {"getResourceEntryName": idname}, "getHint": hint, "hashCode": hc}
+        return {"getClass": {"getName": "android.widget.EditText"}, "getId": 123, "getResources": {"getResourceEntryName": idname}, "getHint": hint, "hashCode": hc,
+                "getInputType": 1, "getTransformationMethod": None, "isAttachedToWindow": hc in (15, 16, 24)}
     calls = [{"hook": "impl:android.widget.TextView.setInputType", "args": [1], "self": view("shipping_address", "Shipping address", 11)},
              {"hook": "impl:android.widget.TextView.setInputType", "args": [2], "self": view("card_number", "Card number", 12)},
              {"hook": "impl:android.widget.TextView.setInputType", "args": [0x91], "self": view("wifi_key", "Wi-Fi key", 13)},
@@ -812,7 +1115,7 @@ def test_text_fields_hints_match_tokens_and_card_or_toggle_fields_are_review_not
              {"hook": "impl:android.widget.TextView.setInputType", "args": [1], "self": view("card_input_ko", "신용카드번호 입력", 22)},
              {"hook": "impl:android.widget.TextView.setInputType", "args": [2], "self": view("cvc_code", "CVC", 23)},
              {"hook": "impl:android.widget.TextView.setInputType", "args": [2], "self": view("card_pw_ko", "카드 비밀번호", 24)}]
-    rows = evidence_of(run_with_stubs(tmp_path, "text_fields_android", calls))
+    rows = evidence_of(run_with_stubs(tmp_path, "text_fields_android", calls, ui=[]))
     by_id = {}
     for api, args, tags in rows:
         by_id.setdefault(args[1], []).append((api.rsplit(".", 1)[-1], tags))
@@ -820,12 +1123,13 @@ def test_text_fields_hints_match_tokens_and_card_or_toggle_fields_are_review_not
     assert by_id["id=card_number"] == [("setInputType", ["input-type", "card-field"])]
     assert by_id["id=wifi_key"] == [("setInputType", ["input-type", "unmasked-toggle"])]
     assert by_id["id=password"] == [("setInputType", ["input-type", "password"]), ("setTransformationMethod", ["input-type", "unmasked-toggle"])]
-    assert by_id["id=pin_input"] == [("setInputType", ["input-type", "unmasked"])] and by_id["id=userPin"] == [("setInputType", ["input-type", "unmasked"])]
+    judged = [("setInputType", ["input-type"]), ("onAttachedToWindow", ["input-type", "unmasked"])]
+    assert by_id["id=pin_input"] == judged and by_id["id=userPin"] == judged
     assert "unmasked" not in [t for _api, _args, tags in rows for t in tags if _args[1] in ("id=shipping_address", "id=card_number", "id=wifi_key")]
     assert by_id["id=postcard_message"] == [("setInputType", ["input-type"])] and by_id["id=keycard_id"] == [("setInputType", ["input-type"])]
     assert by_id["id=creditcard_no"] == [("setInputType", ["input-type", "card-field"])] and by_id["id=cardholder"] == [("setInputType", ["input-type", "card-field"])]
     assert by_id["id=card_no_ko"] == by_id["id=card_input_ko"] == by_id["id=cvc_code"] == [("setInputType", ["input-type", "card-field"])], by_id
-    assert by_id["id=card_pw_ko"] == [("setInputType", ["input-type", "unmasked"])], by_id["id=card_pw_ko"]
+    assert by_id["id=card_pw_ko"] == judged, by_id["id=card_pw_ko"]
 
 
 def test_storage_scripts_share_the_same_key_token_rules():
@@ -843,7 +1147,7 @@ def test_network_loopback_urls_are_not_cleartext_and_native_stacks_report_partia
     """SEM-12/SEM-09: localhost/127.* http 는 loopback(NETWORK-03 힌트), 10.0.2.2 는 cleartext; 비JVM 스택(libflutter) 감지 시 progress.partial 과
     libc connect 관측(plain-socket, 루프백·DNS 제외)."""
     calls = [{"hook": "java.net.URL.$init", "args": ["http://localhost:8080/health"]}, {"hook": "android.webkit.WebView.loadUrl", "args": ["http://127.0.0.1/index.html"]},
-             {"hook": "java.net.URL.$init", "args": ["http://10.0.2.2:8000/api"]}, {"hook": "java.net.URL.$init", "args": ["http://api.demo.test/v1"]}]
+             {"hook": "java.net.URL.openConnection", "self": {"toString": "http://10.0.2.2:8000/api"}}, {"hook": "java.net.URL.openConnection", "self": {"toString": "http://api.demo.test/v1"}}]
     rows = evidence_of(run_with_stubs(tmp_path, "network_apis_android", calls))
     assert [t for _a, _g, t in rows] == [["url", "loopback"], ["url", "loopback"], ["url", "cleartext"], ["url", "cleartext"]]
     sent = run_with_stubs(tmp_path, "network_apis_android", [], modules=[{"name": "libc.so", "path": "/apex/com.android.runtime/lib64/bionic/libc.so"}])
@@ -865,8 +1169,9 @@ def test_network_loopback_urls_are_not_cleartext_and_native_stacks_report_partia
 
 
 @node_only
-def test_webview_file_access_combo_needs_a_relaxed_origin_flag_or_an_actual_file_load(tmp_path):
-    """SEM-13: JS + setAllowFileAccess(true) 만으로는 file-access(검토)이고, file:// 로드 또는 setAllowFileAccessFromFileURLs/Universal(true) 에서 조합(fail)."""
+def test_webview_file_access_combo_needs_a_relaxed_origin_flag(tmp_path):
+    """SEM-13: JS + setAllowFileAccess(true) 는 file:// 페이지를 열어도 file-access·file-load(검토)이고, setAllowFileAccessFromFileURLs/Universal(true) 에서 조합(fail).
+    file 출처 격리가 있으면 로컬 페이지의 스크립트는 다른 파일을 읽지 못한다 (MASTG-TEST-0252)."""
     settings_ret = {"__obj__": {"getClass": {"getName": "com.android.webview.chromium.ContentSettingsAdapter", "getClassLoader": {}}, "hashCode": 9}}
     settings_self = {"getClass": {"getName": "com.android.webview.chromium.ContentSettingsAdapter", "getClassLoader": {}}, "hashCode": 9}
     base = [{"hook": "android.webkit.WebView.getSettings", "args": [], "ret": settings_ret},
@@ -877,13 +1182,66 @@ def test_webview_file_access_combo_needs_a_relaxed_origin_flag_or_an_actual_file
     webview_self = {"getSettings": {"hashCode": 9, "getClass": {"getName": "com.android.webview.chromium.ContentSettingsAdapter"}}}
     with_load = base + [{"hook": "android.webkit.WebView.loadUrl", "args": ["file:///android_asset/help/index.html"], "self": webview_self}]
     rows = evidence_of(run_with_stubs(tmp_path, "webview_settings_android", with_load))
-    assert rows[-1][2] == ["file-load", "file-access-combo"]
+    assert rows[-1][2] == ["file-load"]
     relaxed = base[:2] + [{"hook": "com.android.webview.chromium.ContentSettingsAdapter.setAllowUniversalAccessFromFileURLs", "args": [True], "self": settings_self}]
     rows = evidence_of(run_with_stubs(tmp_path, "webview_settings_android", relaxed))
     assert rows[-1][2] == ["webview-setting", "universal-access", "file-access-combo"]
     content = base[:2] + [{"hook": "com.android.webview.chromium.ContentSettingsAdapter.setAllowContentAccess", "args": [True], "self": settings_self}]
     rows = evidence_of(run_with_stubs(tmp_path, "webview_settings_android", content))
     assert rows[-1][2] == ["webview-setting", "content-access"]
+    open_content = {"hook": "android.webkit.WebView.loadUrl", "args": ["content://com.example.demoapp.docs/help.html"], "self": webview_self}
+    rows = evidence_of(run_with_stubs(tmp_path, "webview_settings_android", [*content, open_content]))
+    assert rows[-1][2] == ["content-load"]
+    rows = evidence_of(run_with_stubs(tmp_path, "webview_settings_android", [*relaxed, content[-1], open_content]))
+    assert "content-access-combo" in rows[-1][2]
+
+
+@node_only
+def test_strictmode_calls_of_the_platform_and_the_system_webview_are_not_the_app(tmp_path):
+    """실기기에서 확인: 프레임워크(LoadedApk·QueuedWork)와 시스템 WebView 는 모든 앱에서 StrictMode 정책을 바꾼다. 앱·앱에 포함된 코드의 호출만 센다."""
+    at = "at android.os.StrictMode.setVmPolicy(Native Method)"
+    platform = [["at android.app.LoadedApk.setVmPolicy(LoadedApk.java:854)", "at android.app.LoadedApk.canAccessDataDir(LoadedApk.java:1143)"],
+                ["at android.app.QueuedWork.waitToFinish(QueuedWork.java:207)", "at android.app.ActivityThread.handleStopActivity(ActivityThread.java:6463)"],
+                ["at org.chromium.content.browser.ChildProcessLauncherHelperImpl.a(chromium-SystemWebViewGoogle6432.aab-stable-815410703:549)"],
+                ["at WV.rh2.b(chromium-SystemWebViewGoogle6432.aab-stable-815410703:14)", "at com.example.demoapp.HelpActivity.onCreate(HelpActivity.java:20)"],
+                ["at com.google.android.gms.common.internal.GmsClientSupervisorImpl$GmsClientConnectionStatus.a(chromium-SystemWebViewGoogle6432.aab-stable-815410703:42)"]]
+    app = [["at com.example.demoapp.App.onCreate(App.java:12)"],
+           ["at android.os.StrictMode.enableDefaults(StrictMode.java:1300)", "at com.example.demoapp.App.onCreate(App.java:13)"],
+           ["at java.lang.reflect.Method.invoke(Native Method)", "at com.example.demoapp.Tools.on(Tools.java:8)"], []]
+    policy = {"toString": "[StrictMode.VmPolicy; mask=0]"}
+    calls = [{"hook": "android.os.StrictMode.setVmPolicy", "args": [{"__obj__": policy}], "bt": [at, *frames]} for frames in platform]
+    calls.append({"hook": "android.os.StrictMode$VmPolicy$Builder.penaltyLog", "args": [], "bt": [at, *platform[0]]})
+    sent = run_with_stubs(tmp_path, "strictmode_android", calls)
+    assert evidence_of(sent) == [] and sum("집계 제외" in str(m.get("msg")) for m in sent) == 1, sent
+    calls = [{"hook": "android.os.StrictMode.setVmPolicy", "args": [{"__obj__": policy}], "bt": [at, *frames] if frames else []} for frames in app]
+    rows = evidence_of(run_with_stubs(tmp_path, "strictmode_android", calls))
+    assert [tags for _api, _args, tags in rows] == [["strictmode-policy"]] * len(app), rows
+
+
+@node_only
+def test_strictmode_caller_is_the_app_a_library_or_the_platform(tmp_path):
+    """앱 패키지는 com.android. 로 시작해도 앱이고, java.* 는 대신 부를 뿐이다. Firebase 등은 운영 빌드에서도 정책을 바꾸므로 따로 표시한다."""
+    at = "at android.os.StrictMode.setVmPolicy(Native Method)"
+    load = ["at java.lang.Runtime.nativeLoad(Runtime.java:1131)", "at java.lang.System.loadLibrary(System.java:1661)", "at com.example.shop.App.<clinit>(App.java:8)"]
+    cases = [("strictmode-policy", load),
+             ("strictmode-policy", ["at java.lang.invoke.MethodHandle.invokeWithArguments(MethodHandle.java:637)", "at com.example.shop.App.onCreate(App.java:8)"]),
+             ("strictmode-policy", ["at java.lang.Runtime.nativeLoad(Native Method)"]),
+             ("strictmode-lib", ["at com.google.firebase.concurrent.CustomThreadFactory.lambda$newThread$0(CustomThreadFactory.java:49)"]),
+             ("strictmode-lib", ["at androidx.core.graphics.TypefaceCompatUtil.copyToFile(TypefaceCompatUtil.java:166)"]),
+             ("strictmode-lib", ["at com.google.android.gms.common.util.ProcessUtils.zza(ProcessUtils.java:3)"]),
+             (None, ["at java.lang.reflect.Method.invoke(Native Method)", "at android.app.LoadedApk.setVmPolicy(LoadedApk.java:854)"])]
+    calls = [{"hook": "android.os.StrictMode.setVmPolicy", "args": [{"__obj__": {"toString": "[p]"}}], "bt": [at, *frames]} for _tag, frames in cases]
+    rows = evidence_of(run_with_stubs(tmp_path, "strictmode_android", calls))
+    assert [tags for _api, _args, tags in rows] == [[tag] for tag, _frames in cases if tag], rows
+
+
+@node_only
+def test_strictmode_call_of_an_app_package_under_com_android_is_the_app(tmp_path):
+    frames = ["at android.os.StrictMode.setVmPolicy(Native Method)", "at com.android.keepdemo.App.onCreate(App.java:5)"]
+    calls = [{"hook": "android.os.StrictMode.setVmPolicy", "args": [{"__obj__": {"toString": "[p]"}}], "bt": frames}]
+    assert evidence_of(run_with_stubs(tmp_path, "strictmode_android", calls)) == []                  # 다른 앱에서는 플랫폼 코드이다
+    rows = evidence_of(run_with_stubs(tmp_path, "strictmode_android", calls, package="com.android.keepdemo"))
+    assert [tags for _api, _args, tags in rows] == [["strictmode-policy"]], rows
 
 
 def test_strictmode_and_webview_debug_report_partial_observation_in_attach_mode():

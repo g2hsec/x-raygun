@@ -6,6 +6,7 @@ import binascii
 import http.server
 import json
 import os
+import posixpath
 import random
 import re
 import shlex
@@ -114,9 +115,11 @@ PM_PATH = f"package:/data/app/~~Zx1Q==/{PKG}-abc==/base.apk\n"
 
 # Android 11 이하 형식: ClipData.toString() 이 텍스트 원문을 출력
 CLIPBOARD_SENSITIVE = ('Clipboard for user 0:\n'
-                       '  mPrimaryClip=ClipData { text/plain "계좌번호" {T:1234-5678-9012-3456} }\n')
+                       '  mPrimaryClip=ClipData { text/plain "계좌번호" {T:1234-5678-9012-3456} }\n'
+                       f'  mPrimaryClipPackage={PKG}\n')
 CLIPBOARD_BENIGN = ('Clipboard for user 0:\n'
-                    '  mPrimaryClip=ClipData { text/plain "메모" {T:demo bank memo} }\n')
+                    '  mPrimaryClip=ClipData { text/plain "메모" {T:demo bank memo} }\n'
+                    f'  mPrimaryClipPackage={PKG}\n')
 # Android 13/14 형식: ClipData.toString() 이 내용을 길이로 치환({T:19}), 소유 uid·패키지 병기 (실기기 dumpsys clipboard)
 CLIPBOARD_REDACTED = ('Clipboard for user 0:\n'
                       '  mPrimaryClip=ClipData { text/plain "계좌번호" {T:19} }\n'
@@ -192,6 +195,14 @@ DB_LISTING_LONG = ("total 64\n"                   # ls -l databases (크기는 d
                    "-rw-rw---- 1 u0_a123 u0_a123 32768 2024-05-01 10:00 app.db-shm\n"
                    "-rw-rw---- 1 u0_a123 u0_a123 WALSIZE 2024-05-01 10:00 app.db-wal\n")
 
+# 외부 저장소에 내보낸 고객 목록 (가상 데이터: 이름·주민등록번호 평문)
+EXTERNAL_CSV = "고객명,주민등록번호,잔액\n홍길동,900101-1234567,1250000\n김영희,920202-2345678,83000\n".encode("utf-8")
+# 앱이 공용 폴더(Download)에 내보낸 파일. content query 응답은 MediaStore 가 만든 앱(owner_package_name)으로 거른 목록이다 (크기가 없는 줄은 폴더)
+PUBLIC_CSV = "받는 사람,계좌번호,금액\n김데모,110-222-333333,50000\n".encode("utf-8")
+PUBLIC_FILE = "Download/transfer_receipt.csv"
+MEDIA_ROWS = (f"Row: 0 _id=41, relative_path=Download/, _display_name=transfer_receipt.csv, _size={len(PUBLIC_CSV)}, date_modified=1714525200, volume_name=external_primary\n"
+              "Row: 1 _id=42, relative_path=Download/, _display_name=demoapp, _size=NULL, date_modified=1714525200, volume_name=external_primary\n")
+KEYSTORE_DB = "/data/misc/keystore/persistent.sqlite"     # keystore2(Android 12 이상)의 키 목록. root 만 읽는다
 EXTERNAL_LISTING = (f"/sdcard/Android/data/{PKG}/files:\n"
                     "total 24\n"
                     "drwxrwx--x 2 u0_a123 media_rw  4096 2024-05-01 10:00 .\n"
@@ -351,6 +362,39 @@ _DEMO_DB: bytes | None = None
 _DEMO_WAL: bytes | None = None
 
 
+def _db_bytes(conn: sqlite3.Connection) -> bytes:
+    """메모리 DB → SQLite 파일 바이트."""
+    try:
+        return conn.serialize()
+    except AttributeError:  # pragma: no cover - serialize 미지원 빌드
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "copy.db"
+            disk = sqlite3.connect(path)
+            conn.backup(disk)
+            disk.close()
+            return path.read_bytes()
+
+
+def demo_keystore_bytes() -> bytes:
+    """keystore2 의 persistent.sqlite 와 같은 구조 (AOSP system/security/keystore2/src/database.rs). 데모 앱의 소스가 만드는 키 두 개와 다른 앱의 키 하나.
+    키 값은 이 파일에 없고 속성만 있다. 태그는 KeyMint 번호를 부호 있는 32비트로 적는다."""
+    aes_gcm = [(0x10000002, 32), (0x30000003, 256), (0x20000001, 0), (0x20000001, 1), (0x20000004, 32)]     # AES-256, 암호화·복호화, GCM
+    no_auth, biometric = [(0x700001F7, None)], [(0xA00001F6, 77), (0x100001F8, 2)]                           # 인증 없음 / 생체 인증
+    keys = [("_androidx_security_master_key_", APP_UID, aes_gcm + no_auth), ("demoapp_session_key", APP_UID, aes_gcm + biometric),
+            ("other_key", APP_IDS[OTHER_PKG], aes_gcm + no_auth)]
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE keyentry (id INTEGER UNIQUE, key_type INTEGER, domain INTEGER, namespace INTEGER, alias BLOB, state INTEGER, km_uuid BLOB)")
+    conn.execute("CREATE TABLE keyparameter (keyentryid INTEGER, tag INTEGER, data ANY, security_level INTEGER)")
+    for key_id, (alias, uid, params) in enumerate(keys, 1):
+        conn.execute("INSERT INTO keyentry VALUES (?, 0, 0, ?, ?, 1, NULL)", (key_id, uid, alias.encode()))
+        conn.executemany("INSERT INTO keyparameter VALUES (?, ?, ?, 1)", [(key_id, tag - (1 << 32) if tag >= 1 << 31 else tag, data) for tag, data in params])
+    conn.commit()
+    data = _db_bytes(conn)
+    conn.close()
+    return data
+
+
 def demo_db_bytes() -> bytes:
     """users(password, card_number)·sessions(auth_token) 테이블과 JWT 를 담은 실제 SQLite 파일 바이트."""
     global _DEMO_DB
@@ -366,17 +410,7 @@ def demo_db_bytes() -> bytes:
                      "'2024-05-01T10:00:00')")
         conn.execute("INSERT INTO settings VALUES ('dark_mode', 'true')")
         conn.commit()
-        try:
-            _DEMO_DB = conn.serialize()
-        except AttributeError:  # pragma: no cover - serialize 미지원 빌드
-            import tempfile
-            with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
-                path = tmp.name
-            disk = sqlite3.connect(path)
-            conn.backup(disk)
-            disk.close()
-            _DEMO_DB = Path(path).read_bytes()
-            Path(path).unlink(missing_ok=True)
+        _DEMO_DB = _db_bytes(conn)
         conn.close()
     return _DEMO_DB
 
@@ -446,6 +480,103 @@ def check_shell_syntax(cmd: str) -> None:
             raise AdbError(f"adb shell 실패(demo): 셸 구문 오류: {res.stderr.strip()[:120]}")
 
 
+class SimStorage:
+    """checks.android_storage 의 목록·읽기 스크립트에 toybox 와 같은 형식으로 응답하는 가상 파일 시스템 (경로 → 내용).
+
+    셸을 실행하지 않고 스크립트의 호출부(xgl <루트>, xg <번호> <상한> <경로>)만 해석한다. 시험에서도 기기 대역으로 쓴다.
+    - modes, epochs: 파일 권한 문자열과 수정 시각 (없으면 기본값)
+    - denied: 읽기를 거부하는 경로, blocked: 목록을 거부하는 디렉터리
+    - has_stat=False: stat -c 를 모르는 기기 (ls -laR 형식으로 응답)
+    """
+
+    def __init__(self, files: dict[str, bytes], *, modes: dict[str, str] | None = None, epochs: dict[str, int] | None = None,
+                 denied: tuple[str, ...] = (), blocked: tuple[str, ...] = (), has_stat: bool = True, now: int = 1_800_000_000) -> None:
+        self.files = files
+        self.modes = modes or {}
+        self.epochs = epochs or {}
+        self.denied, self.blocked = denied, blocked
+        self.has_stat = has_stat
+        self.now = now
+        self.reads: list[str] = []              # 내용을 요청받은 경로 (재사용 확인용)
+
+    @staticmethod
+    def _norm(path: str, cwd: str) -> str:
+        full = posixpath.normpath(path if path.startswith("/") else f"{cwd}/{path}")
+        return re.sub(r"^/data/user/0/", "/data/data/", full + "/").rstrip("/")
+
+    def reply(self, script: str, cwd: str = "/", visible: str = "/") -> bytes:
+        """스크립트 응답. visible 로 시작하는 경로만 접근할 수 있다 (shell uid 의 /data 접근 거부 등)."""
+        head, _, calls = script.partition(": XG-CALLS; ")
+        marker = re.search(r"\bm=(\w+);", head)
+        sign = m.group(1) if (m := re.search(r"\bk=(\w+);", head)) else "XG"
+        lexer = shlex.shlex(calls, posix=True, punctuation_chars=";}")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        words: list[list[str]] = [[]]
+        for token in lexer:
+            if set(token) <= {";", "}"}:
+                words.append([])
+            else:
+                words[-1].append(token)
+        out = b""
+        for word in words:
+            if word[:1] == ["xgl"]:
+                out += self._list(sign, word[1], cwd, visible, self.has_stat and "xs=1;" not in head)
+            elif word[:1] == ["xg"]:
+                out += self._read(marker.group(1) if marker else "", word[1], int(word[2]), word[3], cwd, visible)
+            elif word == ["echo", "$k-END"]:
+                out += f"{sign}-END\n".encode()
+        return (f"{sign}-NOW {self.now}\n".encode() if "$k-NOW" in head else b"") + out
+
+    def _read(self, marker: str, index: str, limit: int, path: str, cwd: str, visible: str) -> bytes:
+        full = self._norm(path, cwd)
+        self.reads.append(full)
+        body, status = b"", "0"
+        if full not in self.files or not full.startswith(visible):
+            status = "gone"
+        elif full in self.denied:
+            status = "denied"
+        else:
+            body = self.files[full][:limit]
+        return f"\n{marker} B {index}\n".encode() + body + f"\n{marker} E {index} {status}\n".encode()
+
+    def _list(self, sign: str, root: str, cwd: str, visible: str, use_stat: bool) -> bytes:
+        base = self._norm(root, cwd)
+        lines = [f"{sign}-ROOT {root}"]
+        tool = "find" if use_stat else "ls"
+        quoted = f"'{root}'" if use_stat else root
+        inside = sorted(p for p in self.files if p.startswith(base + "/"))
+        if not base.startswith(visible):
+            return "\n".join(lines + [f"{tool}: {root}: Permission denied"] * 2).encode() + b"\n"
+        if not inside:
+            return "\n".join(lines + [f"{tool}: {quoted}: No such file or directory"] * 2).encode() + b"\n"
+        shown = {p: root + p[len(base):] for p in inside}
+        blocked = [b for b in self.blocked if b.startswith(base + "/")]
+        inside = [p for p in inside if not any(p.startswith(b + "/") for b in blocked)]
+        folders = sorted({p[len(base) + 1:].split("/", 1)[0] for p in shown if "/" in p[len(base) + 1:]})
+        if use_stat:
+            lines += [f"{sign}-D|{self.modes.get(base + '/', 'drwx------')}|{root}"]          # 디렉터리의 권한은 / 로 끝나는 경로에 적는다
+            lines += [f"{sign}-D|{self.modes.get(f'{base}/{d}/', 'drwxrwx--x')}|{root}/{d}" for d in folders]
+            lines += [f"find: {root}{b[len(base):]}: Permission denied" for b in blocked]
+            for p in inside:
+                epoch = self.epochs.get(p, 1_714_525_200)
+                stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(epoch)) + ".000000000 +0000"
+                lines.append(f"{sign}-F|{len(self.files[p])}|{epoch}|{stamp}|{self.modes.get(p, '-rw-rw----')}|{shown[p]}")
+        else:
+            lines += [f"{root}:", "total 8", f"{self.modes.get(base + '/', 'drwx------')} 8 u0_a123 u0_a123 4096 2024-05-01 10:00 .",
+                      "drwxrwx--x 8 system system 4096 2024-05-01 10:00 .."]
+            lines += [f"{self.modes.get(f'{base}/{d}/', 'drwxrwx--x')} 2 u0_a123 u0_a123 4096 2024-05-01 10:00 {d}" for d in folders]
+            folder = root
+            for p in sorted(inside, key=lambda p: (posixpath.dirname(p), p)):
+                parent = posixpath.dirname(shown[p])
+                if parent != folder:
+                    lines += ["", f"{parent}:", "total 4"]
+                    folder = parent
+                lines.append(f"{self.modes.get(p, '-rw-rw----')} 1 u0_a123 u0_a123 {len(self.files[p])} 2024-05-01 10:00 {posixpath.basename(p)}")
+            lines += [f"ls: {root}{b[len(base):]}: Permission denied" for b in blocked]
+        return "\n".join(lines).encode("utf-8") + b"\n"
+
+
 class DemoAdb:
     """고정/랜덤 응답을 돌려주는 가짜 adb. 실시간 상태 변화를 보여주기 위해 일부 값이 20초 주기로 바뀐다.
 
@@ -484,6 +615,9 @@ class DemoAdb:
             f"/data/data/{PKG}/files/datastore/session.preferences_pb": DATASTORE_PB,
             f"/data/data/{PKG}/files/debug_report.txt": b"debug report\n",
         }
+        self.storage = SimStorage({**self._files, f"/sdcard/Android/data/{PKG}/files/export_accounts.csv": EXTERNAL_CSV,
+                                   f"/sdcard/{PUBLIC_FILE}": PUBLIC_CSV, KEYSTORE_DB: demo_keystore_bytes()},
+                                  modes={f"/data/data/{PKG}/files/debug_report.txt": "-rw-rw-r--"})
         # 프록시·CA 시뮬레이션 상태: sdk 기본 33 (Android 13, /system 저장소), 34 이상이면 Conscrypt APEX 저장소
         self.props = dict(PROPS)
         if sdk is not None:
@@ -535,9 +669,13 @@ class DemoAdb:
         frida_on = t % 3 != 1          # 3구간 중 2구간은 frida-server 실행 중
         secure_on = t % 4 == 3         # 가끔 FLAG_SECURE 가 켜진 화면
         clip_sensitive = t % 3 == 0    # 3구간 중 1구간은 클립보드에 카드번호
+        if "XG-CALLS" in cmd:
+            return self._storage_shell(cmd)
         handled = self._proxy_ca_shell(cmd)
         if handled is not None:
             return handled
+        if cmd.startswith("content query"):
+            return MEDIA_ROWS if "content://media/external/file" in cmd and f"owner_package_name='{PKG}'" in shlex.split(cmd) else "No result found.\n"
         if cmd.startswith("pidof"):
             return f"{MAIN_PID}\n" if PKG in cmd else ""
         if cmd.startswith("pm path"):
@@ -625,6 +763,26 @@ class DemoAdb:
                 return prefix
             return prefix + PREFS
         return ""
+
+    def _storage_shell(self, cmd: str) -> str:
+        """저장소 목록 스크립트: run-as·su 는 앱 데이터 디렉터리에서, 그 외는 shell 권한으로 외부 저장소에서 실행한다."""
+        tokens = shlex.split(cmd)
+        home = f"/data/data/{PKG}"
+        if tokens[0] == "run-as":
+            user = int(tokens[3]) if tokens[2] == "--user" else 0
+            if tokens[1] != PKG or user != 0:
+                raise AdbError(f"adb shell run-as 실패: run-as: Package '{tokens[1]}' is not installed for user {user}")
+            script, cwd, visible = tokens[-1], home, "/data/"
+        elif tokens[0] == "su":
+            script, visible = tokens[-1], "/"
+            m = re.match(r"cd (/data/(?:data|user/\d+)/\S+) && ", script)
+            cwd = m.group(1) if m else "/"
+            if m and self.storage._norm(cwd, "/") != home:
+                raise AdbError(f"adb shell su 실패: sh: cd: {cwd}: No such file or directory")
+        else:
+            script, cwd, visible = cmd, "/", "/sdcard/"
+        mark = _ECHO_MARK.search(script)
+        return (mark.group(1) + "\n" if mark else "") + self.storage.reply(script, cwd, visible).decode("utf-8", "replace")
 
     # ------------------------------------------------------------------ 상태 파일 (프록시·CA 상태 보존, E2E-10)
     @property
@@ -751,7 +909,7 @@ class DemoAdb:
             return f"{int(time.time()) + self.clock_skew_s}\n"
         if cmd.startswith("cat /proc/sys/kernel/random/boot_id"):
             return self.boot_id + "\n"
-        if cmd.startswith("printf ") and "| nc -w" in cmd:
+        if cmd.startswith("(printf ") and "| nc -w" in cmd:
             return self._nc_probe(cmd)
         if "/dev/tcp/" in cmd:
             m = re.search(r"/dev/tcp/\S+?/\d+", cmd)
@@ -804,7 +962,7 @@ class DemoAdb:
         return out
 
     def _nc_probe(self, cmd: str) -> str:
-        """printf 'GET http://probe.invalid/ ...' | nc -w 3 HOST PORT: 도구 reverse 포트·LAN 프록시는 mitmproxy 502, 그 밖은 toybox 오류 문구."""
+        """(printf 'GET http://probe.invalid/ ...'; sleep 3 &) | nc -w 3 HOST PORT: 도구 reverse 포트·LAN 프록시는 mitmproxy 502, 그 밖은 toybox 오류 문구."""
         m = re.search(r"nc -w \d+ '?([^'\s]+)'? (\d+)", cmd)
         if not m:
             return "nc: bad address\n"
@@ -974,6 +1132,11 @@ class DemoAdb:
         name = argv[0]
         if name == "screencap":
             return DEMO_PNG
+        if name in ("sh", "su") and "XG-CALLS" in argv[-1]:       # 저장소 묶음 읽기 스크립트
+            home = f"/data/data/{PKG}"
+            check_shell_syntax(argv[-1])
+            return self.storage.reply(argv[-1], home if uid == 10123 or "cd /data/" in argv[-1] else "/",
+                                      "/" if name == "su" or uid == 0 else ("/data/" if uid == 10123 else "/sdcard/"))
         if name == "run-as":
             rest = argv[1:]
             if not rest:

@@ -13,12 +13,14 @@ if str(ROOT) not in sys.path:
 import asyncio
 import hashlib
 import json
+import os
 import re
 import time
 from datetime import datetime
 
 import pytest
 
+from xraygun import savefile
 from xraygun.checklist import Checklist
 from xraygun.checks.base import CheckResult, failed, passed, register
 from xraygun.engine import ELLIPSIS, LOCKED_LOG_LIMIT, VERDICT_LOG_LIMIT, Engine, _clip
@@ -295,6 +297,225 @@ def test_load_state_keeps_backup_of_unparseable_file(tmp_path):
     assert any("상태 파일 해석 실패" in w for w in warns)
     assert (tmp_path / "state.json.bak").read_text(encoding="utf-8") == "{not json"
     assert json.loads(sp.read_text(encoding="utf-8"))["items"]["C-01"]["status"] == "pending"   # 저장은 정상 진행
+
+
+SAVED = json.dumps({"items": {"C-03": {"status": "fail", "note": "점검자 메모", "note_manual": True, "updated_by": "cli", "locked": True}}},
+                   ensure_ascii=False).encode("utf-8")
+
+
+def _start_and_stop(sp: Path) -> tuple[ItemState, list[str], list[str]]:
+    async def scenario():
+        eng = make_engine(sp)
+        notes = eng.read_state()                                     # serve·start 의 순서: 서버를 띄우기 전에 읽고 시작할 때 적용
+        await eng.start()
+        await eng.stop()
+        return eng.states["C-03"], notes, [l["msg"] for l in eng.logs if l["level"] == "warn"]
+
+    return run(scenario())
+
+
+def test_locked_state_file_is_read_again_until_the_lock_is_gone(tmp_path, monkeypatch):
+    """시작 순간에만 잠긴 상태 파일(백신·동기화)은 기다렸다가 읽는다: 점검자가 확정한 판정과 비고가 그대로 남는다."""
+    sp = tmp_path / "state.json"
+    sp.write_bytes(SAVED)
+    assert 2.0 <= sum(savefile.RETRY_DELAYS) <= 3.0
+    monkeypatch.setattr(savefile, "RETRY_DELAYS", (0, 0, 0))
+    tries: list[int] = []
+    original = Path.read_bytes
+
+    def busy(self):
+        if self == sp:
+            tries.append(1)
+            if len(tries) <= 3:
+                raise PermissionError(13, "The process cannot access the file because it is being used by another process", str(self))
+        return original(self)
+
+    monkeypatch.setattr(Path, "read_bytes", busy)
+    state, notes, warns = _start_and_stop(sp)
+    assert len(tries) == 4 and (state.status, state.note, state.locked) == (Status.FAIL, "점검자 메모", True)
+    assert notes == [] and warns == [] and list(tmp_path.glob("*.bak")) == []
+
+
+@pytest.mark.parametrize("error,reason", [(PermissionError(13, "Permission denied"), "다른 프로그램이 사용 중이거나 권한 없음"),
+                                          (OSError(5, "Input/output error"), "Input/output error")], ids=["locked", "io"])
+def test_unreadable_state_file_refuses_to_start_and_is_never_overwritten(tmp_path, monkeypatch, error, reason):
+    """끝내 읽지 못하면 시작하지 않는다: 빈 상태로 시작하면 다음 저장이 점검자의 판정을 덮어쓴다. TUI 는 시작에 실패해도 stop() 을 부르므로 그때도 쓰지 않는다."""
+    sp = tmp_path / "state.json"
+    sp.write_bytes(SAVED)
+    monkeypatch.setattr(savefile, "RETRY_DELAYS", (0, 0))
+
+    def unreadable(self):
+        raise error
+
+    async def scenario():
+        eng = make_engine(sp)
+        with monkeypatch.context() as m:
+            m.setattr(Path, "read_bytes", unreadable)
+            with pytest.raises(engine_mod.StateFileError) as refused:
+                await eng.start()
+        eng.save_state()
+        await eng.stop()
+        assert eng.stop_errors == []
+        return str(refused.value)
+
+    message = run(scenario())
+    assert message.startswith(f"상태 파일을 읽지 못함: {sp} ({reason}) → ") and "다시 시작" in message and "\n" not in message
+    assert sp.read_bytes() == SAVED and [p.name for p in tmp_path.iterdir()] == ["state.json"]
+    state, _notes, _warns = _start_and_stop(sp)                       # 잠금이 풀린 뒤에는 저장된 판정으로 시작
+    assert (state.status, state.note) == (Status.FAIL, "점검자 메모")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 의 공유 위반은 Windows 에서만 재현")
+def test_real_windows_sharing_violation_refuses_to_start(tmp_path, monkeypatch):
+    import ctypes
+    from ctypes import wintypes
+
+    sp = tmp_path / "state.json"
+    sp.write_bytes(SAVED)
+    monkeypatch.setattr(savefile, "RETRY_DELAYS", (0.01, 0.01))
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.CreateFileW(str(sp), 0x80000000, 0, None, 3, 0, None)      # GENERIC_READ, 공유 없음, OPEN_EXISTING
+    assert handle != wintypes.HANDLE(-1).value
+    try:
+        with pytest.raises(engine_mod.StateFileError, match="다른 프로그램이 사용 중이거나 권한 없음"):
+            make_engine(sp).read_state()
+    finally:
+        kernel.CloseHandle(handle)
+    assert make_engine(sp).read_state() == [] and sp.read_bytes() == SAVED
+
+
+def test_missing_state_file_starts_empty_without_a_note(tmp_path):
+    state, notes, warns = _start_and_stop(tmp_path / "sub" / "state.json")
+    assert state.status == Status.PENDING and notes == [] and warns == [] and (tmp_path / "sub" / "state.json").is_file()
+
+
+def test_every_damaged_state_file_keeps_its_own_copy(tmp_path):
+    """사본 이름에 시각을 넣어 두 번째 손상이 첫 사본을 덮어쓰지 않는다. 같은 내용은 한 번만 남기고, state.json.bak 은 가장 최근 사본과 같다."""
+    sp = tmp_path / "state.json"
+    older = tmp_path / "state.json.bak"
+    older.write_bytes(b"{from an earlier version")                    # 시각 없는 이름으로만 남은 이전 사본
+    os.utime(older, (1_700_000_000, 1_700_000_000))
+    damaged = [b"{first", b"\xff\xfe broken bytes", b"[]", json.dumps({"items": {"C-01": {"status": "passed"}, "C-03": {"status": "pass"}}}).encode()]
+    for content in damaged:
+        for _again in range(2):                                       # 저장 전에 다시 시작해도 사본은 하나
+            sp.write_bytes(content)
+            notes = make_engine(sp).read_state()
+            assert len(notes) == 1 and older.read_bytes() == content
+            kept = Path(re.search(r"\(손상된 원본의 사본: (.+)\)$", notes[0]).group(1))
+            assert re.fullmatch(r"state\.json\.\d{8}-\d{6}(-\d+)?\.bak", kept.name) and kept.read_bytes() == content
+    copies = [p for p in tmp_path.glob("state.json.*.bak")]
+    assert sorted(p.read_bytes() for p in copies) == sorted([b"{from an earlier version", *damaged])
+    assert any(p.name.startswith(datetime.fromtimestamp(1_700_000_000).strftime("state.json.%Y%m%d-%H%M%S")) for p in copies)
+
+
+@pytest.mark.parametrize("content", [b"{not json", json.dumps({"items": {"C-01": {"status": "passed"}, "C-03": {"status": "fail", "note": "메모"}}}).encode()],
+                         ids=["file", "item"])
+def test_damaged_state_file_is_not_overwritten_when_the_copy_cannot_be_made(tmp_path, monkeypatch, content):
+    sp = tmp_path / "state.json"
+    sp.write_bytes(content)
+    monkeypatch.setattr(savefile, "RETRY_DELAYS", (0,))
+    real_open = open
+
+    class Full:
+        """디스크 공간 부족: 사본 파일은 만들어지지만 내용을 다 쓰지 못한다."""
+
+        def __init__(self, path):
+            self.file = real_open(path, "xb")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.file.close()
+
+        def write(self, data):
+            self.file.write(data[:3])
+            raise OSError(28, "No space left on device")
+
+    async def scenario():
+        eng = make_engine(sp)
+        with monkeypatch.context() as m:
+            m.setattr("builtins.open", lambda path, mode="r", *a, **kw: Full(path) if mode == "xb" else real_open(path, mode, *a, **kw))
+            with pytest.raises(engine_mod.StateFileError) as refused:
+                await eng.start()
+        await eng.stop()
+        return str(refused.value)
+
+    message = run(scenario())
+    assert message.startswith(f"상태 파일이 손상되었고 사본을 만들지 못함: {sp} (No space left on device) → ") and "\n" not in message
+    assert sp.read_bytes() == content and [p.name for p in tmp_path.iterdir()] == ["state.json"]
+
+
+def test_state_read_before_start_is_not_overwritten_until_it_is_applied(tmp_path):
+    """서버를 띄우다 실패해 엔진이 시작하지 못한 채 stop() 만 불려도 읽어 둔 판정이 빈 상태로 바뀌지 않는다."""
+    sp = tmp_path / "state.json"
+    sp.write_bytes(SAVED)
+
+    async def scenario():
+        eng = make_engine(sp)
+        eng.read_state()
+        await eng.stop()
+
+    run(scenario())
+    assert sp.read_bytes() == SAVED
+
+
+def test_verdicts_of_another_checklist_stay_in_the_state_file(tmp_path):
+    """다른 체크리스트로 잠시 시작해도(설정의 checklist 변경, 항목 ID 변경) 이전 체크리스트의 판정과 비고가 다음 저장에서 지워지지 않는다."""
+    sp = tmp_path / "state.json"
+    sp.write_bytes(SAVED)
+    other = Checklist(name="other", version="1", groups=[{"id": "Z", "title": "Z"}], items=[CheckItem(id="Z-01", group="Z", title="다른 항목")])
+
+    async def scenario():
+        eng = Engine(other, Target(platform="android", device="demo"), state_path=sp, run_on_start=False)
+        await eng.start()
+        await eng.set_status("Z-01", "pass", note="확인", by="assessor")
+        await eng.stop()
+        return [l["msg"] for l in eng.logs]
+
+    assert "현재 체크리스트에 없는 항목의 판정 1건 → 상태 파일에 그대로 보관" in run(scenario())
+    assert json.loads(sp.read_bytes())["items"]["Z-01"]["note"] == "확인"
+    state, notes, _warns = _start_and_stop(sp)
+    assert (state.status, state.note, state.locked) == (Status.FAIL, "점검자 메모", True) and notes == []
+    assert json.loads(sp.read_bytes())["items"]["Z-01"]["note"] == "확인"
+
+
+def test_failed_replace_keeps_the_old_file_and_warns_once(tmp_path, monkeypatch):
+    """원자적 교체에 실패하면 이전 파일이 그대로 남고, 점검 결과마다 되풀이되는 저장 실패는 한 번만 알린다. 다시 저장되면 그 사실도 한 번 알린다."""
+    sp = tmp_path / "state.json"
+    sp.write_bytes(SAVED)
+    monkeypatch.setattr(engine_mod, "SAVE_RETRY_DELAY", 0)
+
+    def denied(self, target):
+        raise PermissionError(13, "locked")
+
+    async def scenario():
+        eng = make_engine(sp)
+        await eng.start()
+        saved = sp.read_bytes()
+        with monkeypatch.context() as m:
+            m.setattr(Path, "replace", denied)
+            for _ in range(3):
+                await eng.run_item("C-02", by="request")
+            await eng.set_status("C-03", "pass", note="바꾼 메모", by="assessor")
+            await asyncio.sleep(0.05)
+        kept = sp.read_bytes()
+        failing = [l["msg"] for l in eng.logs if "상태 파일 저장" in l["msg"]]
+        await eng.run_item("C-02", by="request")
+        await eng.run_item("C-02", by="request")
+        await asyncio.sleep(0.05)
+        after = [l["msg"] for l in eng.logs if "상태 파일 저장" in l["msg"]]
+        now = json.loads(sp.read_bytes())["items"]["C-03"]
+        await eng.stop()
+        return saved, kept, failing, after, now, eng.stop_errors
+
+    saved, kept, failing, after, now, stop_errors = run(scenario())
+    assert kept == saved and len(failing) == 1 and failing[0].startswith("상태 파일 저장 실패 (")
+    assert after == failing + ["상태 파일 저장 재개 → 저장하지 못한 판정까지 기록"] and (now["status"], now["note"]) == ("pass", "바꾼 메모")
+    assert stop_errors == [] and [p.name for p in tmp_path.iterdir()] == ["state.json"]
 
 
 def test_item_state_from_dict_legacy_note_inference():
@@ -988,6 +1209,22 @@ def test_input_watch_disabled_or_without_inputs(tmp_path):
 
 # ---------------------------------------------------------------------------- 7. 상태 저장 재시도
 
+def test_save_state_survives_text_that_is_not_valid_unicode(tmp_path):
+    """잘린 이모지(짝 없는 서로게이트)가 증적·플러그인 상태에 있어도 상태 파일을 저장한다."""
+    sp = tmp_path / "state.json"
+
+    async def scenario():
+        eng = make_engine(sp)
+        await eng.start()
+        await eng.run_item("C-02", by="request")
+        eng.states["C-02"].evidence = ["Hong Gildong \ud83d"]
+        eng.save_state()
+        await eng.stop()
+
+    asyncio.run(scenario())
+    assert "Hong Gildong ?" in sp.read_text(encoding="utf-8") and json.loads(sp.read_text(encoding="utf-8"))
+
+
 def test_save_state_retries_on_oserror_and_warns_without_raising(tmp_path, monkeypatch):
     sp = tmp_path / "state.json"
     monkeypatch.setattr(engine_mod, "SAVE_RETRY_DELAY", 0.01)
@@ -1024,7 +1261,7 @@ def test_save_state_retries_on_oserror_and_warns_without_raising(tmp_path, monke
     first, status, tries, warn = run(scenario())
     assert first == (3, True, [])                                    # 재시도 끝에 저장 성공, 경고 없음
     assert status == Status.PASS and tries >= 3
-    assert warn and "3회 재시도" in warn[0]["msg"] and "locked" in warn[0]["msg"]
+    assert warn and "3회 재시도" in warn[0]["msg"] and "다른 프로그램이 사용 중이거나 권한 없음" in warn[0]["msg"]
     assert not re.search(r"(합니다|습니다|세요)", warn[0]["msg"])
 
 
@@ -1415,7 +1652,7 @@ def test_verdict_of_an_observation_survives_the_shutdown(tmp_path, case):
         if case != "due":
             rerun = asyncio.create_task(eng.run_item("H-03", by="request", unlock=case == "unlock"))
             await asyncio.sleep(0.05)
-            assert eng.states["H-03"].status == Status.RUNNING
+            assert eng.item_payload("H-03")["running"] and eng.states["H-03"].status != Status.RUNNING
         eng._next_run[("H-03", "hook.coretest_live")] = 0.0                    # 다음 스케줄러 주기에 실행 대상
         await eng.begin_stop()
         started = len(LIVE_RUNS)
@@ -1430,6 +1667,61 @@ def test_verdict_of_an_observation_survives_the_shutdown(tmp_path, case):
     assert before["status"] == ("fail" if case == "unlock" else "pass") and before["locked"] == (case == "unlock")
     saved = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))["items"]["H-03"]
     assert {k: saved.get(k) for k in before} == before
+
+
+RECHECK = threading.Event()
+
+
+@register("coretest.recheck", "테스트 전용: 두 번째 실행부터 신호를 기다리는 취약 판정")
+def _recheck(ctx, params):
+    if ctx.state.get("ran"):
+        RECHECK.wait(10)
+    ctx.state["ran"] = True
+    return CheckResult(status="fail", summary="평문 저장", evidence=["auth.xml: token"])
+
+
+def test_verdict_stays_while_the_item_is_checked_again(tmp_path):
+    """주기 점검이 도는 동안에도 취약 항목은 건수, 목록, 보고서, 저장 파일에 취약으로 남고 running 으로만 표시된다. 첫 점검에서만 상태가 점검중이다."""
+    from xraygun.report import render_markdown
+
+    async def scenario():
+        items = [CheckItem(id=i, group="C", title=f"항목 {i}", severity="high", checks=[CheckSpec("coretest.recheck", interval=60)]) for i in ("R-01", "R-02")]
+        eng = Engine(checklist_of(*items), Target(platform="android", device="demo"), state_path=tmp_path / "state.json", run_on_start=False, device_poll=0,
+                     watch_inputs=False)
+        await eng.start()
+        queue, seen = eng.subscribe(), []
+        RECHECK.clear()
+        await eng.run_item("R-01", by="request")
+        while not queue.empty():
+            event = queue.get_nowait()
+            if event["type"] == "item":
+                seen.append((event["item"]["state"]["status"], event["item"]["running"]))
+        first, seen = seen, []
+        history = len(eng.states["R-01"].history)
+        task = asyncio.create_task(eng.run_item("R-01", by="schedule"))
+        while "R-01" not in eng._active:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        await eng.run_item("R-02", by="request")                               # 다른 항목이 끝나면서 저장하는 파일
+        saved = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))["items"]["R-01"]["status"]
+        snap, summary, page = eng.snapshot(), eng.summary(), render_markdown(eng.snapshot(), sections=["fail"])
+        RECHECK.set()
+        await task
+        while not queue.empty():
+            event = queue.get_nowait()
+            if event["type"] == "item" and event["item"]["id"] == "R-01":
+                seen.append((event["item"]["state"]["status"], event["item"]["running"]))
+        after = eng.states["R-01"]
+        await eng.stop()
+        return first, seen, saved, snap, summary, page, len(after.history) - history
+
+    first, again, saved, snap, summary, page, added = run(scenario())
+    assert first == [("running", True), ("fail", False)]
+    assert again == [("fail", True), ("fail", False)] and added == 0
+    item = next(i for i in snap["items"] if i["id"] == "R-01")
+    assert item["running"] is True and item["state"]["status"] == saved == "fail" and item["headline"]
+    assert summary["counts"]["fail"] == 2 and summary["counts"]["running"] == 0 and summary["running"] == 1 and summary["fail_high"] == 2
+    assert "R-01" in page and "R-02" in page
 
 
 STOPPED = threading.Event()
@@ -1458,7 +1750,7 @@ def test_check_interrupted_by_the_shutdown_keeps_what_was_valid_before(tmp_path,
             eng.states["H-05"].locked = False
         STOPPED.clear()
         task = asyncio.create_task(eng.run_item("H-05", by="request", unlock=True))
-        while eng.states["H-05"].status != Status.RUNNING:
+        while "H-05" not in eng._active:
             await asyncio.sleep(0.01)
         if case in ("reset", "reset-locked"):
             await eng.set_status("H-05", "pending", by="assessor")
@@ -1489,7 +1781,7 @@ def test_reset_during_an_unlocked_recheck_does_not_bring_the_manual_verdict_back
         await eng.start()
         await eng.set_status("H-06", "fail", "수동 확인", by="assessor")
         task = asyncio.create_task(eng.run_item("H-06", by="request", unlock=True))
-        while eng.states["H-06"].status != Status.RUNNING:
+        while "H-06" not in eng._active:
             await asyncio.sleep(0.01)
         await eng.set_status("H-06", "pending", by="assessor")
         await task
@@ -2343,3 +2635,759 @@ def test_engine_demo_adb_follows_the_cli_proxy_state_in_the_evidence_dir(tmp_pat
     real = Engine(items, Target(platform="android", device="emulator-5554", evidence_dir=str(evidence)), run_on_start=False, device_poll=0,
                   watch_inputs=False)
     assert isinstance(real.adb, Adb) and real.adb.serial == "emulator-5554" and not hasattr(real.adb, "state_file")
+
+
+# ---------------------------------------------------------------------------- 저장된 결과의 유효 범위 (다른 앱·이전 판정 기준의 pass 는 양호 근거가 아님)
+
+from xraygun.engine import STALE_NOTE, STALE_SESSION_NOTE
+
+SCOPE_SESSION: dict = {}
+SCOPE_GATE = threading.Event()
+INSTALLED: dict = {}               # 시험 기기에 설치된 앱: version(이름 코드), updated(설치 시각), sha256(base.apk)
+
+
+@pytest.fixture
+def installed(monkeypatch):
+    """데모 기기의 앱 정보 응답을 INSTALLED 값으로 바꾼다. 기본값은 1.0 (1)."""
+    from xraygun.checks.demo import DemoAdb
+    real = DemoAdb.shell
+
+    def shell(self, cmd, timeout=20):
+        if cmd.startswith("dumpsys package"):
+            if INSTALLED["version"] is None:
+                raise RuntimeError("device offline")
+            name, code = INSTALLED["version"].split()
+            return (f"  Package [com.example.demoapp] (abc):\n    codePath=/data/app/com.example.demoapp-1\n    versionCode={code} minSdk=24 targetSdk=34\n"
+                    f"    versionName={name}\n    lastUpdateTime={INSTALLED['updated']}\n")
+        if cmd.startswith("pm path"):
+            return "package:/data/app/com.example.demoapp-1/base.apk\n"
+        if cmd.startswith("sha256sum"):
+            return f"{INSTALLED['sha256']}  /data/app/com.example.demoapp-1/base.apk\n" if INSTALLED["sha256"] else "sha256sum: not found\n"
+        return real(self, cmd, timeout)
+    INSTALLED.clear()
+    INSTALLED.update(version="1.0 1", updated="2026-01-01 10:00:00", sha256="")
+    monkeypatch.setattr(DemoAdb, "shell", shell)
+    return INSTALLED
+
+
+@register("coretest.tally", "테스트 전용: 누적 실행 횟수를 요약에 적는 확정 근거 pass")
+def _tally(ctx, params):
+    ctx.state["n"] = ctx.state.get("n", 0) + 1
+    return passed(f"전수 확인 {ctx.state['n']}회 → 문제 없음")
+
+
+@register("coretest.plain_fail", "테스트 전용: 즉시 fail")
+def _plain_fail(ctx, params):
+    return failed("평문 발견 → 노출")
+
+
+@register("flow.coretest_session", "테스트 전용: SCOPE_SESSION 의 캡처 세션을 읽는 pass", ("android", "ios"))
+def _session_pass(ctx, params):
+    return passed("플로우 전수 확인 → 문제 없음", **SCOPE_SESSION)
+
+
+@register("adb.coretest_replaces_app", "테스트 전용: 점검 도중 기기의 앱이 다시 설치되는 pass")
+def _replaces_app(ctx, params):
+    INSTALLED["updated"] += "+"
+    return passed("기기 전수 확인 → 문제 없음")
+
+
+@register("coretest.waits_for_input", "테스트 전용: SCOPE_GATE 가 열릴 때까지 기다리는 pass")
+def _waits_for_input(ctx, params):
+    SCOPE_GATE.wait(5)
+    return passed("실행 도중 입력 교체 → 문제 없음")
+
+
+def _scope_items() -> Checklist:
+    return checklist_of(
+        CheckItem(id="V-01", group="C", title="확정 근거", checks=[CheckSpec("coretest.tally")]),
+        CheckItem(id="V-02", group="C", title="취약", checks=[CheckSpec("coretest.plain_fail")]),
+        CheckItem(id="V-03", group="C", title="확인필요", checks=[CheckSpec("coretest.same_review")]),
+        CheckItem(id="V-04", group="C", title="수동 판정 고정", checks=[CheckSpec("coretest.tally")]),
+        CheckItem(id="V-05", group="C", title="Android 전용", platform=["android"], checks=[CheckSpec("coretest.tally")]),
+        CheckItem(id="V-06", group="C", title="iOS 전용", platform=["ios"], checks=[CheckSpec("coretest.tally")]),
+    )
+
+
+def _scope_target(tmp_path: Path, **over) -> Target:
+    apk = tmp_path / "app.apk"
+    if not apk.exists():
+        apk.write_bytes(b"build-1")
+    base = {"platform": "android", "package": "com.example.demoapp", "device": "demo", "apk": str(apk), "evidence_dir": str(tmp_path / "ev")}
+    return Target(**{**base, **over})
+
+
+async def _scope_session(tmp_path: Path, target: Target, *, run_items=(), items: Checklist | None = None, act=None, hashed: bool = True) -> dict:
+    """엔진을 한 번 켜서(상태 파일 복원 → 해시 계산) run_items 만 실행하고 끈다 → 상태·로그·저장 내용."""
+    eng = Engine(items or _scope_items(), target, state_path=tmp_path / "state.json", run_on_start=False, device_poll=0, watch_inputs=False)
+    await eng.start()
+    if hashed:
+        assert await wait_until(lambda: eng._build_known and not eng._artifact_lock.locked())
+    for iid in run_items:
+        await eng.run_item(iid, by="request")
+    if act is not None:
+        await act(eng)
+    snap = {it["id"]: it["state"] for it in eng.snapshot()["items"]}
+    logs = [l["msg"] for l in eng.logs]
+    await eng.stop()
+    return {"states": snap, "logs": logs, "saved": json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))}
+
+
+def _marks(state: dict) -> set[str]:
+    return {str(r.get("stale") or "") for r in state["results"].values()}
+
+
+async def _first_build(tmp_path: Path) -> dict:
+    async def lock(eng):
+        await eng.set_status("V-04", "pass", "실증 확인", by="assessor")
+    return await _scope_session(tmp_path, _scope_target(tmp_path), run_items=["V-01", "V-02", "V-03", "V-04", "V-05"], act=lock)
+
+
+def test_restored_pass_of_another_build_is_no_proof_until_the_check_runs_again(tmp_path):
+    """APK 를 교체하고 다시 시작하면 이전 빌드의 pass 는 양호 근거가 아니다. 해시는 상태 복원 뒤 백그라운드에서 계산된다."""
+    async def scenario():
+        first = await _first_build(tmp_path)
+        same = await _scope_session(tmp_path, _scope_target(tmp_path))                  # 대조: 같은 빌드로 다시 시작
+        (tmp_path / "app.apk").write_bytes(b"build-2")
+        changed = await _scope_session(tmp_path, _scope_target(tmp_path))
+        early = await _scope_session(tmp_path, _scope_target(tmp_path), hashed=False)   # 해시 계산 전에도 저장된 표시를 유지
+        rerun = await _scope_session(tmp_path, _scope_target(tmp_path), run_items=["V-01"])
+        return first, same, changed, early, rerun
+
+    first, same, changed, early, rerun = run(scenario())
+    for part in (first, same):
+        assert part["states"]["V-01"]["status"] == "pass" and _marks(part["states"]["V-01"]) == {""}
+        assert not any("현재 앱·판정 기준의 것이 아닌" in m or "아티팩트 변경 감지" in m for m in part["logs"])
+    for part in (changed, early):
+        st = part["states"]
+        assert st["V-01"]["status"] == "review" and st["V-01"]["note"].startswith(STALE_NOTE)
+        assert st["V-01"]["evidence"][0] == STALE_NOTE and st["V-01"]["results"]["coretest.tally"]["status"] == "pass"
+        for iid, status in (("V-02", "fail"), ("V-03", "review")):                     # 취약·확인필요는 판정을 유지하고 표시만 붙인다
+            assert st[iid]["status"] == status and "(이전 빌드 결과)" in st[iid]["note"] and "(이전 빌드 결과)" in st[iid]["evidence"][0]
+        assert _marks(st["V-01"]) == _marks(st["V-02"]) == {"이전 빌드 결과"}
+        assert (st["V-04"]["status"], st["V-04"]["locked"], st["V-04"]["note"]) == ("pass", True, "실증 확인")
+        assert _marks(st["V-04"]) == {"이전 빌드 결과"}
+    assert changed["states"]["V-01"]["updated_by"] == "auto(build)" and changed["states"]["V-01"]["history"][-1]["status"] == "review"
+    log = next(m for m in changed["logs"] if m.startswith("아티팩트 변경 감지: sha256 "))
+    assert "항목 5건" in log and log.endswith("전체 재점검 필요)")
+    notes = [m for m in rerun["logs"] if "현재 앱·판정 기준의 것이 아닌 결과가 남은 항목 5건" in m]
+    assert len(notes) == 1 and "수동 판정 고정 1건은 판정 유지" in notes[0]
+    fresh = rerun["states"]["V-01"]
+    assert fresh["status"] == "pass" and _marks(fresh) == {""} and "이전" not in fresh["note"]
+    assert "전수 확인 1회" in fresh["note"]                                              # 이전 빌드의 누적 상태를 이어서 세지 않는다
+
+
+def test_apk_replaced_while_running_invalidates_results_before_the_static_rerun(tmp_path, installed):
+    """실행 중 APK 교체: 정적 점검은 새 빌드로 다시 실행되고, 다시 실행하지 못한 기기 점검 결과는 이전 빌드 결과로 남는다.
+    기기 점검은 기기의 앱까지 새로 설치한 뒤에 다시 실행해야 새 빌드의 근거가 된다."""
+    items = checklist_of(CheckItem(id="V-01", group="C", title="정적", checks=[CheckSpec("coretest.tally")]),
+                         CheckItem(id="V-02", group="C", title="기기", checks=[CheckSpec("adb.coretest_probe")]),
+                         CheckItem(id="V-03", group="C", title="느린 정적", checks=[CheckSpec("coretest.waits_for_input")]))
+    SCOPE_GATE.set()
+
+    async def scenario():
+        target = _scope_target(tmp_path)
+        eng = Engine(items, target, state_path=tmp_path / "state.json", run_on_start=False, device_poll=0, watch_inputs=False)
+        eng.input_debounce = 0.1
+        await eng.start()
+        assert await wait_until(lambda: eng._build_known)
+        for iid in ("V-01", "V-02", "V-03"):
+            await eng.run_item(iid, by="request")
+        before = {iid: eng.states[iid].status for iid in ("V-01", "V-02", "V-03")}
+        SCOPE_GATE.clear()
+        running = asyncio.create_task(eng.run_item("V-03", by="request"))
+        await asyncio.sleep(0.1)
+        rerun = eng._rerun_static
+        seen = {}
+
+        async def spy(paths):                       # 정적 점검을 다시 실행하기 직전의 판정
+            seen.update({iid: eng.states[iid].status for iid in ("V-01", "V-02")})
+            await rerun(paths)
+        eng._rerun_static = spy
+        Path(target.apk).write_bytes(b"build-2")
+        eng._note_input_change(str(target.apk))
+        assert await wait_until(lambda: "전수 확인 1회" in eng.states["V-01"].note and seen)
+        assert await wait_until(lambda: eng.states["V-01"].updated_by == "auto(watch)")
+        eng._rerun.discard("V-03")                  # 완료 직후의 전체 재실행 없이 중간 결과를 본다
+        SCOPE_GATE.set()
+        await running
+        interrupted = eng.states["V-03"].to_dict()
+        states = {iid: eng.states[iid].to_dict() for iid in ("V-01", "V-02")}
+        await eng.run_item("V-02", by="request")
+        not_installed = eng.states["V-02"].to_dict()
+        installed["updated"] = "2026-01-02 10:00:00"
+        await eng.run_item("V-02", by="request")
+        again = eng.states["V-02"].to_dict()
+        logs = [l["msg"] for l in eng.logs]
+        await eng.stop()
+        return before, seen, states, interrupted, not_installed, again, logs
+
+    before, seen, states, interrupted, not_installed, again, logs = run(scenario())
+    assert set(before.values()) == {Status.PASS}
+    assert seen == {"V-01": Status.REVIEW, "V-02": Status.REVIEW}
+    assert states["V-01"]["status"] == "pass" and _marks(states["V-01"]) == {""}
+    assert states["V-02"]["status"] == "review" and _marks(states["V-02"]) == {"이전 빌드 결과"}
+    assert interrupted["status"] == "review" and _marks(interrupted) == {"이전 빌드 결과"}       # 교체 전에 시작한 점검은 이전 빌드를 읽었다
+    assert not_installed["status"] == "review" and _marks(not_installed) == {"기기 앱 빌드 불일치 결과"}
+    assert again["status"] == "pass" and _marks(again) == {""}
+    assert sum(m.startswith("아티팩트 변경 감지: sha256 ") for m in logs) == 1
+
+
+@pytest.mark.parametrize("over,label", [({"package": "com.example.other"}, "다른 앱 결과"), ({"platform": "ios"}, "다른 플랫폼 결과")])
+def test_restored_pass_of_another_app_or_platform_is_no_proof(tmp_path, over, label):
+    async def scenario():
+        await _first_build(tmp_path)
+        other = await _scope_session(tmp_path, _scope_target(tmp_path, **over), hashed=False)
+        rerun = await _scope_session(tmp_path, _scope_target(tmp_path, **over), run_items=["V-01"])
+        back = await _scope_session(tmp_path, _scope_target(tmp_path))
+        return other["states"], rerun["states"], back["states"]
+
+    other, rerun, back = run(scenario())
+    assert other["V-01"]["status"] == "review" and _marks(other["V-01"]) == {label}
+    assert other["V-02"]["status"] == "fail" and f"({label})" in other["V-02"]["note"]
+    assert other["V-04"]["status"] == "pass" and other["V-04"]["locked"]
+    ios = over.get("platform") == "ios"
+    assert (other["V-05"]["status"], other["V-06"]["status"]) == (("na", "pending") if ios else ("review", "na"))
+    assert rerun["V-01"]["status"] == "pass" and "전수 확인 1회" in rerun["V-01"]["note"]
+    assert back["V-01"]["status"] == "review" and _marks(back["V-01"]) == {label}       # 다른 앱에서 다시 실행한 결과는 원래 앱의 근거가 아니다
+    assert (back["V-05"]["status"], back["V-06"]["status"]) == ("pass", "na")            # 원래 앱에서 실행한 결과는 그대로 유효
+
+
+def test_restored_pass_of_an_older_rule_version_is_no_proof(tmp_path, monkeypatch):
+    async def scenario():
+        await _first_build(tmp_path)
+        monkeypatch.setattr(engine_mod, "RULES_VERSION", engine_mod.RULES_VERSION + 1)
+        older = await _scope_session(tmp_path, _scope_target(tmp_path))
+        rerun = await _scope_session(tmp_path, _scope_target(tmp_path), run_items=["V-01"])
+        return older, rerun
+
+    older, rerun = run(scenario())
+    st = older["states"]
+    assert st["V-01"]["status"] == "review" and _marks(st["V-01"]) == {"이전 판정 기준 결과"} and st["V-01"]["updated_by"] == "auto(restore)"
+    assert st["V-02"]["status"] == "fail" and "(이전 판정 기준 결과)" in st["V-02"]["note"]
+    assert (st["V-04"]["status"], st["V-04"]["note"]) == ("pass", "실증 확인")
+    assert sum("현재 앱·판정 기준의 것이 아닌 결과가 남은 항목 5건" in m for m in older["logs"]) == 1
+    assert rerun["states"]["V-01"]["status"] == "pass" and "전수 확인 2회" in rerun["states"]["V-01"]["note"]   # 같은 앱의 누적 관측은 이어 간다
+
+
+@pytest.mark.parametrize("artifact", [True, False])
+def test_state_file_without_scope_keys_loads_as_an_older_rule_version(tmp_path, artifact):
+    """행에 basis 가 없는 이전 형식: 불러오기는 되지만 어떤 규칙으로 나온 pass 인지 알 수 없으므로 다시 실행할 때까지 근거가 아니다."""
+    sp = tmp_path / "state.json"
+
+    async def scenario():
+        await _first_build(tmp_path)
+        data = json.loads(sp.read_text(encoding="utf-8"))
+        for st in data["items"].values():
+            for row in st["results"].values():
+                row.pop("basis"), row.pop("stale", None)
+        data["items"]["V-03"]["results"]["broken"] = "문자열"
+        data["items"]["V-03"]["results"]["unknown"] = {"status": "nope", "check": "unknown"}
+        if not artifact:
+            data.pop("artifact"), data.pop("target")
+        sp.write_text(json.dumps(data), encoding="utf-8")
+        loaded = await _scope_session(tmp_path, _scope_target(tmp_path))
+        (tmp_path / "app.apk").write_bytes(b"build-2")
+        return loaded, await _scope_session(tmp_path, _scope_target(tmp_path), run_items=["V-01"])
+
+    loaded, rerun = run(scenario())
+    st = loaded["states"]
+    assert st["V-01"]["status"] == "review" and _marks(st["V-01"]) == {"이전 판정 기준 결과"}
+    assert st["V-02"]["status"] == "fail" and st["V-04"]["status"] == "pass" and st["V-04"]["locked"]
+    assert list(st["V-03"]["results"]) == ["coretest.same_review"] and not any("복원 실패" in m for m in loaded["logs"])
+    assert rerun["states"]["V-01"]["status"] == "pass"
+    assert _marks(rerun["states"]["V-02"]) == {"이전 빌드 결과" if artifact else "이전 판정 기준 결과"}
+
+
+def test_support_only_added_to_the_checklist_applies_to_restored_rows(tmp_path):
+    def items(params):
+        return checklist_of(CheckItem(id="V-01", group="C", title="보조 근거로 바뀐 행", checks=[CheckSpec("coretest.tally", params)]))
+
+    async def scenario():
+        before = await _scope_session(tmp_path, _scope_target(tmp_path), items=items({}), run_items=["V-01"])
+        return before, await _scope_session(tmp_path, _scope_target(tmp_path), items=items({"support_only": True}))
+
+    before, after = run(scenario())
+    assert before["states"]["V-01"]["status"] == "pass"
+    assert after["states"]["V-01"]["status"] == "review" and after["states"]["V-01"]["note"].startswith(engine_mod.SUPPORT_NOTE)
+
+
+def test_build_without_a_hash_falls_back_to_the_manifest_version(tmp_path):
+    """apk 를 지정하지 않으면 디코딩된 매니페스트의 버전으로 비교하고, 그것도 없으면 교체를 알 수 없다고 알린다."""
+    manifest = tmp_path / "AndroidManifest.xml"
+
+    def write(code: int) -> None:
+        manifest.write_text(f'<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.demoapp" '
+                            f'android:versionCode="{code}" android:versionName="1.0"/>', encoding="utf-8")
+
+    async def scenario():
+        write(1)
+        target = _scope_target(tmp_path, apk=None, manifest=str(manifest))
+        await _scope_session(tmp_path, target, run_items=["V-01"])
+        same = await _scope_session(tmp_path, target)
+        write(2)
+        changed = await _scope_session(tmp_path, target)
+        await _scope_session(tmp_path, target, run_items=["V-01"])
+        unknown = await _scope_session(tmp_path, _scope_target(tmp_path, apk=None))       # 매니페스트 지정을 뺌 → 같은 빌드인지 모름
+        await _scope_session(tmp_path, _scope_target(tmp_path, apk=None), run_items=["V-01"])
+        blind = await _scope_session(tmp_path, _scope_target(tmp_path, apk=None))
+        return same, changed, unknown, blind
+
+    same, changed, unknown, blind = run(scenario())
+    assert same["states"]["V-01"]["status"] == "pass" and any("버전이 바뀐 경우에만 앱 교체 감지" in m for m in same["logs"])
+    assert changed["states"]["V-01"]["status"] == "review" and _marks(changed["states"]["V-01"]) == {"이전 빌드 결과"}
+    assert any(m.startswith("아티팩트 변경 감지: 버전 1.0 1 → 1.0 2 ") for m in changed["logs"])
+    assert unknown["states"]["V-01"]["status"] == "review" and _marks(unknown["states"]["V-01"]) == {"빌드 미확인 결과"}
+    assert any("빌드 확인 불가 (항목 1건)" in m for m in unknown["logs"])
+    assert blind["states"]["V-01"]["status"] == "pass" and any("앱 교체 자동 감지 불가" in m for m in blind["logs"])
+
+
+def test_failed_hash_is_treated_as_an_unknown_build(tmp_path, monkeypatch):
+    async def scenario():
+        await _first_build(tmp_path)
+
+        def broken(target):
+            raise OSError("읽기 실패")
+        monkeypatch.setattr(engine_mod, "compute_artifact", broken)
+        return await _scope_session(tmp_path, _scope_target(tmp_path))
+
+    part = run(scenario())
+    assert part["states"]["V-01"]["status"] == "review" and _marks(part["states"]["V-01"]) == {"빌드 미확인 결과"}
+    assert any(m.startswith("아티팩트 정보 수집 실패") for m in part["logs"])
+
+
+def test_results_and_saves_made_before_the_hash_is_known(tmp_path, monkeypatch):
+    """해시 계산 중 실행한 점검은 계산이 끝나면 현재 빌드의 결과이고, 계산 중의 저장은 이전 아티팩트 기록을 지우지 않는다."""
+    gate = threading.Event()
+    real = engine_mod.compute_artifact
+
+    def slow(target):
+        gate.wait(5)
+        return real(target)
+
+    async def scenario():
+        await _first_build(tmp_path)
+        (tmp_path / "app.apk").write_bytes(b"build-2")
+        monkeypatch.setattr(engine_mod, "compute_artifact", slow)
+        eng = Engine(_scope_items(), _scope_target(tmp_path), state_path=tmp_path / "state.json", run_on_start=False, device_poll=0,
+                     watch_inputs=False)
+        await eng.start()
+        await eng.run_item("V-01", by="request")
+        early = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))["artifact"]
+        gate.set()
+        assert await wait_until(lambda: eng._build_known and eng.states["V-05"].status is Status.REVIEW)
+        states = {iid: eng.states[iid].to_dict() for iid in ("V-01", "V-05")}
+        await eng.stop()
+        return early, states, await _scope_session(tmp_path, _scope_target(tmp_path))
+
+    early, states, later = run(scenario())
+    assert early["sha256"] == hashlib.sha256(b"build-1").hexdigest()
+    assert states["V-01"]["status"] == "pass" and states["V-05"]["status"] == "review"
+    assert later["states"]["V-01"]["status"] == "pass" and _marks(later["states"]["V-01"]) == {""}
+
+
+def test_rerun_that_reads_a_session_of_an_earlier_build_is_no_proof(tmp_path, installed):
+    """후킹·트래픽 점검은 다시 실행해도 이전 빌드에서 모은 세션을 읽을 수 있다 → 새 세션을 읽을 때까지 이전 빌드 관측이다."""
+    items = checklist_of(CheckItem(id="V-01", group="C", title="트래픽", checks=[CheckSpec("flow.coretest_session")]))
+
+    async def session(**data):
+        SCOPE_SESSION.clear()
+        SCOPE_SESSION.update(data)
+        part = await _scope_session(tmp_path, _scope_target(tmp_path), items=items, run_items=["V-01"])
+        return part["states"]["V-01"]
+
+    async def scenario():
+        first = await session(session="cap-1")
+        (tmp_path / "app.apk").write_bytes(b"build-2")
+        installed["updated"] = "2026-01-02 10:00:00"                              # 기기의 앱도 새 빌드로 다시 설치
+        old = await session(session="cap-1")
+        merged = await session(session_id="hook-2", restored_from="cap-1")       # 이전 세션의 관측을 이어받은 새 세션
+        still = await session(session_id="hook-2")
+        return first, old, merged, still, await session(session="cap-2")
+
+    first, old, merged, still, fresh = run(scenario())
+    assert first["status"] == "pass"
+    for st in (old, merged, still):
+        assert st["status"] == "review" and _marks(st) == {"이전 빌드 관측"}
+        assert st["note"].startswith(STALE_NOTE + STALE_SESSION_NOTE)
+    assert fresh["status"] == "pass" and _marks(fresh) == {""}
+
+
+# ---------------------------------------------------------------------------- 점검 입력(APK·매니페스트·소스·기기의 앱)의 빌드 일치
+
+import struct
+import zipfile
+
+from xraygun import builds
+from xraygun.engine import ARTIFACT_FILE, OTHER_INPUT, OTHER_INSTALL, UNKNOWN_BUILD, compute_artifact, file_sha256
+
+
+def _axml(code: int, name: str | None = "1.0") -> bytes:
+    """versionCode / versionName 만 가진 컴파일된 AndroidManifest.xml. name 이 None 이면 리소스 참조로 적는다."""
+    strings = ["versionCode", "versionName", "manifest", name or ""]
+    body, offsets = b"", []
+    for s in strings:
+        offsets.append(len(body))
+        body += struct.pack("<H", len(s)) + s.encode("utf-16-le") + b"\0\0"
+    body += b"\0" * (-len(body) % 4)
+    start = 28 + 4 * len(strings)
+    pool = struct.pack("<HHIIIIII", 1, 28, start + len(body), len(strings), 0, 0, start, 0) + struct.pack(f"<{len(strings)}I", *offsets) + body
+    ids = struct.pack("<HHI2I", 0x0180, 8, 16, 0x0101021B, 0x0101021C)
+    none = 0xFFFFFFFF
+    values = struct.pack("<IIIHBBI", none, 0, none, 8, 0, 0x10, code)
+    values += struct.pack("<IIIHBBI", none, 1, 3, 8, 0, 0x03, 3) if name else struct.pack("<IIIHBBI", none, 1, none, 8, 0, 0x01, 0x7F100001)
+    element = struct.pack("<HHIII", 0x0102, 16, 16 + 20 + len(values), 1, none) + struct.pack("<IIHHHHHH", none, 2, 20, 20, 2, 0, 0, 0) + values
+    out = pool + ids + element
+    return struct.pack("<HHI", 3, 8, 8 + len(out)) + out
+
+
+def _build(tmp_path: Path, *, apk: int | None = 1, manifest: int | None = 1, source: int | None = 1, body: bytes = b"dex-1") -> Target:
+    """입력마다 versionCode 를 정한 대상 (None 이면 그 입력 없음). source 는 jadx 출력 구조."""
+    path = tmp_path / "app.apk"
+    path.unlink(missing_ok=True)
+    if apk is not None:
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr(zipfile.ZipInfo("AndroidManifest.xml"), _axml(apk))
+            zf.writestr(zipfile.ZipInfo("classes.dex"), body)
+
+    def decoded(place: Path, code: int | None) -> str | None:
+        place.unlink(missing_ok=True)
+        if code is None:
+            return None
+        text = ('<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.demoapp" '
+                f'android:versionCode="{code}" android:versionName="1.0"/>')
+        place.parent.mkdir(parents=True, exist_ok=True)
+        place.write_text(text, encoding="utf-8")
+        return str(place)
+    root = tmp_path / "src"
+    decoded(root / "resources" / "AndroidManifest.xml", source)
+    return _scope_target(tmp_path, apk=str(path) if apk is not None else None, manifest=decoded(tmp_path / "AndroidManifest.xml", manifest),
+                         source_dir=str(root) if source is not None else None)
+
+
+def _mixed_items() -> Checklist:
+    return checklist_of(CheckItem(id="M-01", group="C", title="정적", checks=[CheckSpec("coretest.tally")]),
+                        CheckItem(id="M-02", group="C", title="기기", checks=[CheckSpec("adb.coretest_probe")]),
+                        CheckItem(id="M-03", group="C", title="정적 취약", checks=[CheckSpec("coretest.plain_fail")]))
+
+
+async def _mixed_session(tmp_path: Path, target: Target, run_items=("M-01", "M-02", "M-03"), **kw) -> dict:
+    return await _scope_session(tmp_path, target, items=_mixed_items(), run_items=run_items, **kw)
+
+
+def _verdict(part: dict, iid: str) -> tuple[str, str]:
+    return part["states"][iid]["status"], next(iter(_marks(part["states"][iid])))
+
+
+def test_compiled_manifest_version_is_read():
+    assert builds.axml_version(_axml(142, "1.4.2")) == {"version": "1.4.2", "version_code": 142}
+    assert builds.axml_version(_axml(7, None)) == {"version_code": 7}                    # versionName 이 리소스 참조
+    for data in (b"", b"PK\x03\x04", _axml(1)[:40], b"<manifest/>"):
+        with pytest.raises(ValueError):
+            builds.axml_version(data)
+
+
+@pytest.mark.parametrize("a,b,differ", [
+    ("1.0 1", "1.0 1", False), ("1.0 1", "1.0", False), ("1.0 1", "1", False), ("1.0 1", "1.0 2", True), ("1.0 1", "1.1 1", True), ("11", "1", True),
+])
+def test_version_comparison_uses_the_shared_part(a, b, differ):
+    assert builds.versions_differ(a, b) is differ and builds.versions_differ(b, a) is differ
+
+
+def test_version_forms_of_one_build_compare_as_equal(tmp_path):
+    """이름의 공백, 리소스 참조로 남은 이름, versionCodeMajor, apktool.yml 로 옮겨진 버전."""
+    from types import SimpleNamespace
+    ns = 'xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.demoapp"'
+    path = tmp_path / "AndroidManifest.xml"
+
+    def read(attributes: str) -> str:
+        path.write_text(f"<manifest {ns} {attributes}/>", encoding="utf-8")
+        return builds.label(builds.manifest_version(path))
+    assert read('android:versionCode="5" android:versionName="1.0 beta"') == "1.0 beta 5"
+    assert read('android:versionCode="5" android:versionName="@string/version"') == "5"
+    assert read('android:versionCode="5" android:versionCodeMajor="1"') == str((1 << 32) | 5)
+    (tmp_path / "apktool.yml").write_text("version: 2.9.3\nversionInfo:\n  versionCode: '5'\n  versionName: 1.0 beta\n", encoding="utf-8")
+    assert read("") == "1.0 beta 5"
+    adb = SimpleNamespace(shell=lambda cmd: "  versionCode=5 minSdk=24 targetSdk=34\n  versionName=1.0 beta\n")
+    assert builds.installed_app(adb, None, Target(platform="android", package="com.example.demoapp"))["version"] == "1.0 beta 5"
+
+
+def test_control_inputs_of_one_build_keep_a_pass(tmp_path, installed):
+    part = run(_mixed_session(tmp_path, _build(tmp_path)))
+    assert _verdict(part, "M-01") == ("pass", "") and _verdict(part, "M-02") == ("pass", "")
+    assert not any("빌드 불일치" in m for m in part["logs"])
+
+
+@pytest.mark.parametrize("versions,device", [
+    ({"apk": 2, "manifest": 1, "source": 1}, "1.0 2"),           # APK 만 새 빌드
+    ({"apk": 2, "manifest": 2, "source": 1}, "1.0 2"),           # 디컴파일한 소스만 이전 빌드
+    ({"apk": None, "manifest": 2, "source": 1}, "1.0 2"),        # APK 없이 소스와 매니페스트의 버전이 다름
+])
+def test_static_pass_from_inputs_of_two_builds_is_no_proof(tmp_path, installed, versions, device):
+    installed["version"] = device
+    part = run(_mixed_session(tmp_path, _build(tmp_path, **versions)))
+    assert _verdict(part, "M-01") == ("review", f"{OTHER_INPUT} 결과")
+    note = part["states"]["M-01"]["note"]
+    assert note.startswith("점검 입력의 빌드 불일치(") and "source_dir 1.0 1" in note
+    assert part["states"]["M-03"]["status"] == "fail"                                     # 발견 결과는 그대로 남는다
+    assert _verdict(part, "M-02") == ("pass", "")                                         # 기기의 앱은 점검 대상과 같은 빌드
+    assert any(m.startswith("점검 입력의 빌드 불일치 또는 미확인: ") for m in part["logs"])
+
+
+def test_apk_whose_version_cannot_be_read_is_an_unknown_build(tmp_path, installed):
+    target = _build(tmp_path)
+    Path(target.apk).write_bytes(b"PK broken")
+    part = run(_mixed_session(tmp_path, target))
+    assert _verdict(part, "M-01") == ("review", f"{UNKNOWN_BUILD} 결과") and "apk 의 버전 확인 불가" in part["states"]["M-01"]["note"]
+
+
+@pytest.mark.parametrize("version,mark,text", [
+    ("1.0 2", OTHER_INSTALL, "기기 앱 1.0 2, 점검 대상 1.0 1"),
+    (None, UNKNOWN_BUILD, "기기 앱의 버전 확인 불가"),
+])
+def test_device_pass_from_another_installed_build_is_no_proof(tmp_path, installed, version, mark, text):
+    installed["version"] = version
+
+    async def scenario():
+        part = await _mixed_session(tmp_path, _build(tmp_path))
+        again = await _mixed_session(tmp_path, _build(tmp_path), run_items=())            # 저장한 뒤 다시 시작해도 그대로
+        installed["version"] = "1.0 1"
+        return part, again, await _mixed_session(tmp_path, _build(tmp_path), run_items=("M-02",))
+
+    part, again, fixed = run(scenario())
+    for p in (part, again):
+        assert _verdict(p, "M-02") == ("review", f"{mark} 결과") and text in p["states"]["M-02"]["note"]
+        assert _verdict(p, "M-01") == ("pass", "")
+    assert _verdict(fixed, "M-02") == ("pass", "")
+
+
+def test_app_reinstalled_during_a_device_check_is_no_proof(tmp_path, installed):
+    items = checklist_of(CheckItem(id="M-01", group="C", title="기기", checks=[CheckSpec("adb.coretest_replaces_app")]))
+    part = run(_scope_session(tmp_path, _build(tmp_path), items=items, run_items=["M-01"]))
+    assert _verdict(part, "M-01") == ("review", f"{OTHER_INSTALL} 결과") and "점검 도중 기기의 앱 교체" in part["states"]["M-01"]["note"]
+
+
+def test_unchanged_inputs_of_an_earlier_build_with_the_same_version_are_no_proof(tmp_path, installed):
+    """버전 표기를 올리지 않은 개발 빌드: APK 만 바뀌고 소스와 기기의 앱이 이전 빌드 때 그대로이면 그 입력은 이전 빌드의 것이다."""
+    async def scenario():
+        target = _build(tmp_path)
+        first = await _mixed_session(tmp_path, target)
+        with zipfile.ZipFile(target.apk, "w") as zf:
+            zf.writestr(zipfile.ZipInfo("AndroidManifest.xml"), _axml(1))
+            zf.writestr(zipfile.ZipInfo("classes.dex"), b"dex-2")
+        stale = await _mixed_session(tmp_path, target)
+        restarted = await _mixed_session(tmp_path, target)
+        os.utime(Path(target.source_dir) / "resources" / "AndroidManifest.xml", ns=(1, 1))      # 새 APK 를 디컴파일하고 기기에 설치
+        installed["updated"] = "2026-01-02 10:00:00"
+        return first, stale, restarted, await _mixed_session(tmp_path, target)
+
+    first, stale, restarted, fresh = run(scenario())
+    for part in (first, fresh):
+        assert _verdict(part, "M-01") == ("pass", "") and _verdict(part, "M-02") == ("pass", "")
+    for part in (stale, restarted):
+        assert _verdict(part, "M-01") == ("review", f"{OTHER_INPUT} 결과") and _verdict(part, "M-02") == ("review", f"{OTHER_INSTALL} 결과")
+        assert "이전 빌드의 디컴파일 결과 그대로" in part["states"]["M-01"]["note"]
+
+
+def test_installed_apk_with_the_hash_of_the_target_belongs_to_the_current_build(tmp_path, installed):
+    """잘못 지정했던 target.apk 를 기기의 앱과 같은 파일로 바로잡으면 다시 설치하지 않아도 현재 빌드의 결과이다."""
+    async def scenario():
+        await _mixed_session(tmp_path, _build(tmp_path, source=None))
+        target = _build(tmp_path, source=None, body=b"dex-2")
+        installed["sha256"] = "0" * 64
+        other = await _mixed_session(tmp_path, target, run_items=("M-02",))
+        target = _build(tmp_path, source=None, body=b"dex-3")
+        installed["sha256"] = file_sha256(target.apk)
+        return other, await _mixed_session(tmp_path, target, run_items=("M-02",))
+
+    other, same = run(scenario())
+    assert _verdict(other, "M-02") == ("review", f"{OTHER_INSTALL} 결과") and _verdict(same, "M-02") == ("pass", "")
+
+
+def test_unread_hash_of_the_installed_apk_is_read_again(tmp_path, installed):
+    """기기의 APK 해시를 읽지 못한 것은 다른 빌드라는 근거가 아니므로 다음 점검에서 다시 읽는다. 그동안은 양호 근거에서 빠진다."""
+    async def scenario():
+        await _mixed_session(tmp_path, _build(tmp_path, source=None))
+        target = _build(tmp_path, source=None, body=b"dex-2")
+        unread = await _mixed_session(tmp_path, target, run_items=("M-02",))
+        installed["sha256"] = file_sha256(target.apk)
+        return unread, await _mixed_session(tmp_path, target, run_items=("M-02",))
+
+    unread, read = run(scenario())
+    assert _verdict(unread, "M-02") == ("review", f"{OTHER_INSTALL} 결과") and _verdict(read, "M-02") == ("pass", "")
+
+
+def test_session_observed_on_another_installed_build_stays_no_proof(tmp_path, installed):
+    """다른 버전이 설치된 기기에서 모은 캡처 세션은 앱을 바꿔 설치한 뒤 다시 읽어도 현재 앱의 근거가 아니다."""
+    items = checklist_of(CheckItem(id="V-01", group="C", title="트래픽", checks=[CheckSpec("flow.coretest_session")]))
+
+    async def session(name):
+        SCOPE_SESSION.clear()
+        SCOPE_SESSION.update(session=name)
+        return await _scope_session(tmp_path, _build(tmp_path), items=items, run_items=["V-01"])
+
+    async def scenario():
+        installed["version"] = "1.0 2"
+        other = await session("cap-10")
+        installed.update(version="1.0 1", updated="2026-01-02 10:00:00")
+        return other, await session("cap-10"), await session("cap-11")
+
+    other, reread, fresh = run(scenario())
+    assert _verdict(other, "V-01")[0] == "review" and _verdict(reread, "V-01") == ("review", f"{OTHER_INSTALL} 관측")
+    assert _verdict(fresh, "V-01") == ("pass", "")
+
+
+def test_same_hash_with_another_version_is_another_build(tmp_path, installed):
+    """APK 파일은 그대로 두고 매니페스트·소스만 새 빌드로 바꾸면 이전 결과는 근거가 아니다."""
+    async def scenario():
+        target = _build(tmp_path)
+        Path(target.apk).write_bytes(b"build-1")
+        first = await _mixed_session(tmp_path, target)
+        target = _build(tmp_path, apk=None, manifest=2, source=2)
+        (tmp_path / "app.apk").write_bytes(b"build-1")
+        return first, await _mixed_session(tmp_path, _scope_target(tmp_path, manifest=target.manifest, source_dir=target.source_dir), run_items=())
+
+    _, changed = run(scenario())
+    assert _verdict(changed, "M-01") == ("review", "이전 빌드 결과") and _verdict(changed, "M-02") == ("review", "이전 빌드 결과")
+    assert any(m.startswith("아티팩트 변경 감지: 버전 1.0 1 → 1.0 2 ") for m in changed["logs"])
+
+
+def test_pull_record_of_an_earlier_version_does_not_identify_the_new_build(tmp_path, installed):
+    """apk 를 지정하지 않으면 이전 추출 기록(artifact.json)의 해시는 매니페스트의 버전이 같을 때만 현재 빌드의 것이다."""
+    pulled = tmp_path / "old" / "base.apk"
+    pulled.parent.mkdir()
+    pulled.write_bytes(b"one")
+    (tmp_path / "ev").mkdir()
+    (tmp_path / "ev" / ARTIFACT_FILE).write_text(json.dumps({"path": str(pulled), "sha256": file_sha256(pulled), "version_name": "1.0", "version_code": 1}),
+                                                 encoding="utf-8")
+
+    async def scenario():
+        first = await _mixed_session(tmp_path, _build(tmp_path, apk=None))
+        return first, await _mixed_session(tmp_path, _build(tmp_path, apk=None, manifest=2, source=2), run_items=())
+
+    assert compute_artifact(_build(tmp_path, apk=None))["sha256"] == file_sha256(pulled)
+    first, changed = run(scenario())
+    assert _verdict(first, "M-02") == ("pass", "") and _verdict(changed, "M-02") == ("review", "이전 빌드 결과")
+    art = compute_artifact(_build(tmp_path, apk=None, manifest=2, source=2))
+    assert art["sha256"] is None and art["version_code"] == 2 and any("이전 추출 기록 제외" in n for n in art["notes"])
+
+
+# ---------------------------------------------------------------------------- 전체 점검 뒤의 저장소 읽기
+
+class CountingStores:
+    """읽기를 시작한 횟수와 그때 점검 중이던 항목을 적는 저장소 서비스."""
+
+    def __init__(self, *, state: str = "idle", watching: bool = False, error: str | None = None, broken: bool = False):
+        self.state, self.watching, self.error, self.broken = state, watching, error, broken
+        self.engine: Engine | None = None
+        self.reads: list[set[str]] = []
+
+    def bind(self, bridge, adb):
+        pass
+
+    def status(self):
+        return {"state": self.state, "rev": 0, "watch": self.watching, "exposed": 0, "read_at": None, "error": self.error, "progress": None}
+
+    def refresh(self):
+        self.reads.append(set(self.engine._running))
+        if self.broken:
+            raise RuntimeError("저장소 서비스 오류")
+
+    async def wait(self):
+        await asyncio.sleep(0)
+
+    async def stop(self):
+        pass
+
+
+async def _full_run(stores: CountingStores, act=None) -> tuple[list[set[str]], list[str], dict[str, str]]:
+    """전체 점검 한 번(또는 act) → (읽기를 시작할 때마다 점검 중이던 항목, 저장소 로그, 항목 판정)."""
+    eng = Engine(make_checklist(), Target(platform="android", device="demo"), run_on_start=False, stores=stores)
+    stores.engine = eng
+    await eng.start()
+    await (act(eng) if act else eng.run_all(by="request"))
+    logs = [f"{line['level']} {line['msg']}" for line in eng.logs if line.get("category") == "stores"]
+    states = {iid: st.status.value for iid, st in eng.states.items()}
+    await eng.stop()
+    return stores.reads, logs, states
+
+
+def test_a_full_run_reads_the_stores_once_after_the_checks():
+    reads, logs, states = run(_full_run(CountingStores()))
+    assert reads == [set()] and logs == [] and states["C-01"] == "fail"
+
+
+@pytest.mark.parametrize("stores", [CountingStores(state="reading"), CountingStores(watching=True)], ids=["reading", "watching"])
+def test_a_full_run_leaves_a_running_read_alone(stores):
+    assert run(_full_run(stores))[0] == []
+
+
+def test_overlapping_full_runs_read_the_stores_after_the_last_one():
+    """두 번째 요청은 실행 중인 항목을 건너뛰고 바로 끝난다. 그때 읽으면 점검과 겹친다."""
+    async def twice(eng):
+        first = asyncio.create_task(eng.run_all(by="request"))
+        await asyncio.sleep(0.1)
+        await eng.run_all(by="request")
+        assert "C-01" in eng._running and eng.stores.reads == []
+        await first
+
+    assert run(_full_run(CountingStores(), twice))[0] == [set()]
+
+
+def test_a_cancelled_run_and_a_single_item_do_not_read_the_stores():
+    async def cancelled(eng):
+        task = asyncio.create_task(eng.run_all(by="request"))
+        await asyncio.sleep(0.1)
+        assert "C-01" in eng._running
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    async def single(eng):
+        await eng.run_item("C-02", by="request")
+
+    async def stopping(eng):
+        task = asyncio.create_task(eng.run_all(by="request"))
+        await asyncio.sleep(0.1)
+        eng._stopping = True
+        await task
+
+    assert [run(_full_run(CountingStores(), act))[0] for act in (cancelled, single, stopping)] == [[], [], []]
+
+
+def test_a_full_run_without_a_device_does_not_read_the_stores():
+    async def unplugged(eng):
+        await eng._device_ready.wait()                       # 첫 확인이 끝난 뒤에 끊는다
+        eng.adb.available = lambda: (False, "연결된 기기 없음")
+        await eng._set_device(False, "연결된 기기 없음")
+        await eng.run_all(by="request")
+
+    async def no_backend(eng):
+        eng.adb = None
+        await eng.run_all(by="request")
+
+    assert run(_full_run(CountingStores(), unplugged))[0] == run(_full_run(CountingStores(), no_backend))[0] == []
+
+
+@pytest.mark.parametrize("stores, reason", [(CountingStores(error="앱이 설치되지 않음 → 설치 후 다시 읽기"), "앱이 설치되지 않음 → 설치 후 다시 읽기"),
+                                            (CountingStores(broken=True), "RuntimeError: 저장소 서비스 오류")], ids=["reported", "raised"])
+def test_a_failed_store_read_stays_out_of_the_verdicts(stores, reason):
+    before = run(_full_run(CountingStores()))[2]
+    reads, logs, states = run(_full_run(stores))
+    assert reads == [set()] and logs == [f"warn 전체 점검 뒤 저장소 읽기: {reason}"] and states == before
+
+
+@pytest.mark.parametrize("value", [None, 3, "문자열"])
+def test_one_damaged_evidence_value_does_not_stop_the_start(tmp_path, value):
+    sp = tmp_path / "state.json"
+
+    async def scenario():
+        await _first_build(tmp_path)
+        data = json.loads(sp.read_text(encoding="utf-8"))
+        data["items"]["V-01"]["results"]["coretest.tally"]["evidence"] = value
+        sp.write_text(json.dumps(data), encoding="utf-8")
+        return await _scope_session(tmp_path, _scope_target(tmp_path))
+
+    part = run(scenario())
+    assert part["states"]["V-01"]["status"] == "pass" and part["states"]["V-02"]["status"] == "fail"
+    assert part["states"]["V-01"]["results"]["coretest.tally"]["evidence"] == []

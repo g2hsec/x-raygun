@@ -1,6 +1,6 @@
 """iOS 신뢰 저장소(TrustStore.sqlite3) 점검: 탈옥 기기에서 SSH 로 사본을 받아 프록시 CA 의 등록·전체 신뢰 여부를 판정 (읽기 전용).
 
-근거 (Apple Security 오픈소스, macOS 11–15 배포본과 같은 배포 주기의 trust/trustd 소스; 사용자 문서는 README §5.16):
+근거 (Apple Security 오픈소스, macOS 11–15 배포본과 같은 배포 주기의 trust/trustd 소스; 사용자 문서는 docs/guide/ko/traffic.md):
 - 위치: SecTrustStoreServer.c 의 kTrustStoreFileName "TrustStore.sqlite3" 을 SecCopyURLForFileInPrivateTrustdDirectory 로 연다
   (trustdFileLocations.m, 기기 기준 디렉터리 "/" + private/var/protected/ + trustd/private/). Security-59754(iOS 14 계열)부터
   /private/var/protected/trustd/private/TrustStore.sqlite3, 그 이전(Security-59306)은 키체인 디렉터리의 같은 이름 파일이며 14 계열
@@ -916,7 +916,8 @@ def _largest_file(directory: Path) -> int:
         for entry in os.scandir(directory):
             try:
                 if entry.is_file(follow_symlinks=False):
-                    best = max(best, entry.stat(follow_symlinks=False).st_size)
+                    # entry.stat() 은 Windows 에서 디렉터리 항목의 캐시 값이라 쓰는 중인 파일의 크기가 0 으로 남는다
+                    best = max(best, os.stat(entry.path, follow_symlinks=False).st_size)
             except OSError:
                 continue
     except OSError:

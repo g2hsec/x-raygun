@@ -26,6 +26,7 @@ import urllib.request
 from xraygun.checks.adb import (ACCESS_ADB_ROOT, ACCESS_RUN_AS, ACCESS_SU_0, ACCESS_SU_C, DATA_DIR_MARK, PREFS_SCRIPT, Adb,
                                 AdbError, _read_args, data_dir_commands, read_failure_text, shell_quote)
 from xraygun.checks.android_extra import FIND_WORLD_SCRIPT
+from xraygun.checks.android_storage import list_script, read_script
 from xraygun.checks.demo import (CLIPBOARD_REDACTED, DATASTORE_PB, DEMO_PNG, HTTP_PROXY, MAIN_PID, OTHER_PKG, PKG, SYNC_PID,
                                  WORK_PKG, DemoAdb, check_shell_syntax, demo_db_bytes, demo_wal_bytes, escape_arg, make_adb)
 from xraygun.checks.demo import APEX_ROOT_COUNT, DEMO_BOOT_ID, DEMO_CA_HASH, DEMO_CA_PEM, PROBE_REPLY, ZYGOTE64_PID
@@ -60,8 +61,8 @@ COMMANDS = [
     "su -c 'cat /proc/net/tcp /proc/net/tcp6 /proc/sys/kernel/random/boot_id' 2>&1",
     "dumpsys package packages 2>/dev/null | grep -E 'Package \\[|userId=|appId=' || true",
     f"su -c 'nsenter --mount=/proc/{ZYGOTE64_PID}/ns/mnt -- ls -l /system/etc/security/cacerts/{DEMO_CA_HASH}.0' 2>&1",
-    "printf 'GET http://probe.invalid/ HTTP/1.0\\r\\nHost: probe.invalid\\r\\n\\r\\n' | nc -w 3 192.168.0.10 8080 2>&1 | head -c 300",
-    "printf 'GET http://probe.invalid/ HTTP/1.0\\r\\nHost: probe.invalid\\r\\n\\r\\n' | nc -w 3 127.0.0.1 8080 2>&1 | head -c 300",
+    "(printf 'GET http://probe.invalid/ HTTP/1.0\\r\\nHost: probe.invalid\\r\\n\\r\\n'; sleep 3 2>/dev/null &) | nc -w 3 192.168.0.10 8080 2>&1 | head -c 300",
+    "(printf 'GET http://probe.invalid/ HTTP/1.0\\r\\nHost: probe.invalid\\r\\n\\r\\n'; sleep 3 2>/dev/null &) | nc -w 3 127.0.0.1 8080 2>&1 | head -c 300",
     "(exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET http://probe.invalid/ HTTP/1.0\\r\\nHost: probe.invalid\\r\\n\\r\\n' >&3 && head -c 300 <&3) 2>&1",
     "chmod 444 /data/local/tmp/c4aa7c3e.0", "rm -f /data/local/tmp/xraygun_ca.sh",
     "settings put global http_proxy 127.0.0.1:8080", "settings put global http_proxy :0", "settings delete global http_proxy",
@@ -226,7 +227,9 @@ def test_run_as_listings(adb):
 @pytest.mark.skipif(not SHELLS, reason="호스트 sh 없음")
 def test_embedded_device_scripts_are_valid_posix_sh():
     """플러그인이 기기 셸에 보내는 모든 스크립트(run-as/adb root/su 변형과 -c 내부 스크립트)가 sh -n 을 통과한다."""
-    scripts = [PREFS_SCRIPT, FIND_WORLD_SCRIPT, "ls -l databases 2>/dev/null", "ls -lR . 2>/dev/null"]
+    scripts = [PREFS_SCRIPT, FIND_WORLD_SCRIPT, "ls -l databases 2>/dev/null", "ls -lR . 2>/dev/null",
+               list_script([".", f"/data/user_de/0/{PKG}"], guard=True), list_script([f"/sdcard/Android/data/{PKG}"], use_ls=True),
+               read_script("XG0123456789abcdef", [("./files/a b's \"$HOME\" `id`.txt", 4097), ("./databases/app.db", 10)])]
     for script in scripts:
         for cmd, how in data_dir_commands(PKG, f"echo {DATA_DIR_MARK}; {script}", root_shell=True):
             tokens = shlex.split(cmd)
@@ -595,7 +598,7 @@ def test_demo_sdk34_apex_store_and_zygote_view():
 
 
 def test_demo_nc_probe_answers(adb):
-    probe = "printf 'GET http://probe.invalid/ HTTP/1.0\\r\\nHost: probe.invalid\\r\\n\\r\\n' | nc -w 3 {} {} 2>&1 | head -c 300"
+    probe = "(printf 'GET http://probe.invalid/ HTTP/1.0\\r\\nHost: probe.invalid\\r\\n\\r\\n'; sleep 3 2>/dev/null &) | nc -w 3 {} {} 2>&1 | head -c 300"
     reply = adb.shell(probe.format("192.168.0.10", 8080))
     assert reply == PROBE_REPLY and reply.startswith("HTTP/1.1 502 Bad Gateway\r\nServer: mitmproxy 12.3.1") and len(reply) <= 300
     assert adb.shell(probe.format("127.0.0.1", 8080)) == "nc: connect: Connection refused\n"              # adb reverse 없음

@@ -31,6 +31,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Callable, Iterable
 
+from xraygun.hooks.bridges import HOOKS_RELEASED_TYPE, RELEASE_HOOKS_TYPE
+
 from . import FakeClock
 
 FRIDA_EXCEPTION_NAMES = (
@@ -255,6 +257,8 @@ class FakeFridaDriver:
         self.app_identifier = "com.example.app"
         self.hangs: list[asyncio.Event] = []
         self.suspended: set[int] = set()            # 기동 뒤 재개·종료되지 않은 pid (기기 쪽 상태)
+        self.released_hooks: int | None = 0         # 훅 되돌림 요청의 응답 (None 이면 응답하지 않는다)
+        self.busy_hooks = 0                         # 그 응답에서 앱 스레드가 아직 실행 중이라고 알리는 훅 수
         self.spawn_gate: asyncio.Event | None = None    # 지정하면 set() 될 때까지 기기의 기동이 끝나지 않는다
 
     # ------------------------------------------------------------------ 보조
@@ -478,6 +482,8 @@ class FakeFridaDriver:
         self.posts.append((script.script_name, message))
         self.post_in_callback.append(self._in_callback)
         script.posted.append((message, data))
+        if isinstance(message, dict) and message.get("type") == RELEASE_HOOKS_TYPE and self.released_hooks is not None:
+            self.fire_message(script, {"type": "send", "payload": {"type": HOOKS_RELEASED_TYPE, "count": self.released_hooks, "busy": self.busy_hooks}}, None)
 
     async def rpc(self, script: Any, name: str, *args: Any) -> Any:
         self._guard()

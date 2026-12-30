@@ -23,7 +23,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, Callable
 
-from .bridges import LOAD_BRIDGE_TYPE
+from .bridges import HOOKS_RELEASED_TYPE, LOAD_BRIDGE_TYPE, RELEASE_HOOKS_TYPE
 from .service import HookService
 
 DEMO_PACKAGE = "com.example.demoapp"
@@ -31,12 +31,13 @@ DEMO_PID = 4242
 DEMO_SPAWN_PID = 4243
 EPOCH_SECONDS = 20.0
 PROBE_DETACH_SECONDS = 3.0
+BROKEN_DEMO = "invalid-demo-message"        # 고정 파일마다 하나씩 있는, 필수 필드가 빠진 메시지의 표지
 PROBE_CRASH_SUMMARY = "demo RASP: hook detected"
 DEMO_DEVICE_NAMES = {"android": "Demo Pixel 7 (rooted)", "ios": "Demo iPhone 12 (jailbroken)"}
 DEMO_PARAMS = {
-    "android": {"os": {"id": "android", "name": "Android", "version": "14"}, "api-level": 34, "arch": "arm64", "access": "full",
+    "android": {"os": {"id": "android", "name": "Android", "version": "13"}, "api-level": 33, "arch": "arm64", "access": "full",
                 "platform": "linux"},
-    # iOS 버전은 checks.ios.DemoIos 의 ProductVersion 과 같은 값 (시연 기기 하나의 두 뷰: ios.screenshot 가 쓰는 16 이하 범위)
+    # 운영체제 버전은 checks.demo 의 속성, checks.ios.DemoIos 의 ProductVersion 과 같은 값 (시연 기기 하나의 두 뷰: ios.screenshot 가 쓰는 16 이하 범위)
     "ios": {"os": {"id": "ios", "name": "iOS", "version": "16.7.10"}, "arch": "arm64", "access": "full", "platform": "darwin"},
 }
 CUSTOM_DEMO_SCRIPT = "custom_demo.js"
@@ -242,6 +243,7 @@ class DemoFridaDriver:
         self.scripts: dict[str, DemoScript] = {}
         self.calls: list[tuple[Any, ...]] = []
         self.missing_logged: set[str] = set()
+        self._broken_sent = False                   # 규약에 어긋난 메시지의 시연은 실행마다 한 번
         self._fixture_cache: dict[str, list[dict[str, Any]] | None] = {}
         self._in_callback = False
 
@@ -418,6 +420,8 @@ class DemoFridaDriver:
     def post(self, script: Any, message: Any, data: bytes | None = None) -> None:
         self._record("post", script.script_name, message if not isinstance(message, dict) else {k: v for k, v in message.items() if k != "source"})
         script.posted.append((message, data))
+        if isinstance(message, dict) and message.get("type") == RELEASE_HOOKS_TYPE:      # 시연에는 실제 훅이 없다
+            self._deliver(script, {"type": "send", "payload": {"type": HOOKS_RELEASED_TYPE, "count": 0}}, None)
 
     async def rpc(self, script: Any, name: str, *args: Any) -> Any:
         self._record("rpc", script.script_name, name)
@@ -529,6 +533,11 @@ class DemoFridaDriver:
             message = entry.get("message")
             if not isinstance(message, dict):
                 continue
+            payload = message.get("payload")
+            if isinstance(payload, dict) and BROKEN_DEMO in (payload.get("args") or ()):
+                if self._broken_sent:               # 스크립트마다 되풀이하면 경고가 실행 기록을 덮는다
+                    continue
+                self._broken_sent = True
             data = None
             raw_data = entry.get("data")
             if isinstance(raw_data, str) and raw_data:
@@ -558,13 +567,13 @@ class DemoFridaDriver:
 def DemoFrida(target: Any, config: Any, *, evidence_dir: str | None = None, project_dir: Path | str | None = None,
               clock: Any = None, sleep: Callable[[float], Any] | None = None, schedule: Callable[[float, Callable[[], None]], Any] | None = None,
               seed: int = 1, markers: list[str] | None = None, fixtures_dir: str | Path | None = None,
-              driver_clock: Callable[[], float] | None = None) -> HookService:
+              driver_clock: Callable[[], float] | None = None, mask_mode: str = "off") -> HookService:
     """HookService(driver=DemoFridaDriver(...)) 팩토리. clock/sleep/schedule 은 HookService 와 드라이버가 함께 쓴다."""
     platform = str(getattr(target, "platform", "android"))
     mono = driver_clock or (clock.monotonic if clock is not None and hasattr(clock, "monotonic") else time.monotonic)
     driver = DemoFridaDriver(platform, seed=seed, clock=mono, fixtures_dir=fixtures_dir, schedule=schedule)
     service = HookService(target, config, driver=driver, evidence_dir=evidence_dir, project_dir=project_dir, clock=clock, sleep=sleep,
-                          markers=markers, description="demo(시뮬레이션, Frida)", schedule=schedule)
+                          markers=markers, description="demo(시뮬레이션, Frida)", schedule=schedule, mask_mode=mask_mode)
     driver.log = service._log
     return service
 

@@ -6,14 +6,15 @@
 // @xraygun autorun: true
 // @xraygun priority: 14
 // @xraygun bridges: objc
-// @xraygun params: {"rate": 10, "settle_ms": 2000, "lookup_interval_ms": 30000, "posix": true, "summary_seconds": 60, "backtrace_frames": 6, "sensitive_hints": ["password", "secret", "token", "session", "cookie", "credential", "key", "wallet", "card", "비밀번호", "주민", "계좌"]}
-// @xraygun description: 백업 대상 디렉터리(tmp·Library/Caches 제외) 기록 파일과 NSURLIsExcludedFromBackupKey 설정·조회(상위 디렉터리 포함), NSUbiquitousKeyValueStore 기록 관측, 민감 이름·내용 파일 태그
+// @xraygun params: {"rate": 10, "settle_ms": 2000, "lookup_interval_ms": 30000, "posix": true, "summary_seconds": 60, "backtrace_frames": 6, "pii_markers": [], "sensitive_hints": ["password", "secret", "token", "session", "cookie", "credential", "key", "wallet", "card", "비밀번호", "주민", "계좌"]}
+// @xraygun description: 백업 대상 디렉터리(tmp·Library/Caches 제외) 기록 파일과 NSURLIsExcludedFromBackupKey 설정·조회(상위 디렉터리 포함), NSUbiquitousKeyValueStore 기록 관측, 읽을 수 있는 민감 값을 담은 기록 태그
 // @xraygun version: 1
 //
 // MASTG-TEST-0298 (runtime monitoring of files eligible for backup; MASTG-DEMO-0067 hooks open). Writes under the data container
 // outside tmp/ and Library/Caches/ are reported settle_ms after the write with the exclusion state of the file or of an excluded parent
 // directory (read-only getResourceValue lookups on the script thread), so an exclusion set right after the write is honoured. Explicit
-// setResourceValue(s) calls are reported as they happen; iCloud key-value store writes are tagged icloud-kvs. Nothing is altered.
+// setResourceValue(s) calls are reported as they happen; iCloud key-value store writes are tagged icloud-kvs. backup-sensitive needs a
+// readable sensitive value in the written content; a file name, a path or a key name alone never sets it. Nothing is altered.
 (function () {
   const P = xr.params || {};
   const RATE = Number(P.rate || 10);
@@ -23,8 +24,9 @@
   const SUMMARY_MS = Math.max(0, Number(P.summary_seconds === undefined ? 60 : P.summary_seconds)) * 1000;
   const BT = Number(P.backtrace_frames || 6);
   const HINTS = (Array.isArray(P.sensitive_hints) ? P.sensitive_hints : []).map(function (h) { return String(h).toLowerCase(); }).filter(function (h) { return h.length > 0; });
-  const NAME_RX = /pass(word|wd|code)?|secret|token|session|cookie|credential|private_?key|wallet|keystore|(^|[^a-z])(pin|otp|cvv)([^a-z]|$)|비밀번호|주민|계좌/;
-  const VALUE_RX = /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|Bearer\s+[A-Za-z0-9._\-=]{16,}|\b\d{6}-[1-4]\d{6}\b|\b(?:\d{4}[- ]?){3}\d{4}\b|(pass(word)?|secret|token|session)[\x22\x27]?\s*[:=]\s*[\x22\x27]?[^\s\x22\x27,;]{4,}/i;
+  const NAME_RX = /pass(word|wd|code)?|secret|token|session|cookie|credential|(api|private)_?key|wallet|keystore|(^|[^a-z])(pin|otp|cvv)([^a-z]|$)|비밀번호|주민|계좌/;
+  const PAIR_NAME_RX = /(?:pass(?:word|wd|phrase|code)?|pwd|secret|token|session|cookie|credential|(?:api|private|secret)[_-]?key|pin|otp|비밀번호|주민(?:등록)?(?:번호)?|계좌(?:번호)?)$/i;
+  const PRIVATE_KEY_RX = /-----BEGIN (?:[A-Z]+ ){0,2}PRIVATE KEY-----/;
   const O_WRONLY = 0x1, O_RDWR = 0x2, O_APPEND = 0x8, O_CREAT = 0x200, O_TRUNC = 0x400;
   const WRITE_FLAGS = O_WRONLY | O_RDWR | O_APPEND | O_CREAT | O_TRUNC;
   const DIRS = { 5: "NSLibraryDirectory", 9: "NSDocumentDirectory", 13: "NSCachesDirectory", 14: "NSApplicationSupportDirectory" };
@@ -65,7 +67,7 @@
   function cAttach(mod, name, callbacks) {
     const target = exportOf(mod, name);
     if (!target) { xr.log("debug", "내보내기 미발견: " + name); return false; }
-    try { Interceptor.attach(target, listener(name, callbacks)); hooked++; return true; } catch (e) { failed++; xr.log("warn", name + " 후킹 실패: " + e); return false; }
+    try { xr.attach(target, listener(name, callbacks)); hooked++; xr.applied(name); return true; } catch (e) { failed++; xr.log("warn", name + " 후킹 실패: " + e); return false; }
   }
   function objcAttach(cls, sel, callbacks) {
     let klass = null;
@@ -77,10 +79,11 @@
     try {
       const imp = method.implementation;
       const key = imp.toString() + "|" + sel;
-      if (attachedImps[key]) return true;
-      Interceptor.attach(imp, listener(cls + " " + sel, callbacks));
+      if (attachedImps[key]) { xr.applied(cls, sel); return true; }
+      xr.attach(imp, listener(cls + " " + sel, callbacks));
       attachedImps[key] = true;
       hooked++;
+      xr.applied(cls, sel);
       return true;
     } catch (e) { failed++; xr.log("warn", cls + " " + sel + " 후킹 실패: " + e); return false; }
   }
@@ -116,21 +119,41 @@
   }
   function norm(path) { return String(path || "").replace(/^[/]private(?=[/]var[/])/, "").replace(/[/]+$/, ""); }
   const HOME = norm(withPool(homeDir));
-  function rel(path) { const p = norm(path); return HOME.length > 1 && p.indexOf(HOME) === 0 ? "~" + p.slice(HOME.length) : p; }
+  const GROUP_RX = /^[/](var|private[/]var)[/]mobile[/]Containers[/]Shared[/]AppGroup[/][^/]+/;
+  function rootOf(p) {
+    // 백업 단위가 되는 컨테이너 경로: 앱 데이터 컨테이너 또는 앱 그룹 공유 컨테이너 (그 밖은 null)
+    if (HOME.length > 1 && p.indexOf(HOME + "/") === 0) return HOME;
+    const m = GROUP_RX.exec(p);
+    return m !== null && p.length > m[0].length ? m[0] : null;
+  }
+  function rel(path) {
+    const p = norm(path), root = rootOf(p);
+    if (root === null) return p === HOME ? "~" : p;
+    return (root === HOME ? "~" : "[AppGroup]") + p.slice(root.length);
+  }
   function eligible(p) {
     // MASTG 규칙: tmp/ 와 Library/Caches/ 는 백업 대상이 아니다
-    if (HOME.length <= 1 || p.indexOf(HOME + "/") !== 0) return false;
-    const r = p.slice(HOME.length);
+    const root = rootOf(p);
+    if (root === null) return false;
+    const r = p.slice(root.length);
     return !(r === "/tmp" || r.indexOf("/tmp/") === 0 || r === "/Library/Caches" || r.indexOf("/Library/Caches/") === 0);
   }
-  function sensitiveName(s) {
+  function nameForm(s, whole) { return (whole ? String(s) : xr.value.withoutOtherTokens(s)).replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase(); }
+  function sensitiveName(s, whole) {
+    // 푸시·커서·위조 방지 토큰의 이름은 비밀 이름이 아니다. whole 이면 그 이름도 본다 (마스킹 사용 시 가릴 값)
     if (!s) return false;
-    const low = String(s).replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+    const low = nameForm(s, whole);
     if (NAME_RX.test(low)) return true;
     for (const h of HINTS) { if (low.indexOf(h) >= 0) return true; }
     return false;
   }
-  function sensitiveText(s) { return !!s && (VALUE_RX.test(String(s)) || xr.maskLike(String(s)) !== String(s) || sensitiveName(s)); }
+  function sensitiveText(s, name) {
+    // 기록한 내용에 읽을 수 있는 민감 값이 있는지: 모양으로 아는 값, 이름=값(plist 의 key·string 짝 포함), 개인키, 비밀값의 이름을 붙인 파일에 값 하나만 적은 내용
+    if (!s) return false;
+    const text = String(s).replace(/<key>([^<]{1,64})<\/key>\s*<string>([^<]*)(?:<\/string>)?/g, "$1=$2 "), stem = String(name || "").replace(/\.\w+$/, "");
+    return xr.value.evident(text, name) || xr.value.paired(text, PAIR_NAME_RX, 4) || PRIVATE_KEY_RX.test(text) ||
+      (PAIR_NAME_RX.test(stem) && !/[\x7b\x7d<>\x22]/.test(text) && xr.value.looksSecret(text) && xr.value.credential(stem, text.trim()));
+  }
   function contentHead(p, isString) {
     // 민감 판단 전용 앞부분 (전송하지 않음): NSString 원문 또는 NSData 의 ASCII 출력 가능 구간
     if (!p || p.isNull()) return "";
@@ -175,9 +198,10 @@
     return v;
   }
   function exclusionOf(path) {
-    // 파일 자신 또는 HOME 아래 상위 디렉터리 중 하나라도 제외되면 백업되지 않는다
+    // 파일 자신 또는 컨테이너 아래 상위 디렉터리 중 하나라도 제외되면 백업되지 않는다
+    const root = rootOf(path) || HOME;
     let p = path;
-    for (let i = 0; i < 8 && p.length > HOME.length; i++) {
+    for (let i = 0; i < 8 && p.length > root.length; i++) {
       const v = excludedFlag(p);
       if (v === true) return { excluded: true, at: p };
       if (v === null && i === 0) return { excluded: null, at: p };
@@ -220,10 +244,12 @@
     if (!path) return;
     const p = norm(path);
     if (!eligible(p)) return;
+    delete flagCache[p];                                     // 다시 만들어진 파일은 이전 파일의 제외 속성을 이어받지 않는다 → 새로 조회
     const q = queue[p];
     if (q !== undefined) { q.t = Date.now(); q.sensitive = q.sensitive || sensitive; return; }
-    if (!xr.ratelimit("queue:" + p, 1)) return;
-    queue[p] = { api: api, t: Date.now(), bt: xr.bt(ctx, BT), sensitive: sensitive || sensitiveName(rel(p)) };
+    const prev = registry[rel(p)];
+    if (!(prev && prev.excluded === true) && !xr.ratelimit("queue:" + p, 1)) return;      // 제외했던 파일의 재기록은 항상 다시 확인한다
+    queue[p] = { api: api, t: Date.now(), bt: xr.bt(ctx, BT), sensitive: sensitive };
     schedule();
   }
 
@@ -237,7 +263,7 @@
         this.top = enterWrite(this.threadId);
         if (!this.top) return;
         this.path = pathOf(args);
-        this.sensitive = contentOf ? sensitiveText(contentOf(args)) : false;
+        this.sensitive = contentOf ? sensitiveText(contentOf(args), String(this.path || "").replace(/^.*\//, "")) : false;
       },
       onLeave: function (retval) {
         leaveWrite(this.threadId);
@@ -263,6 +289,7 @@
   objcWrite("NSFileManager", "- moveItemAtPath:toPath:error:", pathArg(3), null);
   objcWrite("NSFileManager", "- copyItemAtURL:toURL:error:", urlArg(3), null);
   objcWrite("NSFileManager", "- moveItemAtURL:toURL:error:", urlArg(3), null);
+  objcWrite("NSFileManager", "- replaceItemAtURL:withItemAtURL:backupItemName:options:resultingItemURL:error:", urlArg(2), null);
   objcWrite("NSKeyedArchiver", "+ archiveRootObject:toFile:", pathArg(3), null);
   objcAttach("NSFileHandle", "+ fileHandleForWritingAtPath:", {
     onEnter: function (args) { this.top = enterWrite(this.threadId); this.path = this.top ? raw(args[2], 2048) : null; },
@@ -285,7 +312,7 @@
     if (!path || value === null) return;
     const p = norm(path);
     flagCache[p] = { v: value, t: Date.now() };
-    if (HOME.length <= 1 || p.indexOf(HOME) !== 0) return;
+    if (rootOf(p) === null && p !== HOME) return;
     delete queue[p];
     record(api, p, value, false, xr.bt(ctx, BT), ["explicit=" + value]);
   }
@@ -325,6 +352,23 @@
     }
   });
 
+  // ---------------------------------------------------------------- NSUserDefaults (cfprefsd 가 대신 기록하므로 파일 기록 훅에 나타나지 않는다)
+  function defaultsWrite(sel, keyIdx) {
+    objcAttach("NSUserDefaults", sel, {
+      onEnter: function (args) {
+        if (!enterWrite(this.threadId)) return;
+        const key = raw(args[keyIdx], 120) || "?";
+        if (/^(com\.apple\.|Apple[A-Z]|NS[A-Z]|AK[A-Z]|WebKit)/.test(key) || !xr.once("defaults:" + key)) return;      // 시스템 프레임워크의 키 제외, 키마다 1회
+        if (!xr.ratelimit("defaults", RATE)) return;
+        xr.evidence("-[NSUserDefaults " + sel.slice(2) + "]", ["Library/Preferences", "key=" + xr.maskLike(xr.trunc(key, 60)), "excluded=false"],
+          { tags: ["backup-eligible"], test: "MASTG-TEST-0298", items: ["STORAGE-09"], backtrace: xr.bt(this.context, BT) });
+      },
+      onLeave: function () { leaveWrite(this.threadId); }
+    });
+  }
+  ["- setObject:forKey:", "- setURL:forKey:", "- setBool:forKey:", "- setInteger:forKey:"].forEach(function (sel) { defaultsWrite(sel, 3); });
+  ["- setFloat:forKey:", "- setDouble:forKey:"].forEach(function (sel) { defaultsWrite(sel, 2); });   // 실수 인자는 부동소수점 레지스터
+
   // ---------------------------------------------------------------- iCloud 키-값 저장소
   function kvsWrite(sel, keyIdx, valueIdx) {
     objcAttach("NSUbiquitousKeyValueStore", sel, {
@@ -333,9 +377,11 @@
         const key = raw(args[keyIdx], 120) || "?";
         const value = valueIdx >= 0 ? (raw(args[valueIdx], 256) || "") : "";
         const tags = ["icloud-kvs"];
-        if (sensitiveName(key) || (value.length >= 4 && sensitiveText(value))) tags.push("backup-sensitive");
-        const shown = valueIdx < 0 ? "<primitive>" : (tags.indexOf("backup-sensitive") >= 0 ? "<masked:" + value.length + ">" : xr.maskLike(xr.trunc(value, 48)));
-        xr.evidence("-[NSUbiquitousKeyValueStore " + sel.slice(2) + "]", ["key=" + xr.maskLike(xr.trunc(key, 60)), "value=" + shown],
+        const named = sensitiveName(key), flagged = value.length >= 4 && (sensitiveText(value, key) || (NAME_RX.test(nameForm(key)) && xr.value.credential(key, value)));
+        if (flagged) tags.push("backup-sensitive");
+        const note = flagged ? "" : xr.value.doubt(value, key, named);
+        const shown = valueIdx < 0 ? "<primitive>" : (xr.mask !== "off" && (flagged || sensitiveName(key, true) || sensitiveName(value, true) || xr.looksSensitive(value)) ? "<masked:" + value.length + ">" : xr.maskLike(xr.trunc(value, 48)));
+        xr.evidence("-[NSUbiquitousKeyValueStore " + sel.slice(2) + "]", ["key=" + xr.maskLike(xr.trunc(key, 60)), "value=" + shown].concat(note ? [note] : []),
           { tags: tags, test: "MASTG-TEST-0298", items: ["STORAGE-09"], backtrace: xr.bt(this.context, BT) });
       }
     });
@@ -361,6 +407,10 @@
         if (/[wa+]/.test(mode)) posixWrite("fopen(" + mode + ")", args[0], O_WRONLY, this.threadId, this.context);
       }
     });
+    // 임시 파일을 쓴 뒤 이름을 바꿔 덮어쓰는 저장: 새 파일이므로 대상 경로의 제외 속성을 다시 확인한다
+    ["rename", "renamex_np"].forEach(function (name) {
+      cAttach("libsystem_kernel.dylib", name, { onEnter: function (args) { posixWrite(name, args[1], O_WRONLY, this.threadId, this.context); } });
+    });
   }
 
   // ---------------------------------------------------------------- 최종 상태 요약 (주기 파일 증적)
@@ -384,7 +434,7 @@
     dirty = false;
     const lines = Object.keys(registry).sort().map(function (r) {
       const e = registry[r];
-      return xr.maskLike(r) + "\texcluded=" + e.excluded + (e.sensitive ? "\tsensitive_name" : "") + (e.checked ? "\tchecked" : "") + "\tapi=" + e.api;
+      return xr.maskLike(r) + "\texcluded=" + e.excluded + (e.sensitive ? "\tsensitive_value" : "") + (e.checked ? "\tchecked" : "") + "\tapi=" + e.api;
     });
     const dirLines = Object.keys(dirs).sort().map(function (k) { return k + "\t" + xr.maskLike(dirs[k]); });
     xr.file("backup_eligible.txt", "text/plain", utf8("# 백업 대상 디렉터리 기록 파일과 제외 속성 최종 상태\n" + lines.join("\n") + "\n# 조회된 표준 디렉터리\n" + dirLines.join("\n") + "\n"),
@@ -392,6 +442,11 @@
   }
   if (SUMMARY_MS > 0) setInterval(guard("summary", sendSummary), SUMMARY_MS);
 
+  xr.require(["NSData - writeToFile:options:error:", "NSData - writeToURL:options:error:", "NSFileManager - createFileAtPath:contents:attributes:",
+    "NSURL - setResourceValue:forKey:error:", "NSUserDefaults - setObject:forKey:"]);
+  if (POSIX) xr.require(["open", "openat", "fopen", "rename"]);
   report();
-  [3000, 15000].forEach(function (ms) { setTimeout(guard("retry", function () { if (retryMissing() > 0) report(); }), ms); });
+  function retry() { if (retryMissing() > 0) report(); }
+  setTimeout(guard("retry", retry), 3000);
+  setInterval(guard("retry", function () { if (missing.length > 0) retry(); }), 15000);      // 늦게 올라오는 프레임워크의 클래스
 })();

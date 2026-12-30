@@ -1,6 +1,6 @@
 """표현 규칙 검사 (UI-06/UI-07/REQ-11): 코어 모듈·플러그인의 문자열 리터럴에 서술형 종결(습니다/세요 등)과
 픽토그램이 없어야 한다. 문자열 상수는 ast 로 추출한다 (f-string 포함).
-사용자에게 노출되는 텍스트 전체(xraygun/**/*.py, xraygun/web/*, xraygun/checklists/**/*.yaml)에서 허용 화살표는 판정 문구의
+사용자에게 노출되는 텍스트 전체(xraygun/**/*.py, xraygun/web/**/*, xraygun/checklists/**/*.yaml)에서 허용 화살표는 판정 문구의
 →(U+2192) 뿐이며 ←(U+2190)·↔(U+2194)·⇒(U+21D2) 는 문자열·주석을 가리지 않고 파일 전체에서 금지한다.
 체크리스트의 문장 필드(title·description·howto·요약 문구·패턴 설명)는 서술형 종결·금지 단어·이모지·느낌표·물결표·-> => 도 금지한다."""
 from __future__ import annotations
@@ -69,25 +69,26 @@ def p12_text_files() -> list[str]:
     files: list[Path] = []
     for pattern in P12_TEXT_GLOBS:
         files += [p for p in ROOT.glob(pattern) if p.is_file()]
-    return sorted(str(p.relative_to(ROOT)) for p in files)
+    return sorted(p.relative_to(ROOT).as_posix() for p in files)
 
 
 def user_facing_text_files() -> list[str]:
-    """사용자 노출 텍스트가 있는 파일: 패키지의 모든 .py, 웹 대시보드 정적 파일, 체크리스트 YAML(조각·병합본),
+    """사용자 노출 텍스트가 있는 파일: 패키지의 모든 .py, 웹 대시보드의 화면·모듈·스타일(하위 폴더 포함), 체크리스트 YAML(조각·병합본),
     후킹 스크립트(내장·템플릿)와 docs/HOOKS.md."""
     files = [p for p in ROOT.glob("xraygun/**/*.py") if "__pycache__" not in p.parts]
-    files += [p for p in (ROOT / "xraygun" / "web").iterdir() if p.is_file()]
+    files += [p for p in (ROOT / "xraygun" / "web").rglob("*") if p.is_file()]
     files += list(ROOT.glob("xraygun/checklists/**/*.yaml"))
-    return sorted(set(str(p.relative_to(ROOT)) for p in files) | set(p12_text_files()))
+    return sorted(set(p.relative_to(ROOT).as_posix() for p in files) | set(p12_text_files()))
 
 
 USER_FACING_FILES = user_facing_text_files()
 P12_TEXT_FILES = p12_text_files()
+WEB_FILES = [rel for rel in USER_FACING_FILES if rel.startswith("xraygun/web/")]
 
 
 def test_user_facing_file_inventory_is_complete():
-    assert {"xraygun/engine.py", "xraygun/checks/source_grep.py", "xraygun/checks/ios_static.py", "xraygun/web/app.js",
-            "xraygun/web/index.html", "xraygun/web/style.css", "xraygun/checklists/mobile_masvs_ko.yaml",
+    assert {"xraygun/engine.py", "xraygun/checks/source_grep.py", "xraygun/checks/ios_static.py", "xraygun/web/index.html",
+            "xraygun/web/js/main.js", "xraygun/web/js/tabs/stores.js", "xraygun/web/css/base.css", "xraygun/checklists/mobile_masvs_ko.yaml",
             "xraygun/checklists/parts/01_storage.yaml"} <= set(USER_FACING_FILES)
     assert FORBIDDEN_ARROWS.search("a ← b") and FORBIDDEN_ARROWS.search("a ↔ b") and FORBIDDEN_ARROWS.search("a ⇒ b")
     assert not FORBIDDEN_ARROWS.search("관찰 → 판단")
@@ -110,7 +111,7 @@ def test_p13_core_files_exist_and_are_tone_scanned():
 
 
 def contrib_doc_files() -> list[str]:
-    return sorted(str(p.relative_to(ROOT)) for pattern in CONTRIB_DOC_GLOBS for p in ROOT.glob(pattern) if p.is_file())
+    return sorted(p.relative_to(ROOT).as_posix() for pattern in CONTRIB_DOC_GLOBS for p in ROOT.glob(pattern) if p.is_file())
 
 
 CONTRIB_DOC_FILES = contrib_doc_files()
@@ -198,7 +199,7 @@ def package_string_literals() -> list[tuple[str, int, str]]:
     for path in sorted(ROOT.glob("xraygun/**/*.py")):
         if "__pycache__" in path.parts:
             continue
-        rel = str(path.relative_to(ROOT))
+        rel = path.relative_to(ROOT).as_posix()
         out += [(rel, lineno, text) for lineno, text in string_literals(path)]
     return out
 
@@ -222,7 +223,7 @@ def test_no_prose_tilde_in_package_string_literals():
     assert not violations, "\n".join(violations)
 
 
-@pytest.mark.parametrize("rel", ["xraygun/web/app.js", "xraygun/web/index.html", "xraygun/web/style.css"])
+@pytest.mark.parametrize("rel", WEB_FILES)
 def test_no_prose_tilde_in_dashboard_text(rel):
     """대시보드 정적 파일: 한글이 든 줄에는 물결표 금지 (경로 접두 ~/ 제외)."""
     text = (ROOT / rel).read_text(encoding="utf-8")

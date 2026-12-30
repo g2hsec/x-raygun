@@ -16,7 +16,7 @@ items:
     masvs: MASVS-AUTH-1
     maswe: [MASWE-0018]
     mastg: [MASTG-TEST-0355, MASTG-TEST-0356, MASTG-TEST-0357, MASTG-TEST-0364, MASTG-TEST-0365, MASTG-TEST-0366]
-    mtop10: [M3]
+    mtop10: [M3, M8]
     covers: [AND-04]
     platform: [android, ios]
     severity: high
@@ -30,25 +30,64 @@ items:
       Content Provider 의 URI 권한 위임·경로 패턴, iOS URL 핸들러·확장이 수행하는 민감 동작의 인증 상태 확인 여부.
     howto: |
       [공통] 로그인 전 상태와 로그인 후 상태에서 각각 외부 호출(Intent, content:// 조회, URL 스킴) 을 수행해 인증 없이 민감 기능(계정 정보 조회, 송금·결제 화면 진입, 설정 변경) 이 실행되는지 확인. 호출자 검증 없이 동작하면 취약, 권한·서명·로그인 상태 검증으로 거부되면 양호.
-      [Android] MASTG-TEST-0364/MASTG-TEST-0365/MASTG-TEST-0366: `apktool d app.apk` 로 디코딩한 AndroidManifest.xml 에서 android:exported="true" 또는 intent-filter 로 암시 노출된(targetSdk 30 이하) Activity/Service/Receiver 를 목록화하고 android:permission 과 <permission> 의 protectionLevel(signature 권장, normal/dangerous 는 타 앱이 획득 가능) 확인. jadx 소스에서 onCreate/onStartCommand/onBind/onReceive 가 checkCallingPermission, enforceCallingPermission, getCallingUid/getCallingPackage 로 호출자를 검증하는지 확인. 동적: `adb shell am start -n <pkg>/<Activity> --es <key> <value>`, `am startservice`, `am broadcast -a <action>` 으로 비인증 상태에서 호출하고 drozer `run app.activity.start`, `run app.service.start` 로 교차 확인. MASTG-TEST-0355/MASTG-TEST-0356: `adb shell content query --uri content://<authority>/<path>` 와 `content insert/update/delete` 로 exported provider 데이터 접근, drozer `run scanner.provider.finduris`, `run app.provider.query` 로 URI 열거, 경로 탐색(`../`)·SQL 인젝션 시도. MASTG-TEST-0357: android:grantUriPermissions="true" 와 <grant-uri-permission android:pathPattern=".*"> 조합, FLAG_GRANT_READ_URI_PERMISSION 으로 전달되는 Intent 의 URI 범위 확인 (FileProvider 경로 제한은 PLATFORM 항목에서 확인).
-      [iOS] MASTG v2 테스트 미정의 → MASWE-0018 설명 기반. Info.plist 의 CFBundleURLTypes 와 entitlements 의 com.apple.developer.associated-domains 로 외부 진입점을 목록화하고 application(_:open:options:), scene(_:openURLContexts:), application(_:continue:restorationHandler:) 처리 코드가 로그인 상태·세션 유효성을 확인한 뒤에만 민감 동작(결제·계정 변경·저장 토큰 사용) 을 수행하는지 확인. 탈옥 기기에서 Frida 로 `ObjC.classes.UIApplication.sharedApplication().openURL_` 를 호출하거나 Safari 에서 `scheme://<path>?<param>` 를 열어 비인증 상태의 동작을 실증. Share/Action Extension, Widget 이 App Group 을 통해 접근하는 데이터와 기능이 호스트 앱 인증과 독립적으로 동작하는지 확인.
+      [Android] MASTG-TEST-0364/MASTG-TEST-0365/MASTG-TEST-0366: `apktool d app.apk` 로 디코딩한 AndroidManifest.xml 에서 android:exported="true" 또는 intent-filter 로 암시 노출된(targetSdk 30 이하) Activity/Service/Receiver 를 목록화하고 android:permission 과 <permission> 의 protectionLevel(signature 권장, normal/dangerous 는 타 앱이 획득 가능) 확인. DUMP·BIND_JOB_SERVICE 등 플랫폼이 signature 로 정의한 권한은 일반 앱이 얻지 못하며, 런처 화면(TV·차량 런처와 홈 화면 포함)은 다른 앱이 여는 화면이어서 권한으로 막는 대상이 아니므로 전달된 Intent 값의 처리만 확인. 링크(App Link, 로그인 결과를 돌려받는 사용자 정의 스킴)나 공유만 받는 화면과 위젯 갱신·부팅 완료 같은 시스템 알림만 받는 Receiver 도 권한으로 막는 대상이 아니므로 확인필요로 보고. 이 컴포넌트는 링크 값·공유 내용을 바꿔 보내거나 `adb shell am broadcast -n <pkg>/<Receiver>` 로 직접 불러 인증 없이 민감 기능이 실행되는지 확인 (시스템 알림은 exported=false 로도 받으므로 노출이 필요한지 함께 확인). jadx 소스에서 onCreate/onStartCommand/onBind/onReceive 가 checkCallingPermission, enforceCallingPermission, getCallingUid/getCallingPackage 로 호출자를 검증하는지 확인. 동적: `adb shell am start -n <pkg>/<Activity> --es <key> <value>`, `am startservice`, `am broadcast -a <action>` 으로 비인증 상태에서 호출하고 drozer `run app.activity.start`, `run app.service.start` 로 교차 확인. MASTG-TEST-0355/MASTG-TEST-0356: `adb shell content query --uri content://<authority>/<path>` 와 `content insert/update/delete` 로 exported provider 데이터 접근, drozer `run scanner.provider.finduris`, `run app.provider.query` 로 URI 열거, 경로 탐색(`../`)·SQL 인젝션 시도. MASTG-TEST-0357: android:grantUriPermissions="true" 와 <grant-uri-permission android:pathPattern=".*"> 조합, FLAG_GRANT_READ_URI_PERMISSION 으로 전달되는 Intent 의 URI 범위 확인 (FileProvider 경로 제한은 PLATFORM 항목에서 확인).
+      [Android] 앱이 연 로컬 서버: 앱을 실행해 주요 기능을 쓴 상태에서 `adb shell su -c 'netstat -lntup'` 으로 앱 프로세스가 대기하는 포트를 목록화(루팅이 아니면 `adb shell pm list packages -U <pkg>` 로 찾은 uid 의 줄을 `adb shell cat /proc/net/tcp /proc/net/tcp6` 에서 확인, 상태 0A 가 대기). 127.0.0.1 로 연 포트는 기기의 다른 앱(Termux 의 curl 등)에서, 0.0.0.0 이나 :: 로 연 포트는 같은 네트워크의 PC 에서도 로그인 정보 없이 요청. 데이터가 조회되거나 기능이 실행되면 취약. source.grep 은 앱 코드에서 서버를 여는 호출(ServerSocket, NanoHTTPD, AsyncHttpServer, Ktor embeddedServer, iOS 의 GCDWebServer·NWListener)을 확인필요로 보고.
+      [iOS] MASTG v2 테스트 미정의 → MASWE-0018 설명 기반. Info.plist 의 CFBundleURLTypes 와 entitlements 의 com.apple.developer.associated-domains 로 외부 진입점을 목록화하고 application(_:open:options:), scene(_:openURLContexts:), application(_:continue:restorationHandler:) 처리 코드가 로그인 상태·세션 유효성을 확인한 뒤에만 민감 동작(결제·계정 변경·저장 토큰 사용) 을 수행하는지 확인. 탈옥 기기에서 Frida 로 `ObjC.classes.UIApplication.sharedApplication().openURL_` 를 호출하거나 Safari 에서 `scheme://<path>?<param>` 를 열어 비인증 상태의 동작을 실증. Share/Action Extension, Widget 이 App Group 을 통해 접근하는 데이터와 기능이 호스트 앱 인증과 독립적으로 동작하는지 확인. 앱이 연 로컬 서버는 탈옥 기기의 `lsof -nP -iTCP -sTCP:LISTEN` 으로 찾고 같은 네트워크의 PC 에서 로그인 정보 없이 요청해 응답을 확인.
+      [자동] manifest.exported 는 권한 없이 공개했거나 다른 앱이 얻을 수 있는 권한(normal, dangerous)만 건 컴포넌트와, 모든 경로를 위임하는 <grant-uri-permission> 을 취약으로 판정. 다른 앱이나 시스템이 여는 것이 정상인 입구만 가진 컴포넌트는 확인필요: 링크, 로그인 결과를 돌려받는 스킴, 공유, 파일 열기, 위젯 갱신과 설정, NFC, 알림 설정, 헬스 커넥트 권한 설명, 미디어 서비스, 워치 연동, 부팅 완료 같은 시스템 알림. targetSdk 37 이상이면 NFC 입구에 DISPATCH_NFC_MESSAGE 권한이 없을 때 취약. signature 권한이 걸린 컴포넌트, 꺼 둔 컴포넌트, 권한의 보호 수준이나 값을 알 수 없는 선언도 확인필요. 매니페스트와 소스를 모두 읽었고 런처 화면 외에 공개한 컴포넌트가 없으면 양호, 소스가 없으면 보조 근거. source.grep 은 코드로 등록한 Receiver 와 앱이 여는 로컬 서버를 확인필요로 보고.
+      [자동] ios.plist_url_schemes 는 URL 스킴, 연결 도메인, 문서 형식, 외부에서 부르는 앱 확장이 하나라도 있으면 확인필요로 판정. Info.plist 와 entitlements 를 모두 읽었고 하나도 없으면 양호.
+      [판정] 로그인하지 않은 상태에서 외부 호출로 민감 기능이나 데이터가 열리면 취약. 런처 화면이 있는 Android 앱은 source.grep 이 그 화면을 확인필요로 보고하므로, 다른 컴포넌트를 공개하지 않아도 확인필요로 남음. 런처 화면과 남은 진입점에 전달한 값으로 로그인·인증 절차를 건너뛸 수 없고, 앱이 연 로컬 서버가 로그인 정보 없는 요청에 응답하지 않는 것을 확인한 뒤 양호로 정함.
     checks:
       - name: manifest.exported
       - name: source.grep
         params:
           mode: match_is_review
+          support_only: true
           fail_summary: 컴포넌트 노출·URI 권한 설정 또는 외부 진입점 흔적 → 호출자 인증·인가 검증 여부 확인
           pass_summary: exported·URI 권한·외부 진입점 패턴 없음 → 매니페스트 분석 결과로 판정
           exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, conscrypt, bouncycastle, spongycastle, google, apache, squareup, facebook, tink, Pods, Carthage, SourcePackages]
           exclude_prefixes: [kotlin, kotlinx, sources/kotlin, sources/kotlinx]
           patterns:
-            - {regex: 'android:exported\s*=\s*"true"', desc: exported=true 명시 컴포넌트 (permission 보호 여부 확인)}
-            - {regex: 'android:grantUriPermissions\s*=\s*"true"', desc: Content Provider URI 권한 위임 허용}
+            # 컴포넌트의 이름이 보이도록 태그 전체를 증적으로 남긴다. 런처 화면은 권한으로 막을 수 없으므로 review_patterns 에서 따로 알린다
+            - regex: '<(?:(?:service|receiver|provider)\b|activity(?:-alias)?\b(?![^<>]*(?<!/)>(?:(?!</?activity|<!--)[\s\S]){0,6000}?(?:"android\.intent\.category\.(?:LEANBACK_)?LAUNCHER"|<intent-filter\b(?=(?:(?!</?intent-filter)[\s\S]){0,2000}?"android\.intent\.action\.MAIN")(?:(?!</?intent-filter)[\s\S]){0,2000}?"android\.intent\.category\.(?:CAR_LAUNCHER|HOME)")))(?=[^<>]*\bandroid:exported\s*=\s*"true")[^<>]*>?'
+              multiline: true
+              exts: [.xml]
+              desc: exported=true 명시 컴포넌트 (권한 보호 수준은 매니페스트 분석 행에서 판정)
+            - regex: '(?:^[^<>\n]{0,400}?|<provider\b(?![^<>\n]*\bandroid:exported\s*=\s*"true")[^<>\n]*?)\bandroid:grantUriPermissions\s*=\s*"true"'
+              multiline: true
+              exts: [.xml]
+              desc: Content Provider URI 권한 위임 허용
             - {regex: 'android:pathPattern\s*=\s*"\.\*"', desc: pathPattern .* 전체 경로 매칭}
             - {regex: 'android:protectionLevel\s*=\s*"(normal|dangerous)"', desc: 사용자 정의 권한 보호 수준 normal/dangerous (타 앱 획득 가능)}
-            - {regex: 'send(Ordered)?Broadcast\(\s*[A-Za-z_][A-Za-z0-9_.]*\s*\)', desc: 수신 권한 지정 없는 브로드캐스트 전송}
-            - {regex: 'registerReceiver\(\s*[^,()]+,\s*[^,()]+\s*\)', desc: 권한·플래그 없는 동적 Receiver 등록 (RECEIVER_EXPORTED 여부 확인)}
+            # 받는 객체가 같은 문장에 LocalBroadcastManager 로 드러나는 전송은 앱 안에만 전달되므로 수신 권한 문제로 적지 않는다
+            - {regex: '(?:^(?![ \t]*[?!]{0,2}\.)|[;{}])(?:(?![lL]ocalBroadcast|[bB]roadcastManager|\b(?:lbm|LBM)\b)[^;{}\n])*?send(?:Ordered)?Broadcast\(\s*[A-Za-z_][A-Za-z0-9_.]*\s*\)', desc: 수신 권한 지정 없는 브로드캐스트 전송}
+            - {regex: 'send(?:Ordered)?Broadcast\(\s*[A-Za-z_][A-Za-z0-9_.]*\s*\)', desc: 'LocalBroadcastManager 이거나 보내는 객체가 같은 줄에 없는 브로드캐스트 전송 (앱 안에만 전달되면 수신 권한 대상 아님)'}
+            - {regex: '^(?!.*[lL]ocalBroadcast).*?\bregisterReceiver\((?!null\b)[^,()]+,[^,()]+\)', desc: 권한·플래그 없는 동적 Receiver 등록 (RECEIVER_EXPORTED 여부 확인)}
             - {regex: 'CFBundleURLSchemes|application\(_[^)]*open\s+url|openURLContexts|continue\s+userActivity|handleOpenURL|openURL:options:|NSExtensionPointIdentifier', desc: URL 스킴·Universal Link·App Extension 진입점 (인증 상태 검증 여부 확인)}
+          usage_patterns:
+            - regex: '(?<!fun )(?<!Intent )\bregisterReceiver\s*\('
+              safe:
+                - '\bregisterReceiver\s*\((?:[^;{}()]|\((?:[^()]|\([^()]*\))*\)){1,400}?(?:\bRECEIVER_NOT_EXPORTED\b|,\s*4\s*\))'
+                - '\bregisterReceiver\s*\(\s*(?:\w+\s*,\s*)?null\s*,'
+                - '\b(?=\w*[lL]ocalBroadcast)\w+\b[^;{}]{0,200}?\bregisterReceiver\s*\('
+                - '\bregisterReceiver\s*\(\s*[\w.]+\s*,\s*(?:new\s+)?(?:android\.content\.)?IntentFilter\s*\(\s*(?:(?:\w+\.)*(?:ACTION_(?:BATTERY_CHANGED|SCREEN_ON|SCREEN_OFF|TIME_TICK|USER_PRESENT|AIRPLANE_MODE_CHANGED|LOCALE_CHANGED|HEADSET_PLUG)|CONNECTIVITY_ACTION)|"android\.(?:net\.conn\.CONNECTIVITY_CHANGE|intent\.action\.(?:BATTERY_CHANGED|SCREEN_ON|SCREEN_OFF|TIME_TICK|USER_PRESENT|AIRPLANE_MODE|LOCALE_CHANGED|HEADSET_PLUG))")\s*\)\s*\)'
+              desc: 외부 앱에 닫힌 형태로 확인되지 않는 동적 Receiver 등록 (RECEIVER_NOT_EXPORTED·권한 보호 수준 확인)
+          review_summary: 앱이 여는 로컬 서버 또는 다른 앱이 시작할 수 있는 런처 화면 존재 → 서버가 로그인 정보 없이 응답하는지, 전달된 Intent 값으로 로그인·인증 절차를 건너뛰는지 확인 (런처 화면은 권한 지정 대상 아님)
+          review_patterns:
+            - regex: '<activity(?:-alias)?\b(?=[^<>]*\bandroid:exported\s*=\s*"true")(?=[^<>]*(?<!/)>(?:(?!</?activity|<!--)[\s\S]){0,6000}?(?:"android\.intent\.category\.(?:LEANBACK_)?LAUNCHER"|<intent-filter\b(?=(?:(?!</?intent-filter)[\s\S]){0,2000}?"android\.intent\.action\.MAIN")(?:(?!</?intent-filter)[\s\S]){0,2000}?"android\.intent\.category\.(?:CAR_LAUNCHER|HOME)"))[^<>]*?(?P<use>\bandroid:name\s*=\s*"[^"]*")'
+              exts: [.xml]
+              desc: 런처 화면 (Intent 입력 처리 확인)
+            # 앱이 여는 로컬 서버. 서버 라이브러리 자신의 코드(package 선언)는 앱이 서버를 연다는 근거가 아니다
+            - regex: '(?<![\w$])ServerSocket\s*\(|\bcreateServerSocket\s*\(|\bServerSocketChannel\s*\.\s*open\s*\(|\bAsynchronousServerSocketChannel\s*\.\s*open\s*\(|Ljava/net/ServerSocket;-><init>|ServerSocketChannel;->open\('
+              requires: '\A(?!(?s:.{0,3000}?)^package\s+(?:fi\.iki\.elonen|org\.nanohttpd|org\.java_websocket|com\.koushikdutta\.async)\b)'
+              exts: [.java, .kt, .smali]
+              desc: 앱이 여는 로컬 서버 소켓 (인증 없는 요청에 응답하는지 확인)
+            - regex: '(?:\bextends\s+|\bnew\s+|:\s*)(?:[\w$]+\s*\.\s*){0,8}(?:NanoHTTPD|NanoWSD|RouterNanoHTTPD|WebSocketServer)\b(?!\s*\.)|(?<![\w$])AsyncHttpServer\s*\(|\bembeddedServer(?:\$default)?\s*\('
+              requires: '\A(?!(?s:.{0,3000}?)^package\s+(?:fi\.iki\.elonen|org\.nanohttpd|org\.java_websocket|com\.koushikdutta\.async)\b)'
+              exts: [.java, .kt]
+              desc: 앱에 포함된 로컬 HTTP·웹소켓 서버 (인증 없는 요청에 응답하는지 확인)
+            - regex: '\bGCDWeb(?:Server|Uploader|DAVServer)\s*\(|\[\s*GCDWeb(?:Server|Uploader|DAVServer)\s+(?:alloc|new)\b|\bNWListener\s*\(|\bnw_listener_create\w*\s*\('
+              exts: [.swift, .m, .mm]
+              desc: 앱이 여는 로컬 서버 (인증 없는 요청에 응답하는지 확인)
       - name: ios.plist_url_schemes
     refs: [https://mas.owasp.org/MASWE/MASVS-AUTH/MASWE-0018/]
 
@@ -58,11 +97,12 @@ items:
     masvs: MASVS-AUTH-1
     maswe: [MASWE-0018]
     mastg: []
-    mtop10: [M3, M1]
+    mtop10: [M3, M1, M9]
     covers: [COMMON-06]
     platform: [android, ios]
     severity: high
     method: hybrid
+    manual_list: true
     tags: [session, token, backend-auth, oauth]
     description: >
       백엔드 API 가 요청마다 세션 토큰의 유효성과 사용자별 권한(객체·기능 수준 인가) 을 검증하지 않거나, 앱이 토큰을 보호되지 않는
@@ -71,14 +111,16 @@ items:
       타 사용자 데이터 조회·권한 상승이 가능하고, 장기 유효 토큰과 평문 저장은 탈취 시 피해 기간을 늘림. 점검 범위는 인증 프로토콜
       (OAuth 2.0/OIDC, PKCE, 자체 방식), 토큰 형식·서명·만료, 갱신 토큰 회전, 토큰 저장 위치(Keystore/Keychain 적용 여부), 요청별 서버 측 인가.
     howto: |
-      [공통] MASTG v2 테스트 미정의 → MASWE-0018 설명과 MASVS-AUTH-1 모범사례 기반. 프록시 캡처(`xraygun proxy addon-path` 가 출력한 mitmdump 명령으로 수집하거나 Burp/Caido 내보내기를 `xraygun flows import` 로 가져오기)로 앱 트래픽을 수집하며 (1) 로그인 응답의 토큰 형식(JWT 의 alg·exp·aud, 불투명 토큰) 과 전송 위치(Authorization 헤더, 쿠키 속성) 확인, (2) 계정 A/B 로 리소스 식별자와 역할 파라미터를 교체해 타 사용자 데이터 조회(BOLA/IDOR) 와 권한 밖 기능 호출(BFLA) 시도, (3) Authorization 헤더 제거, JWT 서명 제거·alg=none·만료 토큰 재사용 후 서버 응답 확인, (4) 액세스 토큰 만료 시간, 갱신 토큰 회전과 재사용 탐지, 로그아웃 시 서버 측 폐기(AUTH-08 연계) 확인. OAuth 2.0 사용 시 Authorization Code + PKCE 와 시스템 브라우저(Custom Tabs, ASWebAuthenticationSession) 적용 여부, WebView 로그인·Implicit Grant·Resource Owner Password Credentials 방식 사용 여부 확인. 로컬 생체 인증 통과만으로 서버 세션이 발급되는 구조인지 확인(로컬 인증은 서버 인증을 대체하지 못함).
-      [Android] jadx 소스에서 토큰 저장 API(SharedPreferences/DataStore/파일) 와 EncryptedSharedPreferences·AndroidKeyStore 적용 여부, OkHttp Interceptor/Authenticator 의 토큰 갱신·401 처리 로직, 토큰 만료 시 재로그인 요구 여부 확인. `adb shell run-as <pkg>` 또는 su 로 shared_prefs, databases, app_webview 에서 토큰 저장 형태 확인. 인증 헤더 구성은 대시보드 트래픽 패널의 요청 헤더(마스킹)로 추적하고, 앱 코드의 Authorization 헤더 설정 호출(OkHttp Request.Builder.header/addHeader, URLConnection.setRequestProperty/addRequestProperty)은 hook.observe(network_apis_android) 증적(auth-header, 값은 인증 방식만 남기고 마스킹)으로 확인.
-      [iOS] objection `ios keychain dump` 로 토큰의 Keychain 저장 여부와 접근성 클래스 확인, `ios nsuserdefaults get` 과 샌드박스 plist 에서 평문 저장 여부 확인. 소스·바이너리에서 URLSession/Alamofire 의 Authorization 헤더 구성, 토큰 갱신 로직, ASWebAuthenticationSession 사용 여부 확인. 인증 헤더 값과 전송 대상은 대시보드 트래픽 패널의 플로우 상세로 확인하고, NSURLSession 작업·NSURLConnection·WKWebView 요청에 실린 인증 헤더 이름(Authorization, Cookie, X-API-Key 등, 값은 기록하지 않음)은 hook.observe(network_apis_ios) 증적(auth-header)으로 확인.
-      [자동] flow.session 이 캡처 세션의 앱 귀속 플로우에서 URL 쿼리의 자격증명·세션 토큰 전달과 alg=none·서명 없는 JWT 수락은 취약, Authorization: Basic, 세션 쿠키의 Secure/HttpOnly/SameSite 누락, exp 부재 또는 수명 24시간 초과 JWT, 인증 응답의 Cache-Control: no-store 부재는 확인필요, Bearer 헤더 전송만 관측되면 양호로 30초 주기로 1차 판정. hook.observe(network_apis_android, network_apis_ios) 는 증적 전용(evidence_only): 앱 코드가 요청에 Authorization 계열 헤더를 싣는 호출(auth-header)을 30초 주기로 수집해 확인필요로만 기록하고 토큰 전달 경로(호출 API·백트레이스)를 플로우와 대조하는 근거로 남기며, 같은 스크립트의 평문 URL·TLS 설정 관측은 이 행에서 제외(other_status: ignore, 판정은 NETWORK-01/03). 플로우는 대시보드 트래픽 패널 또는 `xraygun flows list --tag jwt` 로 열람하고 결정적 요청은 `xraygun flows pin FLOW_ID --item AUTH-02` 로 지정. 잔여 수동 단계: (2)·(3) 의 변조·재전송 시험(Repeater)과 서버 측 인가 판정.
+      [공통] MASTG v2 테스트 미정의 → MASWE-0018 설명과 MASVS-AUTH-1 모범사례 기반. 프록시 캡처(`xraygun proxy addon-path` 가 출력한 mitmdump 명령으로 수집하거나 Burp/Caido 내보내기를 `xraygun flows import` 로 가져오기)로 앱 트래픽을 수집하며 (1) 로그인 응답의 토큰 형식(JWT 의 alg·exp·aud, 불투명 토큰) 과 전송 위치(Authorization 헤더, 쿠키 속성) 확인, (2) 계정 A/B 로 리소스 식별자와 역할 파라미터를 교체해 타 사용자 데이터 조회(BOLA/IDOR) 와 권한 밖 기능 호출(BFLA) 시도, (3) Authorization 헤더 제거, JWT 서명 제거·alg=none·만료 토큰 재사용 후 서버 응답 확인, (4) 액세스 토큰 만료 시간, 갱신 토큰 회전과 재사용 탐지, 로그아웃 시 서버 측 폐기(AUTH-08 연계) 확인, (5) 자동 로그인이 기본으로 꺼져 있는지, 기기 식별자만 보낸 요청으로 로그인되지 않는지, 웹 로그인과 같은 인증 요소를 요구하는지, 사용자가 등록 기기를 해제하면 그 기기의 토큰이 서버에서 폐기되는지 확인. OAuth 2.0 사용 시 Authorization Code + PKCE 와 시스템 브라우저(Custom Tabs, ASWebAuthenticationSession) 적용 여부, WebView 로그인·Implicit Grant·Resource Owner Password Credentials 방식 사용 여부 확인. 로컬 생체 인증 통과만으로 서버 세션이 발급되는 구조인지 확인(로컬 인증은 서버 인증을 대체하지 못함).
+      [Android] jadx 소스에서 토큰 저장 API(SharedPreferences/DataStore/파일) 와 EncryptedSharedPreferences·AndroidKeyStore 적용 여부, OkHttp Interceptor/Authenticator 의 토큰 갱신·401 처리 로직, 토큰 만료 시 재로그인 요구 여부 확인. `adb shell run-as <pkg>` 또는 su 로 shared_prefs, databases, app_webview 에서 토큰 저장 형태 확인. 인증 헤더 구성은 대시보드 트래픽 탭의 요청 헤더로 추적하고, 앱 코드의 Authorization 헤더 설정 호출(OkHttp Request.Builder.header/addHeader, URLConnection.setRequestProperty/addRequestProperty)은 hook.observe(network_apis_android) 증적(auth-header)으로 확인.
+      [iOS] objection `ios keychain dump` 로 토큰의 Keychain 저장 여부와 접근성 클래스 확인, `ios nsuserdefaults get` 과 샌드박스 plist 에서 평문 저장 여부 확인. 소스·바이너리에서 URLSession/Alamofire 의 Authorization 헤더 구성, 토큰 갱신 로직, ASWebAuthenticationSession 사용 여부 확인. 인증 헤더 값과 전송 대상은 대시보드 트래픽 탭의 플로우 상세로 확인하고, NSURLSession 작업·NSURLConnection·WKWebView 요청에 실린 인증 헤더 이름(Authorization, Cookie, X-API-Key 등, 값은 기록하지 않음)은 hook.observe(network_apis_ios) 증적(auth-header)으로 확인.
+      [자동] flow.session 이 캡처 세션의 앱 귀속 플로우에서 URL 쿼리의 자격증명·세션 토큰 전달과 alg=none·서명 없는 JWT 수락은 취약, Authorization: Basic, 세션 쿠키의 Secure/HttpOnly/SameSite 누락, exp 부재 또는 수명 24시간 초과 JWT, 인증 응답의 Cache-Control: no-store 부재는 확인필요, Bearer·JWT 전송만 관측되면 확인필요(서버 측 인가 미확인)로 30초 주기로 1차 판정하고, 같은 객체 URL·같은 본문의 2xx 응답이 서로 다른 인증값 또는 인증값 없이 관측되면 해당 플로우 id 를 인가 누락 후보로 표시. hook.observe(network_apis_android, network_apis_ios) 는 증적 전용(evidence_only): 앱 코드가 요청에 Authorization 계열 헤더를 싣는 호출(auth-header)을 30초 주기로 수집해 확인필요로만 기록하고 토큰 전달 경로(호출 API·백트레이스)를 플로우와 대조하는 근거로 남기며, 같은 스크립트의 평문 URL·TLS 설정 관측은 이 행에서 제외(other_status: ignore, 판정은 NETWORK-01/03). 플로우는 대시보드 트래픽 탭 또는 `xraygun flows list --tag jwt` 로 열람하고 결정적 요청은 `xraygun flows pin FLOW_ID --item AUTH-02` 로 지정. 잔여 수동 단계: (2)·(3) 의 변조·재전송 시험(Repeater)과 서버 측 인가 판정.
+      [판정] 식별자·역할을 바꾼 요청이나 토큰을 지우고 변조한 요청, 만료된 토큰의 요청을 서버가 처리하면 취약. 모두 거부하고 토큰의 만료·폐기가 동작하면 양호, 로그인이나 사용자별 데이터가 없으면 해당없음.
     checks:
       - name: source.grep
         params:
           mode: match_is_review
+          absent_status: review
           fail_summary: 세션 토큰 저장·인증 방식 흔적 → 저장소 종류, 만료·갱신, 서버 측 인가를 프록시 점검으로 확인
           pass_summary: 토큰 저장·취약 인증 방식 패턴 없음 → 서버 측 인가와 토큰 수명은 프록시 점검으로 확인
           exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, conscrypt, bouncycastle, spongycastle, google, apache, squareup, facebook, tink, Pods, Carthage, SourcePackages]
@@ -89,12 +131,14 @@ items:
             - {regex: 'Algorithm\.none\(\)|JWSAlgorithm\.NONE|SignatureAlgorithm\.NONE|"alg"\s*:\s*"none"|alg\s*=\s*"?none"?\b', desc: 서명 없는 JWT 처리}
             - {regex: 'Basic\s+[A-Za-z0-9+/=]{16,}', desc: 하드코딩 Basic 인증 헤더}
             - {regex: '(Authorization|X-Auth-Token|X-Api-Key|X-Access-Token)"\s*,\s*"[^"$]{8,}"', desc: 하드코딩 인증 헤더 값}
-            - {regex: '"[^"]*\?[^"]*(password|passwd|pwd|pin)=[^"]*"', desc: URL 쿼리 문자열에 자격증명 전달, flags: i}
-            - {regex: '(putString|putStringSet|setObject|setValue|setString|\.set\()[^\n]*"[^"]*(access_?token|refresh_?token|id_?token|session_?(id|token|key)|jwt|auth_?token|bearer)[^"]*"', desc: 토큰 저장 호출 (저장소 종류 확인), flags: i}
-            - {regex: '(WebView|WKWebView|loadUrl|loadRequest|load\(URLRequest)[^\n]*(oauth|authorize|openid|/login|/signin)', desc: WebView 기반 로그인·OAuth 흐름, flags: i}
+            # 뒤의 세 정규식은 줄 길이에 비례하는 시간만 쓰도록 이름마다 다음 이름 앞에서 멈춘다
+            - {regex: '"(?=[^"]*")[^"?]*\?[^"]*?(password|passwd|pwd|pin)=', desc: URL 쿼리 문자열에 자격증명 전달, flags: i}
+            - {regex: '(?:putString|setObject|setValue|setString|\.set\()(?:(?!(?:putString|setObject|setValue|setString|\.set\())[^"\n])*"(?:(?!(?:putString|setObject|setValue|setString|\.set\()|(?:access_?token|refresh_?token|id_?token|session_?(?:id|token|key)|jwt|auth_?token|bearer))[^\n])*(?:(?:putString|setObject|setValue|setString|\.set\()(?:(?!(?:access_?token|refresh_?token|id_?token|session_?(?:id|token|key)|jwt|auth_?token|bearer))[^"\n])*)?(?:access_?token|refresh_?token|id_?token|session_?(?:id|token|key)|jwt|auth_?token|bearer)[^"\n]*"', desc: 토큰 저장 호출 (저장소 종류 확인), flags: i}
+            - {regex: '(?:WebView|loadUrl|loadRequest|load\(URLRequest)(?:(?!(?:WebView|loadUrl|loadRequest|load\(URLRequest)|(?:oauth|authorize|openid|/login|/signin))[^\n])*(?:oauth|authorize|openid|/login|/signin)', desc: WebView 기반 로그인·OAuth 흐름, flags: i}
       - name: ios.binary_strings
         params:
           mode: match_is_review
+          absent_status: review
           fail_summary: 인증 방식·토큰 처리 문자열 → 토큰 저장 위치와 전송 방식 확인
           pass_summary: 취약 인증 방식·토큰 처리 문자열 없음 → 토큰 저장 위치는 Keychain 덤프로 확인
           patterns:
@@ -114,7 +158,7 @@ items:
           review_tags: [auth-header]
           other_status: ignore
           evidence_only: true
-          summary_review: "Authorization 계열 요청 헤더 설정 {k}건(값 마스킹) → 토큰 전달 경로 증적, 토큰 형식·수명·서버 측 인가는 flow.session·프록시 점검으로 확정"
+          summary_review: "Authorization 계열 요청 헤더 설정 {k}건 → 토큰 전달 경로 증적, 토큰 형식·수명·서버 측 인가는 flow.session·프록시 점검으로 확정"
           absent_summary: "Authorization 계열 요청 헤더 설정 미관측(세션 {s}초) → 로그인 후 인증 API 호출 기능 수행 후 재평가 (판정은 flow.session·프록시 점검)"
     refs: [https://mas.owasp.org/MASWE/MASVS-AUTH/MASWE-0018/]
 
@@ -128,6 +172,7 @@ items:
     platform: [android, ios]
     severity: low
     method: hybrid
+    manual_list: true
     tags: [autofill, credential-manager, passkey]
     description: >
       로그인·회원가입 화면이 플랫폼의 자동 완성과 자격증명 관리자(Android Autofill Framework/Credential Manager, iOS Password AutoFill/패스키)
@@ -135,13 +180,16 @@ items:
       클립보드를 경유한 자격증명 노출과 도메인 연동 자동 완성이 제공하는 피싱 방어 효과 상실로 이어짐. 점검 범위는 입력 필드의
       autofillHints·textContentType 지정, 자동 완성 차단 설정, Digital Asset Links·associated domains(webcredentials) 연동, 패스키·Credential Manager 지원.
     howto: |
-      [공통] MASTG v2 테스트 미정의 → MASWE-0019 설명 기반. 기기의 비밀번호 관리자(Google 비밀번호 관리자, iCloud 키체인 또는 서드파티 자동 완성 서비스) 에 테스트 계정을 등록한 뒤 로그인 화면에서 자동 완성 제안과 저장 제안이 표시되는지 확인. 커스텀 키패드·WebView 로그인 폼은 자동 완성이 동작하지 않을 수 있으므로 별도 확인.
+      [공통] MASTG v2 테스트 미정의 → MASWE-0019 설명 기반. 기기의 비밀번호 관리자(Google 비밀번호 관리자, iCloud 키체인 또는 서드파티 자동 완성 서비스) 에 테스트 계정을 등록한 뒤 로그인 화면에서 자동 완성 제안과 저장 제안이 표시되는지 확인. WebView 로그인 폼은 자동 완성이 동작하지 않을 수 있으므로 별도 확인. 보안 키패드로만 비밀번호를 받는 화면은 제안이 나타나지 않는 구성이므로, 패스키·생체 인증처럼 비밀번호를 입력하지 않는 로그인 수단이 있는지 확인하고 보안 키패드 사용 사실을 함께 기록.
       [Android] jadx 소스와 res/layout XML 에서 자격증명 입력 필드의 android:autofillHints(username, password, newPassword, emailAddress) 지정 여부, android:importantForAutofill="no|noExcludeDescendants" 또는 setImportantForAutofill(IMPORTANT_FOR_AUTOFILL_NO) 사용 여부 확인. 서버의 /.well-known/assetlinks.json 에 get_login_creds 관계 선언 여부와 androidx.credentials CredentialManager(패스키·저장된 비밀번호) 사용 여부 확인. `adb shell settings get secure autofill_service` 로 자동 완성 서비스 활성 상태를 확인한 뒤 로그인 화면에서 제안 표시 여부 확인.
       [iOS] 소스·바이너리에서 UITextField.textContentType(.username, .password, .newPassword, .oneTimeCode) 지정 여부, entitlements 의 com.apple.developer.associated-domains 에 webcredentials:<domain> 선언과 서버 apple-app-site-association 의 webcredentials 설정, ASAuthorizationPasswordProvider·ASAuthorizationPlatformPublicKeyCredentialProvider(패스키) 사용 여부 확인. 설정 > 비밀번호 > 비밀번호 자동 완성 활성 후 로그인 화면에서 QuickType 바 제안 여부 확인. `strings`/`otool -ov` 로 textContentType 셀렉터 참조 확인.
+      [판정] 로그인 화면에 저장된 계정의 제안이 나타나고 값이 채워지면 힌트 지정이 없어도 양호, 입력 필드가 자동 완성을 막아 제안이 나타나지 않으면 취약. 보안 키패드만 쓰는 앱은 비밀번호를 입력하지 않는 로그인 수단이 있으면 양호, 없으면 취약. 비밀번호를 입력받는 화면이 없으면 해당없음.
     checks:
       - name: source.grep
         params:
           mode: match_is_review
+          absent_status: review
+          app_code_only: true                                    # Material·AppCompat 의 레이아웃에 있는 차단 속성은 앱의 설정이 아니다
           fail_summary: 자동 완성 관련 설정 흔적 → 자격증명 입력 필드의 힌트 지정과 차단 여부 확인
           pass_summary: 자동 완성 설정 패턴 없음 → 입력 필드 힌트 미지정 가능성, 기기에서 제안 표시 여부 확인
           exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, conscrypt, bouncycastle, spongycastle, google, apache, squareup, facebook, tink, Pods, Carthage, SourcePackages]
@@ -150,19 +198,20 @@ items:
             - {regex: 'android:importantForAutofill\s*=\s*"(no|noExcludeDescendants)"', desc: 자동 완성 차단 속성}
             - {regex: 'IMPORTANT_FOR_AUTOFILL_NO(_EXCLUDE_DESCENDANTS)?\b', desc: 자동 완성 차단 플래그}
             - {regex: 'textContentType\s*=\s*\.oneTimeCode', desc: oneTimeCode 컨텐츠 타입 (OTP 필드 외 사용 시 자동 완성 억제)}
-            - {regex: '(WebView|WKWebView|loadUrl|loadRequest)[^\n]*(/login|/signin|/auth)', desc: WebView 로그인 폼 (자동 완성 동작 여부 확인), flags: i}
+            - {regex: '(?:WebView|loadUrl|loadRequest)(?:(?!WebView|loadUrl|loadRequest)[^\n])*?(?:/login|/signin|/auth)', desc: WebView 로그인 폼 (자동 완성 동작 여부 확인), flags: i}
             - {regex: 'android:autofillHints|setAutofillHints\(|textContentType\s*=\s*\.(username|password|newPassword|emailAddress)|androidx\.credentials|GetPasswordOption|ASAuthorizationPasswordProvider|ASAuthorizationPlatformPublicKeyCredentialProvider|webcredentials:', desc: 자동 완성·자격증명 관리자 지원 코드}
             - {regex: 'isSecureTextEntry\s*=\s*true|setSecureTextEntry:\s*YES|android:inputType\s*=\s*"[^"]*[Pp]assword', desc: 비밀번호 입력 필드 (힌트·컨텐츠 타입 지정 여부 확인)}
       - name: ios.binary_strings
         params:
           mode: match_is_pass
+          support_only: true
           pass_summary: Password AutoFill 지원 참조 발견
           absent_status: review
           absent_summary: Password AutoFill 관련 참조 없음 → 로그인 화면의 textContentType·webcredentials 미설정 가능성, 기기에서 제안 표시 여부 확인
           patterns:
-            - {regex: 'textContentType|UITextContentTypeUsername|UITextContentTypePassword|UITextContentTypeNewPassword|UITextContentTypeOneTimeCode', desc: Password AutoFill 컨텐츠 타입 참조}
+            - {regex: 'UITextContentTypeUsername|UITextContentTypePassword|UITextContentTypeNewPassword', desc: Password AutoFill 컨텐츠 타입 참조}
             - {regex: 'webcredentials:', desc: associated domains webcredentials 선언}
-            - {regex: 'ASAuthorizationPasswordProvider|ASAuthorizationPlatformPublicKeyCredentialProvider|ASAuthorizationController', desc: 저장된 자격증명·패스키 API 참조}
+            - {regex: 'ASAuthorizationPasswordProvider|ASAuthorizationPlatformPublicKeyCredentialProvider', desc: 저장된 자격증명·패스키 API 참조}
     refs: [https://mas.owasp.org/MASWE/MASVS-AUTH/MASWE-0019/]
 
   # ---------------------------------------------------------------- MASVS-AUTH-2
@@ -172,10 +221,11 @@ items:
     masvs: MASVS-AUTH-2
     maswe: [MASWE-0020]
     mastg: [MASTG-TEST-0266, MASTG-TEST-0267, MASTG-TEST-0327, MASTG-TEST-0329, MASTG-TEST-0330]
-    mtop10: [M3]
+    mtop10: [M3, M1]
     platform: [android, ios]
     severity: high
     method: hybrid
+    manual_list: true
     tags: [biometric, local-auth, keystore, keychain]
     description: >
       생체·기기 자격증명·앱 자체 PIN 등 로컬 인증을 이벤트(콜백) 기반의 불리언 판정으로 구현해 보호 대상 자원에 암호학적으로 결속하지
@@ -184,34 +234,73 @@ items:
       결속, 인증 유효 기간 설정, FingerprintManager 등 구버전 API, iOS LAContext evaluatePolicy 와 SecAccessControl 보호 Keychain 항목의
       결속, 앱 자체 PIN 의 서버 측 검증 여부.
     howto: |
-      [공통] 로컬 인증으로 보호되는 기능(앱 잠금 해제, 결제 확인, 저장된 자격증명 사용) 을 식별한 뒤 인증을 거치지 않거나 실패하도록 조작했을 때 기능이 동작하는지 실증. 인증 성공 콜백 조작으로 우회되면 취약, 키 복호화·서명 실패로 기능이 차단되면 양호. 앱 자체 PIN 은 서버 검증 또는 Keystore/Keychain 결속 없이 로컬 비교만 하는지 확인.
-      [Android] MASTG-TEST-0327: jadx 소스에서 BiometricPrompt.authenticate(promptInfo) 가 CryptoObject 없이 호출되는지, onAuthenticationSucceeded 에서 result.getCryptoObject() 의 Cipher/Signature 를 실제 복호화·서명에 사용하는지, FingerprintManager(Compat) 사용 여부 확인. KeyGenParameterSpec.Builder 에 setUserAuthenticationRequired(true) 적용 여부 확인(등록 변경 무효화는 AUTH-06 연계). MASTG-TEST-0329: setUserAuthenticationRequired(false) 또는 인증 요구 없이 생성된 키로 민감 데이터를 복호화하는지 확인. MASTG-TEST-0330: setUserAuthenticationValidityDurationSeconds(양수) 또는 setUserAuthenticationParameters(timeout 양수) 로 인증 유효 기간이 길게 설정되었는지 확인(기본값은 매 사용 시 인증). 동적: authenticate 호출의 CryptoObject 결속·확인 요구·유효 기간 설정은 hook.observe(biometric_android) 증적으로 확인하고, onAuthenticationSucceeded 직접 호출·판정 메서드 반환값 조작 후 보호 기능 동작 여부는 운영자가 hooks/ 에 둔 technique 스크립트 또는 objection 으로 실증(적용 중 판정 보류).
-      [iOS] MASTG-TEST-0266: 소스·바이너리에서 LAContext.evaluatePolicy(_:localizedReason:reply:) 의 성공 분기에서 바로 기능을 허용하는지, 민감 데이터가 SecAccessControlCreateWithFlags(kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .biometryCurrentSet 또는 .userPresence) 로 보호된 Keychain 항목(SecItemCopyMatching 시 인증 자동 요구) 에 저장되는지 확인. `strings`/`otool -ov` 로 evaluatePolicy:localizedReason:reply:, canEvaluatePolicy:error:, SecAccessControlCreateWithFlags 참조 확인. MASTG-TEST-0267: evaluatePolicy 와 SecAccessControlCreateWithFlags 호출 관계는 hook.observe(biometric_ios) 증적으로 확인하고, reply(true, nil) 조작 시 보호 기능이 열리는지는 운영자 technique 스크립트 또는 objection 으로 실증. Keychain 결속 구현이면 SecItemCopyMatching 이 errSecAuthFailed 또는 errSecUserCanceled 로 실패해야 양호.
-      [자동] hook.observe(biometric_ios, biometric_android) 가 LAContext.evaluatePolicy, SecAccessControlCreateWithFlags, BiometricPrompt.authenticate 의 CryptoObject 결속, KeyGenParameterSpec 인증 설정을 30초 주기로 집계해 evaluatePolicy 성공 분기만으로 허용하는 이벤트 기반 인증(event-bound, 같은 세션에 keychain-bound 없음)은 취약, Keychain 결속과 동시 관측 또는 CryptoObject 미결속·확인 생략·인증 유효 기간 양수(no-cryptoobject, no-confirmation, validity-positive)는 확인필요, 인증 호출이 전부 CryptoObject 결속(cryptoobject)이면 양호, 판정 근거가 아닌 키 인증 조건 설정 등은 판정에서 제외(other_status: ignore)하고 세션 120초 이상 미관측은 양호로 1차 판정(MASTG-TEST-0267/0327/0329/0330). 운영자가 hooks/ 에 둔 technique 스크립트(bypass_biometric_* 등) 적용 중에는 판정 보류. 잔여 수동 단계: 보호 자원별 결속 여부 확정, 콜백 조작 우회 실증.
+      [공통] 앱 설정·로그인·결제 화면에 앱 잠금, 생체 인증, 자체 PIN 이 있는지 먼저 확인하고 하나도 없으면 해당없음. 로컬 인증으로 보호되는 기능(앱 잠금 해제, 결제 확인, 저장된 자격증명 사용) 을 식별한 뒤 인증을 거치지 않거나 실패하도록 조작했을 때 기능이 동작하는지 실증. 인증 성공 콜백 조작으로 우회되면 취약, 키 복호화·서명 실패로 기능이 차단되면 양호. 앱 자체 PIN 은 서버 검증 또는 Keystore/Keychain 결속 없이 로컬 비교만 하는지 확인. 소스 검색은 PIN·패스코드 이름이 남은 검증 함수와 비교식(equals, Intrinsics.areEqual, ==)만 찾으므로 난독화로 이름이 사라진 앱은 PIN 입력 화면의 클릭 처리 코드를 직접 추적.
+      [공통] PIN·비밀번호 정책: (1) 최소 길이와 문자 종류 조건이 있는지, 반복·연속 숫자(000000, 123456)와 생일·전화번호 같은 쉬운 값을 거부하는지 확인. (2) 틀린 값을 10회 이상 입력해 잠금이나 늘어나는 대기 시간이 생기는지 확인하고, 앱 재시작·기기 시각 변경 뒤에도 횟수가 유지되는지 확인. 앱 데이터를 지운 뒤의 횟수는 서버로 확인하는 PIN 이거나 지운 뒤에도 세션·보호 데이터가 남는 앱에서만 확인(단말에서만 확인하는 PIN 은 PIN 과 보호 데이터가 함께 지워져 대입할 대상이 없음). (3) 서버로 확인하는 PIN 은 Burp 로 인증 요청을 반복 전송해 서버도 횟수를 제한하는지 확인. 시도 횟수 제한이 없거나 위 방법으로 초기화되면 취약. 횟수는 제한되지만 (1) 의 쉬운 값을 받아 주면 취약으로 보지 않고 정책 강화를 권고로 기록.
+      [Android] MASTG-TEST-0327: jadx 소스에서 BiometricPrompt.authenticate(promptInfo) 가 CryptoObject 없이 호출되는지, onAuthenticationSucceeded 에서 result.getCryptoObject() 의 Cipher/Signature 를 실제 복호화·서명에 사용하는지, FingerprintManager(Compat) 사용 여부 확인. KeyGenParameterSpec.Builder 에 setUserAuthenticationRequired(true) 적용 여부 확인(등록 변경 무효화는 AUTH-06 연계). MASTG-TEST-0329: setUserAuthenticationRequired(false) 또는 인증 요구 없이 생성된 키로 민감 데이터를 복호화하는지 확인. MASTG-TEST-0330: setUserAuthenticationValidityDurationSeconds(양수) 또는 setUserAuthenticationParameters(timeout 양수) 로 인증 유효 기간이 길게 설정되었는지 확인(기본값은 매 사용 시 인증). 동적: authenticate 호출의 CryptoObject 결속·확인 요구·유효 기간 설정은 hook.observe(biometric_android) 증적으로 확인하고, onAuthenticationSucceeded 직접 호출·판정 메서드 반환값 조작 후 보호 기능 동작 여부는 운영자가 hooks/ 에 둔 technique 스크립트 또는 `frida -U -f <pkg> -l fingerprint-bypass.js`(authenticate 호출을 가로채 CryptoObject 없이 성공 콜백을 부르는 공개 스크립트, WithSecure android-keystore-audit) 로 실증(적용 중 판정 보류).
+      [iOS] MASTG-TEST-0266: 소스·바이너리에서 LAContext.evaluatePolicy(_:localizedReason:reply:) 의 성공 분기에서 바로 기능을 허용하는지, 민감 데이터가 SecAccessControlCreateWithFlags(kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .biometryCurrentSet 또는 .userPresence) 로 보호된 Keychain 항목(SecItemCopyMatching 시 인증 자동 요구) 에 저장되는지 확인. `strings`/`otool -ov` 로 evaluatePolicy:localizedReason:reply:, canEvaluatePolicy:error:, SecAccessControlCreateWithFlags 참조 확인. MASTG-TEST-0267: evaluatePolicy 와 SecAccessControlCreateWithFlags 호출 관계는 hook.observe(biometric_ios) 증적으로 확인하고, reply(true, nil) 조작 시 보호 기능이 열리는지는 운영자 technique 스크립트 또는 objection `ios ui biometrics_bypass` 로 실증. Keychain 결속 구현이면 SecItemCopyMatching 이 errSecAuthFailed 또는 errSecUserCanceled 로 실패해야 양호.
+      [자동] hook.observe(biometric_ios, biometric_android) 가 LAContext.evaluatePolicy, SecAccessControlCreateWithFlags, BiometricPrompt.authenticate 의 CryptoObject 결속, KeyGenParameterSpec 인증 설정을 30초 주기로 집계해 evaluatePolicy 성공 분기만으로 허용하는 이벤트 기반 인증(event-bound, 같은 세션에 keychain-bound 없음)은 취약, Keychain 결속과 동시 관측 또는 CryptoObject 미결속·확인 생략·인증 유효 기간 양수(no-cryptoobject, no-confirmation, validity-positive)는 확인필요, 인증 호출이 전부 CryptoObject 결속(cryptoobject)이면 보조 근거(미수행 인증 경로 미확인), 판정 근거가 아닌 키 인증 조건 설정 등은 판정에서 제외(other_status: ignore)하고 세션 120초 이상 미관측은 보조 근거(단독으로는 확인필요)로 1차 판정(MASTG-TEST-0267/0327/0329/0330). 운영자가 hooks/ 에 둔 technique 스크립트(bypass_biometric_* 등) 적용 중에는 판정 보류. 잔여 수동 단계: 보호 자원별 결속 여부 확정, 콜백 조작 우회 실증.
+      [판정] 성공 콜백을 조작해 보호 기능이 열리거나 자체 PIN 의 시도 횟수 제한이 없거나 초기화되면 취약. 조작해도 키 복호화·서명이나 서버 검증에서 막히고 시도 횟수가 제한되면 양호, 로컬 인증 기능이 없으면 해당없음.
     checks:
       - name: source.grep
         params:
           mode: match_is_review
+          support_only: true
+          app_code_only: true                                    # SDK 스텁(android.hardware.biometrics)과 로그인 SDK 의 참조는 앱의 로컬 인증이 아니다
           fail_summary: 로컬 인증 API 사용 흔적 → CryptoObject/Keychain 결속 여부와 인증 유효 기간 확인
-          pass_summary: 로컬 인증 API 참조 없음 → 로컬 인증 미사용이면 해당없음, 사용 시 바이너리·동적 점검으로 확인
+          pass_summary: 로컬 인증 API 참조·앱 자체 PIN 검증 코드 없음 → 로컬 인증 미사용이면 해당없음, 사용 시 바이너리·동적 점검으로 확인
           exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, conscrypt, bouncycastle, spongycastle, google, apache, squareup, facebook, tink, Pods, Carthage, SourcePackages]
           exclude_prefixes: [kotlin, kotlinx, sources/kotlin, sources/kotlinx]
           patterns:
             - {regex: 'FingerprintManager(Compat)?\b', desc: 구버전 FingerprintManager API (CryptoObject 결속·폴백 정책 확인)}
             - {regex: '\.authenticate\(\s*(promptInfo|prompt|info|authPrompt|biometricPrompt)[A-Za-z0-9_]*\s*\)', desc: CryptoObject 없는 BiometricPrompt.authenticate 호출 추정, flags: i}
+            - {regex: '\.\s{0,20}authenticate\s{0,20}\(\s{0,60}(?:\([\w.]{1,80}\)\s{0,5})?null\s{0,20},(?:[^,;()]|\([^,;()]{0,80}\)){1,120},(?:[^,;()]|\([^,;()]{0,80}\)){1,120},', multiline: true, desc: CryptoObject 자리에 null 을 넘긴 지문 인증 호출}
             - {regex: 'BiometricPrompt(Compat)?\b|androidx\.biometric\b', desc: BiometricPrompt 사용 (CryptoObject 결속 여부 확인)}
             - {regex: 'setUserAuthenticationRequired\(\s*false', desc: 키 사용 시 사용자 인증 요구 비활성화}
             - {regex: 'setUserAuthenticationValidityDurationSeconds\(\s*[1-9]|setUserAuthenticationParameters\(\s*[1-9]', desc: 인증 유효 기간 설정 (기간 내 재인증 없이 키 사용)}
             - {regex: 'LAContext\b|evaluatePolicy\(|canEvaluatePolicy\(|evaluatePolicy:localizedReason:', desc: LocalAuthentication API 사용 (SecAccessControl 결속 여부 확인)}
             - {regex: '(isAuthenticated|authenticated|isUnlocked|unlocked|biometricPassed|authSuccess|isLoggedIn)\s*=\s*true\b', desc: 인증 결과 불리언 플래그 설정 (이벤트 기반 인증 추정), flags: i}
+          review_summary: 앱 자체 PIN·패스코드 검증 코드 발견 → 서버 검증 또는 Keystore·Keychain 결속 없이 단말에서만 비교하는지 확인
+          # PIN 검증 코드는 인증이 안전하다는 근거가 아니므로 확인필요로만 쓴다. 같은 정규식을 AUTH-07 에도 둔다 (함께 수정)
+          review_patterns:
+            - regex: '(?:(?<!\w)(?P<v>check|verify|validate|confirm|compare|match(?:es)?|authenticate|(?:unlock|log_?[iI]n)_?(?:[Ww]ith|[Bb]y)|is_?(?:[Ii]n)?(?:[Vv]alid|[Cc]orrect))\w{0,30}?|)(?:(?<![A-Za-z])[mt]?pin|[MT]pin|P(?:in|IN)|[Pp]ass_?[cC]ode|PASS_?CODE)(?:_?[cC]ode|_?CODE)?(?![a-z])(?(v)\w{0,20}?|\w{0,12}?(?:[Cc]orrect|[Vv]alid|[Mm]atch|[Ee]qual|[Vv]erif|[Cc]heck)\w{0,16}?)(?:\$\w{1,40}){0,3}\s*(?:\(|:\s*\(|[=:]\s*(?:async\s*)?(?:function\b|\([^()\n]{0,60}\)\s*=>))|\b(?:verify|checkpw|check|validate|authenticate|unlock)\((?:[^();\n]{1,60},)?\s*[\w$.]{0,40}?(?:(?<![A-Za-z])[mt]?pin|[MT]pin|P(?:in|IN)|[Pp]ass_?[cC]ode|PASS_?CODE)(?:_?[cC]ode|_?CODE)?(?![a-z])\w{0,16}(?:\.(?:toString|toCharArray|getBytes|encodeToByteArray|trim)\([\w.]{0,40}\)){0,2}\s*[,)]|(?:(?<![A-Za-z])[mt]?pin|[MT]pin|P(?:in|IN)|[Pp]ass_?[cC]ode|PASS_?CODE)(?:_?[cC]ode|_?CODE)?(?![a-z])(?:Lock|Manager|Stor(?:e|age)|Repository|Checker|Validator|Verifier|Helper|Utils?)(?:\(\))?\??\.(?:INSTANCE\.)?(?:verify|check\(|validate|is(?:Correct|Valid)|matches|compare|authenticate|unlock)'
+              safe:
+                - '(?<![\w$])[\w$]{0,40}?(?:(?i:cert|ssl|tls|spki|publickey|gpio|marker|mapping|map_?pin)|SPIN|PIN(?!CODE)[A-Z](?![a-z]))[\w$]{0,40}'
+                - '(?<![\w$])[\w$]{0,40}?(?:Has|Needs?|Should|Requires?)(?![a-z])\w{0,40}'
+                - '(?<![\w$])[\w$]{0,40}?(?i:pin|passcode)(?:[cC]ode)?_?(?i:(?:is|has|was)?_?(?:set|enter|exist|enabl|requir|creat|config|regist|avail|empty|fill|length|format|strength|polic|visib|need|stored|saved|enrol|stat|mode|count|attempt|retr|expir|complet))\w{0,40}'
+                - '(?<![\w$])[\w$]{0,40}?(?i:pin|passcode|verify|check|validate)\w{0,20}\s*\([^(){};]{0,120}?(?i:cert|(?<!key)chain|spki|ssl|trust(?!\w{0,8}device)|hostname|publickey)'
+              desc: 앱 자체 PIN·패스코드 검증 함수 (서버 검증·키 결속 여부 확인)
+            - regex: '(?:(?=(?:(?<![A-Za-z])[mt]?pin|[MT]pin|P(?:in|IN)|[Pp]ass_?[cC]ode|PASS_?CODE)(?:_?[cC]ode|_?CODE)?(?![a-z])[\w$]{0,16}(?:\([^()\n]{0,60}\))?(?:[?!]{0,2}\.(?:text|value|toString|trim|orEmpty|hash|get(?:Text|Value|Bytes)?|to(?:ByteArray|Int))(?:\([^()\n]{0,40}\))?){0,4}(?:"?\s*(?:,[^()\n]{0,60})?\)){0,2}(?:\s*[!=]==?(?!=)|\s+isEqualToString:|[?!]{0,2}\.(?:equals(?:IgnoreCase)?|contentEquals)(?:\$default)?\()(?!\s*(?:\(\s*[\w.$]{1,40}\s*\)\s*)?(?:null\b|nil\b|undefined\b|void 0\b|![01]\b|true\b|false\b|@?["\''](?:[^"\''\n]{0,2}|[A-Za-z_]{3,4})["\'']|-?\d{1,3}\b|\.\w)))|(?P<r>(?:[!=]==?(?!=)|\bisEqualToString:|\b(?:areEqual|isEqual|(?:equals(?:IgnoreCase)?|contentEquals)(?:\$default)?)\((?:(?!\s*(?:\(\s*[\w.$]{1,40}\s*\)\s*)?(?:null\b|nil\b|undefined\b|void 0\b|![01]\b|true\b|false\b|@?["\''](?:[^"\''\n]{0,2}|[A-Za-z_]{3,4})["\'']|-?\d{1,3}\b|\.\w))(?:[^();]|\((?:[^()]|\([^()]{0,80}\)){0,80}\)){1,100}?,)?)\s*(?:\(\s*[\w.$]{1,40}\s*\)\s*)?(?!\.)(?:[\w$]{1,40}(?:\(\))?[?!]{0,2}\.){0,4}(?P<w>(?:new )?[\w$.]{1,40}\((?:[\w$.]{1,40}, ?)?"?)?[\w$.]{0,40}?))(?P<use>(?:(?<![A-Za-z])[mt]?pin|[MT]pin|P(?:in|IN)|[Pp]ass_?[cC]ode|PASS_?CODE)(?:_?[cC]ode|_?CODE)?(?![a-z]))(?(r)[\w$]{0,16}(?:\([^()\n]{0,60}\))?(?:[?!]{0,2}\.(?:text|value|toString|trim|orEmpty|hash|get(?:Text|Value|Bytes)?|to(?:ByteArray|Int))(?:\([^()\n]{0,40}\))?){0,4}(?(w)"?\s*(?:,[^()\n]{0,60})?\))(?=\s*(?:,(?!\s*(?:\(\s*[\w.$]{1,40}\s*\)\s*)?(?:null\b|nil\b|undefined\b|void 0\b|![01]\b|true\b|false\b|@?["\''](?:[^"\''\n]{0,2}|[A-Za-z_]{3,4})["\'']|-?\d{1,3}\b|\.\w))|[]);{}&|?:+]|->|else\b|$)))'
+              safe:
+                - '(?<![\w$])[\w$]{0,40}?(?:(?i:cert|ssl|tls|spki|publickey|gpio|marker|mapping|map_?pin)|SPIN|PIN(?!CODE)[A-Z](?![a-z]))[\w$]{0,40}'
+                - '(?<![\w$])[\w$]{0,40}?(?i:pin|passcode)[\w$]{0,24}?(?i:length|len|size|count|state|status|mode|type|set|enabled|visible|entered|required|attempts?|retry|tries|left|error|id|idx|index|position|yn|request|screen|step|dialog|fragment|button|btn|flag|label|title|time|date|version|max|min|key|name|tag|list|(?:error|result|request|req)_?code)\b'
+                - '(?<![\w$])[\w$]{0,40}?(?i:pin|passcode)[\w$]{0,24}?(?i:view|edittext|field|layout)\b(?!(?:\(\))?\??\.(?:getText|text))'
+                - '(?<![\w$])(?:is|has)_?(?i:pin|passcode)\b'
+                - '(?<!String\()\b(?:\w{1,30}_)?(?:KEY|EXTRA|REQUEST|RC|MODE|TYPE|ACTION|STATE|STEP|SCREEN|TAG|ID|ARG|ROUTE|MENU|TAB|CMD|EVENT|HAS|IS|NEED|USE|ERROR|ERR|RESULT|STATUS|WRONG|INVALID|INCORRECT)_(?:\w{1,30}_)?(?:PIN|PASSCODE)\w{0,30}'
+                - '\b(?!\w{0,40}(?:Const|Config|Pref|Stor|Session|Manager|Cache|Vault|Repo|Setting|Secret|Cred|Holder|Data)|\w{0,40}(?:Common|Globals?|Utils?|User|App|Application)\.)[A-Z]\w{0,40}\.(?:PIN|[Pp]in|PASSCODE|[Pp]ass[cC]ode)\b(?!\()'
+                - '(?:(?<![\w$.])[\w$.]{0,60}?(?i:type|mode|method|kind|state|status|screen|step|action|route|tag|id|category|option|view|field|focus|key|name|(?:error|result|request|status)_?code|event|command|page|tab)(?:\(\))?\s*(?:[!=]==?|\??\.equals\()|\b(?:areEqual|equals)\(\s*[\w$.]{0,60}?(?i:type|mode|method|kind|state|status|screen|step|action|route|tag|id|category|option|view|field|focus|key|name|(?:error|result|request|status)_?code|event|command|page|tab)(?:\(\))?\s*,)[^;&|{\n]{0,120}'
+                - '\bthis\.([\w$]{1,40})\s*(?:,|[!=]==?)\s*(?:\(\([\w.$]{1,80}\)\s*[\w$]{1,40}\)|(?!this\b)[\w$]{1,40})\.\1\b'
+                - '(?<![\w$])([\w$]{1,40})(?:\s*[!=]==?\s*|,\s*|\.equals\(\s*)(?:that|other|o|obj)\.(?:\1|get\w{1,40}\(\))'
+                - '(?:\b(?:null|undefined|void 0)|![01]|"")\s*(?:[!=]==?\s*|\.equals\(\s*)[\w$.]{1,80}'
+                - '\bR\.\w{1,20}\.\w{1,80}'
+                - '\A(?!(?s:.{200000}))(?:(?=(?s:.*?)\b(?:CertificatePinner|SubjectPublicKeyInfo|SecTrust\w*|LatLng|GoogleMap)\b)|(?=(?s:.*?)\.getPublicKey\(\))(?=(?s:.*?)(?:\bX509|TrustManager|\bSSL)))(?s:.*)'
+              desc: PIN·패스코드 값의 단말 내 비교 (서버 검증·키 결속 여부 확인)
+            - regex: '\b(?:String|val|var|int|let|const)\s+(?P<name>[\w$]{1,40})[^=;\n]{0,20}=[^;\n]{0,80}?\b(?:get(?:String|Int|Item(?:Async)?)|decode(?:String|Int))\((?![^();\n]{0,40}?(?i:cert|ssl|tls|spki))[^();\n]{0,40}?(?:(?<![A-Za-z])[mt]?pin|[MT]pin|P(?:in|IN)|[Pp]ass_?[cC]ode|PASS_?CODE)(?:_?[cC]ode|_?CODE)?(?![a-z])(?:_?(?i:hash|value|sha\d*|md5|enc\w{0,8}|digest|data|number))?"?\s*[,)](?s:.{0,240}?)(?P<use>(?=[acei])\b(?:areEqual|isEqual|(?:equals(?:IgnoreCase)?|contentEquals)(?:\$default)?)\((?:[^;\n]{1,100}?,)?\s*(?:\(\s*[\w.$]{1,40}\s*\)\s*)?(?P=name)\s*[,)]|(?<![\w$.])(?P=name)(?:\.(?:equals(?:IgnoreCase)?|contentEquals)(?:\$default)?\(|\s*[!=]==?)(?!\s*(?:\(\s*[\w.$]{1,40}\s*\)\s*)?(?:null\b|nil\b|undefined\b|void 0\b|![01]\b|true\b|false\b|@?["\''](?:[^"\''\n]{0,2}|[A-Za-z_]{3,4})["\'']|-?\d{1,3}\b|\.\w))|(?=[!=])[!=]==?\s*(?P=name)\b(?!\.))'
+              safe:
+                - '(?:\b(?:null|undefined|void 0)|![01]|"")\s*(?:[!=]==?\s*|\.equals\(\s*)[\w$.]{1,80}'
+                - '\A(?!(?s:.{200000}))(?:(?=(?s:.*?)\b(?:CertificatePinner|SubjectPublicKeyInfo|SecTrust\w*|LatLng|GoogleMap)\b)|(?=(?s:.*?)\.getPublicKey\(\))(?=(?s:.*?)(?:\bX509|TrustManager|\bSSL)))(?s:.*)'
+              desc: 저장된 PIN·패스코드를 읽어 단말에서 비교 (서버 검증·키 결속 여부 확인)
       - name: ios.binary_strings
         params:
+          support_only: true
           mode: match_is_review
+          linked_frameworks: [LocalAuthentication, _LocalAuthentication_SwiftUI, LocalAuthenticationEmbeddedUI]
           fail_summary: LocalAuthentication 참조 → SecAccessControlCreateWithFlags 참조 유무로 Keychain 결속 여부 추정, Frida 로 우회 실증
           pass_summary: LocalAuthentication 참조 없음 → 로컬 인증 미사용 추정
           patterns:
             - {regex: 'evaluatePolicy:localizedReason:reply:|canEvaluatePolicy:error:|LAContext', desc: LocalAuthentication 셀렉터 참조}
             - {regex: 'SecAccessControlCreateWithFlags', desc: SecAccessControl 생성 API 참조 (Keychain 결속 구현 가능성)}
+            - regex: '(?<![A-Za-z])LA(?:Context|Right|Secret|PersistedRight|PublicKey|PrivateKey|Authentication|Biometry|Environment|DomainState)|\$s\d+_?LocalAuthentication'
+              desc: LocalAuthentication 클래스 참조
       - name: hook.observe
         interval: 30
         timeout: 30
@@ -226,7 +315,7 @@ items:
           suspend_on: [bypass_biometric_*]
           summary_fail: "LAContext.evaluatePolicy 호출 {k}건, 사용자 존재 플래그를 가진 SecAccessControlCreateWithFlags 0건 → 이벤트 기반 인증, 콜백 조작으로 우회 가능"
           summary_review: "evaluatePolicy 와 Keychain 접근 제어 결속 동시 관측 또는 BiometricPrompt CryptoObject 미결속·확인 생략·인증 유효 시간 양수 {k}건 → 보호 자원별 결속 여부 수동 확인"
-          summary_pass: "BiometricPrompt·FingerprintManager 인증 {k}건 전부 CryptoObject 결속 → 인증 결과가 키 사용과 암호학적으로 결속"
+          summary_pass: "BiometricPrompt·FingerprintManager 인증 {k}건 전부 CryptoObject 결속 → 관측된 인증은 키 사용과 암호학적으로 결속, 수행하지 않은 인증 경로는 수동 확인"
           absent_summary: "로컬 인증 호출(evaluatePolicy·BiometricPrompt) 미관측 또는 키 인증 조건·Keychain 접근 제어 결속만 관측(세션 {s}초) → 수행한 기능 범위에서 이벤트 기반 인증 미확인, 생체 인증 화면 수행 후 재평가"
     refs: [https://mas.owasp.org/MASWE/MASVS-AUTH/MASWE-0020/]
 
@@ -240,6 +329,7 @@ items:
     platform: [android, ios]
     severity: medium
     method: hybrid
+    manual_list: true
     tags: [biometric, fallback, device-credential]
     description: >
       민감 거래의 인증이 생체 인증에서 PIN·패턴·비밀번호 등 기기 자격증명으로 조용히 폴백되도록 허용하는 약점 (MASWE-0021).
@@ -248,13 +338,15 @@ items:
       iOS LAPolicy 종류와 SecAccessControl 플래그(userPresence·devicePasscode 결합) 설정.
     howto: |
       [공통] 송금·결제·비밀번호 변경 등 민감 거래의 인증 프롬프트에 비밀번호·PIN 사용 등 폴백 버튼이 표시되는지, 생체 인증 실패를 반복한 뒤 자동으로 기기 자격증명 입력으로 전환되는지, 생체 미등록 기기에서 거래가 가능한지 확인. 민감 거래는 생체 전용 또는 서버 측 추가 인증 결합이 권장됨.
-      [Android] MASTG-TEST-0326: jadx 소스에서 PromptInfo.Builder.setAllowedAuthenticators 에 DEVICE_CREDENTIAL 포함 여부, setDeviceCredentialAllowed(true), KeyguardManager.createConfirmDeviceCredentialIntent, KeyGenParameterSpec.setUserAuthenticationParameters 의 AUTH_DEVICE_CREDENTIAL 사용 여부 확인. 민감 거래 경로는 BIOMETRIC_STRONG 단독 지정이 권장됨. 동적: setAllowedAuthenticators 인자는 hook.observe(biometric_android) 증적으로 기록하고 생체 인증 5회 실패 후 프롬프트 동작 관찰.
+      [Android] MASTG-TEST-0326: jadx 소스에서 PromptInfo.Builder.setAllowedAuthenticators 에 DEVICE_CREDENTIAL 포함 여부, setDeviceCredentialAllowed(true), KeyguardManager.createConfirmDeviceCredentialIntent, KeyGenParameterSpec.setUserAuthenticationParameters 의 AUTH_DEVICE_CREDENTIAL 사용 여부 확인. 디컴파일 코드에는 상수가 숫자로 남음: setAllowedAuthenticators 의 32768(DEVICE_CREDENTIAL)·32783(STRONG 포함)·33023(WEAK 포함)은 폴백 허용, 15·255 는 생체 전용이며 setUserAuthenticationParameters 의 두 번째 인자 1·3 은 기기 자격증명 포함, 2 는 생체 전용. 인증 유형을 받지 않는 setUserAuthenticationValidityDurationSeconds 는 값이 양수이면 그 시간 안의 기기 자격증명 인증으로도 키가 풀리고 -1 이면 생체 전용. 민감 거래 경로는 BIOMETRIC_STRONG 단독 지정이 권장됨. 동적: setAllowedAuthenticators 인자는 hook.observe(biometric_android) 증적으로 기록하고 생체 인증 5회 실패 후 프롬프트 동작 관찰.
       [iOS] MASTG-TEST-0268: 소스·바이너리에서 LAPolicy.deviceOwnerAuthentication(패스코드 폴백 포함) 과 .deviceOwnerAuthenticationWithBiometrics(생체 전용) 중 어느 정책을 쓰는지, SecAccessControlCreateWithFlags 의 .userPresence·.devicePasscode·.or 결합(패스코드 허용) 여부, localizedFallbackTitle 설정 여부 확인. MASTG-TEST-0269: evaluatePolicy 의 policy 인자(1=deviceOwnerAuthenticationWithBiometrics, 2=deviceOwnerAuthentication) 는 hook.observe(biometric_ios) 증적으로 기록하고 민감 거래에서 폴백 버튼 표시·동작 여부 실증.
-      [자동] hook.observe(biometric_ios, biometric_android) 가 SecAccessControlCreateWithFlags 플래그, LAContext evaluatePolicy 의 정책 인자, PromptInfo.Builder.setAllowedAuthenticators 인자를 30초 주기로 집계해 UserPresence/DevicePasscode 플래그(fallback-passcode)는 취약, DEVICE_CREDENTIAL 포함 또는 deviceOwnerAuthentication 평가(device-credential, event-bound)는 확인필요, BiometryCurrentSet/BiometryAny 단독 플래그 또는 DEVICE_CREDENTIAL 미포함 BiometricPrompt·키 인증 조건(biometry-current-set, biometry-any, biometric)만 관측되면 양호로 1차 판정(MASTG-TEST-0269/0326). 대체 버튼 문구 설정 등 판정 근거가 아닌 호출은 제외(other_status: ignore)하고 근거가 없으면 확인필요. 잔여 수동 단계: 관측된 설정이 민감 거래 경로에 적용되는지 확정, 생체 5회 실패 후 프롬프트 동작 관찰.
+      [자동] hook.observe(biometric_ios, biometric_android) 가 SecAccessControlCreateWithFlags 플래그, LAContext evaluatePolicy 의 정책 인자, PromptInfo.Builder.setAllowedAuthenticators 인자, 키의 인증 유형·유효 시간(setUserAuthenticationParameters·setUserAuthenticationValidityDurationSeconds)을 30초 주기로 집계해 UserPresence/DevicePasscode 플래그(fallback-passcode)는 취약, DEVICE_CREDENTIAL 포함(유효 시간을 -1 이 아닌 값으로 지정해 기기 자격증명으로도 풀리는 키 포함) 또는 deviceOwnerAuthentication 평가(device-credential, event-bound)는 확인필요, BiometryCurrentSet/BiometryAny 단독 플래그 또는 DEVICE_CREDENTIAL 미포함 BiometricPrompt·키 인증 조건(biometry-current-set, biometry-any, biometric)만 관측되면 보조 근거(단독으로는 확인필요)로 1차 판정(MASTG-TEST-0269/0326). 대체 버튼 문구 설정 등 판정 근거가 아닌 호출은 제외(other_status: ignore)하고 근거가 없으면 확인필요. 잔여 수동 단계: 관측된 설정이 민감 거래 경로에 적용되는지 확정, 생체 5회 실패 후 프롬프트 동작 관찰.
+      [판정] 민감 거래를 기기 PIN·패턴·비밀번호만으로 승인할 수 있으면 취약. 생체 전용이거나 폴백에 서버 측 추가 인증이 결합되면 양호, 생체 인증으로 승인하는 민감 거래가 없으면 해당없음.
     checks:
       - name: source.grep
         params:
           mode: match_is_review
+          support_only: true
           fail_summary: 비생체 폴백 허용 설정 흔적 → 민감 거래 경로에 적용되는지 확인
           pass_summary: 기기 자격증명 폴백 설정 흔적 없음 → 프롬프트 동작은 동적 점검으로 확인
           exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, conscrypt, bouncycastle, spongycastle, google, apache, squareup, facebook, tink, Pods, Carthage, SourcePackages]
@@ -262,19 +354,44 @@ items:
           patterns:
             - {regex: 'AUTH_DEVICE_CREDENTIAL\b', desc: Keystore 키 인증 유형에 기기 자격증명 포함}
             - {regex: 'DEVICE_CREDENTIAL\b', desc: 허용 인증 수단에 DEVICE_CREDENTIAL 포함 (기기 자격증명 폴백)}
+            - {regex: 'setAllowedAuthenticators\(\s*(?:32768|32783|33023|0x0*(?:8000|800[fF]|80[fF][fF]))\s*\)', desc: 허용 인증 수단 상수에 기기 자격증명 포함 (32768·32783·33023)}
+            - {regex: 'setUserAuthenticationParameters\((?:[^()\n;]|\([^()\n]{0,80}\)){1,120}?,\s*[13]\s*\)', desc: Keystore 키 인증 유형 상수에 기기 자격증명 포함 (1·3)}
+            - {regex: 'setUserAuthenticationValidityDurationSeconds\(\s*[1-9]', desc: 키 인증 유효 시간이 양수 (기간 안에는 기기 자격증명 인증으로도 키 사용 가능)}
             - {regex: 'setDeviceCredentialAllowed\(\s*true', desc: 기기 자격증명 폴백 허용 (deprecated API)}
             - {regex: 'createConfirmDeviceCredentialIntent\(', desc: 기기 자격증명 확인 Intent 사용}
             - {regex: '[Dd]eviceOwnerAuthentication\b', desc: LAPolicy deviceOwnerAuthentication 정책 (패스코드 폴백 허용)}
             - {regex: 'kSecAccessControlUserPresence|\.userPresence\b|kSecAccessControlDevicePasscode|\.devicePasscode\b', desc: SecAccessControl 플래그에 패스코드 허용}
             - {regex: 'localizedFallbackTitle', desc: 폴백 버튼 제목 설정 (빈 문자열이면 숨김)}
+          usage_patterns:
+            - regex: '\bsetAllowedAuthenticators\s*\('
+              safe:
+                - '\bsetAllowedAuthenticators\s*\(\s*(?:\w+\.)*(?:15|255|0x0*[fF][fF]?|BIOMETRIC_STRONG|BIOMETRIC_WEAK)(?:\s*(?:\||\bor\b)\s*(?:\w+\.)*(?:15|255|0x0*[fF][fF]?|BIOMETRIC_STRONG|BIOMETRIC_WEAK)){0,3}\s*\)'
+              desc: 허용 인증 수단 지정 (값이 생체 전용인지 확인)
+            - regex: '\bsetUserAuthenticationParameters\s*\('
+              safe:
+                - '\bsetUserAuthenticationParameters\s*\((?:[^();]|\([^()]{0,80}\)){1,120}?,\s*(?:(?:\w+\.)*AUTH_BIOMETRIC_STRONG|2)\s*\)'
+              desc: 키 인증 유형 지정 (값이 생체 전용인지 확인)
+            - regex: '\bsetUserAuthenticationValidityDurationSeconds\s*\('
+              safe:
+                - '\bsetUserAuthenticationValidityDurationSeconds\s*\(\s*-1\s*\)'
+              desc: 키 인증 유효 시간 지정 (-1 이 아니면 기기 자격증명으로도 키 사용 가능)
+            - regex: '\bsetDeviceCredentialAllowed\s*\('
+              safe:
+                - '\bsetDeviceCredentialAllowed\s*\(\s*false\s*\)'
+              desc: 기기 자격증명 폴백 허용 여부를 변수로 지정
       - name: ios.binary_strings
         params:
+          support_only: true
           mode: match_is_review
+          linked_frameworks: [LocalAuthentication, _LocalAuthentication_SwiftUI, LocalAuthenticationEmbeddedUI]
           fail_summary: LocalAuthentication 셀렉터 참조 → 정책 인자(폴백 허용 여부) 를 동적 점검으로 확인
           pass_summary: LocalAuthentication 셀렉터 참조 없음 → 생체 인증 미사용 추정
           patterns:
             - {regex: 'localizedFallbackTitle', desc: 폴백 버튼 제목 셀렉터 참조}
             - {regex: 'evaluatePolicy:localizedReason:reply:', desc: LAContext 정책 평가 API 참조 (policy 인자 확인)}
+            - {regex: 'SecAccessControlCreateWithFlags', desc: Keychain 접근 제어 생성 API 참조 (userPresence·devicePasscode 플래그의 패스코드 허용 여부 확인)}
+            - regex: '(?<![A-Za-z])LA(?:Context|Right|Secret|PersistedRight|PublicKey|PrivateKey|Authentication|Biometry|Environment|DomainState)|\$s\d+_?LocalAuthentication'
+              desc: LocalAuthentication 클래스 참조
       - name: hook.observe
         interval: 30
         timeout: 30
@@ -286,7 +403,7 @@ items:
           other_status: ignore
           summary_fail: "SecAccessControlCreateWithFlags 에 UserPresence/DevicePasscode 플래그 {k}건 → 민감 거래가 패스코드로 폴백 가능"
           summary_review: "허용 인증 수단에 DEVICE_CREDENTIAL 포함 또는 deviceOwnerAuthentication 평가 {k}건 → 민감 거래 경로 적용 여부 확정"
-          summary_pass: "생체 전용 인증 설정만 관측(BiometryCurrentSet/BiometryAny 단독 플래그, DEVICE_CREDENTIAL 미포함 BiometricPrompt·키 인증 조건 {k}건) → 패스코드 폴백 미허용"
+          summary_pass: "생체 전용 인증 설정만 관측(BiometryCurrentSet/BiometryAny 단독 플래그, DEVICE_CREDENTIAL 미포함 BiometricPrompt·키 인증 조건 {k}건) → 관측된 설정은 패스코드 폴백 미허용, 수행하지 않은 인증 경로는 수동 확인"
           absent_summary: "패스코드 폴백 판정 근거(접근 제어 플래그·허용 인증 수단·deviceOwnerAuthentication 평가) 미관측(세션 {s}초) → 민감 거래 인증 수행 후 재점검"
     refs: [https://mas.owasp.org/MASWE/MASVS-AUTH/MASWE-0021/]
 
@@ -300,6 +417,7 @@ items:
     platform: [android, ios]
     severity: medium
     method: hybrid
+    manual_list: true
     tags: [biometric, enrollment, keystore, keychain]
     description: >
       생체 인증으로 보호되는 암호 키가 새 지문·얼굴 등록 후에도 유효하게 남아 기기 자격증명을 아는 공격자가 자신의 생체를 등록해
@@ -309,13 +427,15 @@ items:
       [공통] 테스트 계정으로 생체 보호 기능(자동 로그인, 저장 자격증명 사용, 거래 승인) 을 설정한 뒤 기기 설정에서 새 지문·얼굴을 추가 등록하고 앱으로 복귀해 보호 기능이 재인증·재설정 없이 동작하면 취약.
       [Android] MASTG-TEST-0328: jadx 소스에서 KeyGenParameterSpec.Builder.setInvalidatedByBiometricEnrollment(false) 호출 여부 확인(기본값 true, setUserAuthenticationRequired(true) 와 함께 사용 시 등록 변경으로 키 무효화). 등록 변경 후 Cipher.init 에서 KeyPermanentlyInvalidatedException 이 발생해 재설정을 요구하는지 예외 처리 경로를 소스와 hook.observe(biometric_android) 증적으로 확인. 기기 자격증명(AUTH_DEVICE_CREDENTIAL) 만 요구하는 키는 등록 변경과 무관하므로 민감 키의 인증 유형 확인.
       [iOS] MASTG-TEST-0270: 소스·바이너리에서 SecAccessControlCreateWithFlags 의 플래그가 kSecAccessControlBiometryCurrentSet(.biometryCurrentSet) 인지 kSecAccessControlBiometryAny(.biometryAny)·TouchIDAny 인지 확인하고, LAContext.evaluatedPolicyDomainState 를 저장·비교해 등록 변경을 탐지하는지 확인. MASTG-TEST-0271: 플래그 인자와 evaluatedPolicyDomainState 호출은 hook.observe(biometric_ios) 증적으로 기록하고, 새 지문 등록 후 Keychain 항목 조회가 errSecItemNotFound 로 실패(항목 무효화) 하는지 실증.
-      [자동] hook.observe(biometric_ios, biometric_android) 가 SecAccessControlCreateWithFlags 플래그와 evaluatedPolicyDomainState 비교, setInvalidatedByBiometricEnrollment 인자를 30초 주기로 집계해 BiometryAny 플래그 또는 setInvalidatedByBiometricEnrollment(false)(biometry-any, invalidate-false; 같은 세션에 biometry-current-set 이 있으면 확인필요)는 취약, BiometryCurrentSet 적용·evaluatedPolicyDomainState 비교·setInvalidatedByBiometricEnrollment(true)(biometry-current-set, domain-state-compared, invalidate-true)는 양호, 비교가 관측되지 않은 evaluatedPolicyDomainState 조회는 확인필요로 1차 판정(MASTG-TEST-0271/0328). Android 는 setInvalidatedByBiometricEnrollment 인자에 따라 invalidate-true(양호)·invalidate-false(취약) 태그로 분류. 잔여 수동 단계: 새 생체 등록 후 Keychain 조회 실패(errSecItemNotFound)·KeyPermanentlyInvalidatedException 처리 실증.
+      [자동] hook.observe(biometric_ios, biometric_android) 가 SecAccessControlCreateWithFlags 플래그와 evaluatedPolicyDomainState 비교, setInvalidatedByBiometricEnrollment 인자를 30초 주기로 집계해 BiometryAny 플래그 또는 setInvalidatedByBiometricEnrollment(false)(biometry-any, invalidate-false; 같은 세션에 biometry-current-set 이 있으면 확인필요)는 취약, BiometryCurrentSet 적용·evaluatedPolicyDomainState 비교·setInvalidatedByBiometricEnrollment(true)(biometry-current-set, domain-state-compared, invalidate-true)는 보조 근거(단독으로는 확인필요), 비교가 관측되지 않은 evaluatedPolicyDomainState 조회는 확인필요로 1차 판정(MASTG-TEST-0271/0328). Android 는 setInvalidatedByBiometricEnrollment 인자에 따라 invalidate-true(보조 근거)·invalidate-false(취약) 태그로 분류. 잔여 수동 단계: 새 생체 등록 후 Keychain 조회 실패(errSecItemNotFound)·KeyPermanentlyInvalidatedException 처리 실증.
+      [판정] 새 생체를 등록한 뒤에도 재인증·재설정 없이 보호 기능이 열리면 취약. 키가 무효화되거나 재설정을 요구하면 양호, 생체 인증으로 보호하는 기능이 없으면 해당없음.
     checks:
       - name: source.grep
         params:
           mode: match_is_fail
+          support_only: true
           fail_summary: 생체 등록 변경 시 키 유지 설정 → 새 생체 등록으로 보호 데이터 접근 가능
-          pass_summary: 키 무효화 비활성·biometryAny 패턴 없음 → biometryCurrentSet·evaluatedPolicyDomainState 적용 여부 수동 확인
+          pass_summary: 키 무효화 비활성·biometryAny 패턴 없음 → 생체 결속 키 존재 여부와 등록 변경 시 무효화(Android setInvalidatedByBiometricEnrollment, iOS biometryCurrentSet) 수동 확인
           exclude_dirs: [okhttp3, okio, retrofit2, androidx, kotlinx, conscrypt, bouncycastle, spongycastle, google, apache, squareup, facebook, tink, Pods, Carthage, SourcePackages]
           exclude_prefixes: [kotlin, kotlinx, sources/kotlin, sources/kotlinx]
           patterns:
@@ -325,6 +445,7 @@ items:
         # scope main: 생체 인증 SDK 프레임워크 내부의 evaluatedPolicyDomainState 참조를 앱 자체 구현으로 세지 않도록 주 실행파일만 검사
         params:
           mode: match_is_pass
+          support_only: true
           scope: main
           pass_summary: 주 실행파일에 생체 등록 상태 비교 API(evaluatedPolicyDomainState) 참조 발견
           absent_status: review
@@ -341,7 +462,7 @@ items:
           pass_tags: [biometry-current-set, domain-state-compared, invalidate-true]
           summary_fail: "SecAccessControlCreateWithFlags 플래그에 BiometryCurrentSet 부재 또는 setInvalidatedByBiometricEnrollment(false) {k}건 → 새 생체 등록 후에도 항목·키 접근 가능"
           summary_review: "evaluatedPolicyDomainState 조회 후 비교 미관측 또는 BiometryCurrentSet·BiometryAny 플래그 혼재 {k}건 → 생체 등록 변경 감지·키 무효화 처리 코드 확인"
-          summary_pass: "BiometryCurrentSet 플래그·evaluatedPolicyDomainState 비교·setInvalidatedByBiometricEnrollment(true) 관측 {k}건 → 생체 재등록 시 접근 무효화"
+          summary_pass: "BiometryCurrentSet 플래그·evaluatedPolicyDomainState 비교·setInvalidatedByBiometricEnrollment(true) 관측 {k}건 → 관측된 설정은 생체 재등록 시 접근 무효화, 다른 키·항목의 설정은 수동 확인"
     refs: [https://mas.owasp.org/MASWE/MASVS-AUTH/MASWE-0022/]
 
   # ---------------------------------------------------------------- MASVS-AUTH-3
@@ -355,21 +476,25 @@ items:
     platform: [android, ios]
     severity: medium
     method: hybrid
+    manual_list: true
     tags: [step-up, reauthentication]
     description: >
       이미 인증된 세션에서 송금·결제, 비밀번호·연락처 변경, 개인정보 열람 같은 민감 작업을 사용자 신원 재확인 없이 허용하는 약점 (MASWE-0023).
       잠금 해제된 기기를 잠시 확보하거나 세션 토큰을 탈취한 공격자가 민감 작업을 즉시 수행할 수 있음. 점검 범위는 민감 작업 식별,
       작업 직전 생체·PIN·OTP 등 추가 인증 요구와 서버 측 검증(클라이언트 전용 확인 여부), 재인증 후 유효 시간.
     howto: |
-      [공통] MASTG v2 테스트 미정의 → MASWE-0023 설명 기반. 로그인 후 민감 작업을 수행하며 추가 인증 프롬프트가 나타나는지, Burp 로 추가 인증 단계를 생략한 요청을 직접 전송했을 때 서버가 거부하는지(클라이언트 측 플래그만으로 통과하면 취약), 재인증 유효 시간이 작업 범위에 비해 과도하게 길지 않은지 확인. 추가 인증 수단이 로컬 생체이면 AUTH-04 의 결속 요건과 서버 측 증빙(서명·일회성 토큰) 을 함께 확인.
-      [Android] jadx 소스에서 송금·결제·설정 변경 Activity/ViewModel 의 호출 경로에 BiometricPrompt, KeyguardManager.createConfirmDeviceCredentialIntent, OTP·PIN 검증 요청이 포함되는지 확인하고, Frida 로 해당 메서드를 건너뛰었을 때 API 요청이 성공하는지 실증.
+      [공통] MASTG v2 테스트 미정의 → MASWE-0023 설명 기반. 점검할 작업: 송금·결제, 비밀번호·휴대전화 번호·이메일 변경, 인증 수단과 기기의 등록·해제, 개인정보 전체 보기와 내려받기, 회원 탈퇴. 로그인 후 각 작업을 수행하며 추가 인증 프롬프트가 나타나는지, Burp 로 추가 인증 단계를 생략한 요청을 직접 전송했을 때 서버가 거부하는지(클라이언트 측 플래그만으로 통과하면 취약), 재인증 유효 시간이 과도하게 길지 않은지 확인(송금·결제와 인증 수단 변경은 건마다 다시 요구해야 하며, 열람은 서비스 정책 시간 또는 정책이 없으면 5분을 넘겨 유지되는지 확인). 추가 인증 수단이 로컬 생체이면 AUTH-04 의 결속 요건과 서버 측 증빙(서명·일회성 토큰) 을 함께 확인.
+      [공통] 인증값의 재사용: 작업 A 에서 받은 재인증 토큰·OTP 를 (1) 다른 작업 B 의 요청, (2) 금액이나 수취인을 바꾼 요청, (3) 이미 처리된 요청의 재전송에 넣어 보내고 서버가 모두 거부하는지 확인.
+      [Android] jadx 소스에서 송금·결제·설정 변경 Activity/ViewModel 의 호출 경로에 BiometricPrompt, KeyguardManager.createConfirmDeviceCredentialIntent, OTP·PIN 검증 요청이 포함되는지 확인하고, OTP 를 단말에서 난수로 만들거나 PIN 을 단말에서만 비교하면 추가 인증으로 인정하지 않음. Frida 로 해당 메서드를 건너뛰었을 때 API 요청이 성공하는지 실증.
       [iOS] 소스·바이너리에서 민감 작업 흐름에 LAContext.evaluatePolicy, 서버 OTP 검증, SecAccessControl 보호 Keychain 항목 접근이 포함되는지 확인하고, Frida 로 재인증 단계를 우회(evaluatePolicy reply 조작, 검증 메서드 반환값 조작) 한 뒤 작업이 완료되는지 실증.
+      [판정] 추가 인증을 뺀 요청이나 다른 작업·바뀐 내용에 재사용한 인증값을 서버가 처리하면 취약. 민감 작업마다 추가 인증을 요구하고 서버가 모두 거부하면 양호, 민감 작업이 없으면 해당없음.
     checks:
       - name: source.grep
         # 로컬 인증 API 참조는 로그인 생체 인증에도 쓰여 민감 작업 적용을 증명하지 못하므로 일치·미일치 모두 확인필요 (match_is_review + absent_status review)
         params:
           mode: match_is_review
-          fail_summary: 로컬 재인증·OTP 검증·인증 결속 키 참조 발견 → 민감 작업(송금·결제·정보 변경) 호출 경로 적용 여부와 서버 측 검증 수동 확인
+          app_code_only: true                                    # SDK 스텁의 BiometricPrompt 선언은 앱의 추가 인증이 아니다
+          fail_summary: 추가 인증 관련 참조 발견 → 민감 작업(송금·결제·정보 변경) 호출 경로 적용 여부와 서버 측 검증 수동 확인
           pass_summary: 추가 인증(생체·PIN·OTP·인증 결속 키) 구현 흔적 없음 → 민감 작업 전 재인증 요구 여부를 동적 점검으로 확인
           absent_status: review
           absent_summary: 추가 인증(생체·PIN·OTP·인증 결속 키) 구현 흔적 없음 → 민감 작업 전 재인증 요구 여부를 동적 점검으로 확인
@@ -378,16 +503,52 @@ items:
           patterns:
             - {regex: 'BiometricPrompt(Compat)?\b|createConfirmDeviceCredentialIntent\(|LAContext\b|evaluatePolicy\(', desc: 로컬 재인증 API 참조}
             - {regex: '\b(verify|confirm|validate|authenticate)_?(otp|pin|mfa|2fa|two_?factor|passcode|step_?up|biometric|transaction_?(pin|otp|password))(_?code)?\s*\(|\bre-?auth(enticat(e|ion))?\s*\(', desc: OTP·PIN·재인증 검증 함수, flags: i}
-            - {regex: '"[^"]*/(otp|mfa|2fa|step-?up|re-?auth|verify-?pin|confirm-?transaction|second-?factor)[^"]*"', desc: 추가 인증 API 엔드포인트 경로, flags: i}
+            # 뷰 id·리소스 참조("@id/otp_button"), 클래스 이름("Lcom/acme/otp/A;"), JS 모듈 경로(require("./otp"))는 엔드포인트가 아니다
+            - {regex: '(?<!require\()(?<!import\()(?<!\bfrom)(?<!\bfrom )"(?!@|\?|(?-i:[()\[BCDFIJSZ]*L)[\w$/]+;|\w+(?:/\w+)+\$[\w$]+"|(?:layout|drawable|anim(?:ator|ations?)?|mipmap|raw|res)(?:-[\w-]+)?/)[^"]*/(otp|mfa|2fa|step-?up|re-?auth|verify-?pin|confirm-?transaction|second-?factor)[^"]*"', desc: 추가 인증 API 엔드포인트 경로, flags: i}
             - {regex: 'setUserAuthenticationRequired\(\s*true|BiometricPrompt\.CryptoObject|CryptoObject\s*\(', desc: 인증 결속 키·CryptoObject 사용 (민감 암호 연산 전 인증 요구)}
             - {regex: 'SecAccessControlCreateWithFlags|kSecAccessControl(UserPresence|BiometryAny|BiometryCurrentSet|DevicePasscode)|\.(userPresence|biometryAny|biometryCurrentSet|devicePasscode)\b', desc: Keychain 접근 시 사용자 인증 요구 (SecAccessControl 플래그)}
+          review_summary: 단말 코드에서 추가 인증 값(PIN·OTP)을 처리하는 부분 발견 → 서버 측 검증 없이 단말 판정만으로 통과하는지 확인
+          # 앞의 세 원소는 AUTH-04 의 PIN 정규식과 같다 (함께 수정)
+          review_patterns:
+            - regex: '(?:(?<!\w)(?P<v>check|verify|validate|confirm|compare|match(?:es)?|authenticate|(?:unlock|log_?[iI]n)_?(?:[Ww]ith|[Bb]y)|is_?(?:[Ii]n)?(?:[Vv]alid|[Cc]orrect))\w{0,30}?|)(?:(?<![A-Za-z])[mt]?pin|[MT]pin|P(?:in|IN)|[Pp]ass_?[cC]ode|PASS_?CODE)(?:_?[cC]ode|_?CODE)?(?![a-z])(?(v)\w{0,20}?|\w{0,12}?(?:[Cc]orrect|[Vv]alid|[Mm]atch|[Ee]qual|[Vv]erif|[Cc]heck)\w{0,16}?)(?:\$\w{1,40}){0,3}\s*(?:\(|:\s*\(|[=:]\s*(?:async\s*)?(?:function\b|\([^()\n]{0,60}\)\s*=>))|\b(?:verify|checkpw|check|validate|authenticate|unlock)\((?:[^();\n]{1,60},)?\s*[\w$.]{0,40}?(?:(?<![A-Za-z])[mt]?pin|[MT]pin|P(?:in|IN)|[Pp]ass_?[cC]ode|PASS_?CODE)(?:_?[cC]ode|_?CODE)?(?![a-z])\w{0,16}(?:\.(?:toString|toCharArray|getBytes|encodeToByteArray|trim)\([\w.]{0,40}\)){0,2}\s*[,)]|(?:(?<![A-Za-z])[mt]?pin|[MT]pin|P(?:in|IN)|[Pp]ass_?[cC]ode|PASS_?CODE)(?:_?[cC]ode|_?CODE)?(?![a-z])(?:Lock|Manager|Stor(?:e|age)|Repository|Checker|Validator|Verifier|Helper|Utils?)(?:\(\))?\??\.(?:INSTANCE\.)?(?:verify|check\(|validate|is(?:Correct|Valid)|matches|compare|authenticate|unlock)'
+              safe:
+                - '(?<![\w$])[\w$]{0,40}?(?:(?i:cert|ssl|tls|spki|publickey|gpio|marker|mapping|map_?pin)|SPIN|PIN(?!CODE)[A-Z](?![a-z]))[\w$]{0,40}'
+                - '(?<![\w$])[\w$]{0,40}?(?:Has|Needs?|Should|Requires?)(?![a-z])\w{0,40}'
+                - '(?<![\w$])[\w$]{0,40}?(?i:pin|passcode)(?:[cC]ode)?_?(?i:(?:is|has|was)?_?(?:set|enter|exist|enabl|requir|creat|config|regist|avail|empty|fill|length|format|strength|polic|visib|need|stored|saved|enrol|stat|mode|count|attempt|retr|expir|complet))\w{0,40}'
+                - '(?<![\w$])[\w$]{0,40}?(?i:pin|passcode|verify|check|validate)\w{0,20}\s*\([^(){};]{0,120}?(?i:cert|(?<!key)chain|spki|ssl|trust(?!\w{0,8}device)|hostname|publickey)'
+                - '\b(?i:verify|confirm|validate|authenticate)_?(?i:pin|passcode|transaction_?pin)(?:_?(?i:code))?\s*\('
+              desc: 앱 자체 PIN·패스코드 검증 함수 (서버 검증·키 결속 여부 확인)
+            - regex: '(?:(?=(?:(?<![A-Za-z])[mt]?pin|[MT]pin|P(?:in|IN)|[Pp]ass_?[cC]ode|PASS_?CODE)(?:_?[cC]ode|_?CODE)?(?![a-z])[\w$]{0,16}(?:\([^()\n]{0,60}\))?(?:[?!]{0,2}\.(?:text|value|toString|trim|orEmpty|hash|get(?:Text|Value|Bytes)?|to(?:ByteArray|Int))(?:\([^()\n]{0,40}\))?){0,4}(?:"?\s*(?:,[^()\n]{0,60})?\)){0,2}(?:\s*[!=]==?(?!=)|\s+isEqualToString:|[?!]{0,2}\.(?:equals(?:IgnoreCase)?|contentEquals)(?:\$default)?\()(?!\s*(?:\(\s*[\w.$]{1,40}\s*\)\s*)?(?:null\b|nil\b|undefined\b|void 0\b|![01]\b|true\b|false\b|@?["\''](?:[^"\''\n]{0,2}|[A-Za-z_]{3,4})["\'']|-?\d{1,3}\b|\.\w)))|(?P<r>(?:[!=]==?(?!=)|\bisEqualToString:|\b(?:areEqual|isEqual|(?:equals(?:IgnoreCase)?|contentEquals)(?:\$default)?)\((?:(?!\s*(?:\(\s*[\w.$]{1,40}\s*\)\s*)?(?:null\b|nil\b|undefined\b|void 0\b|![01]\b|true\b|false\b|@?["\''](?:[^"\''\n]{0,2}|[A-Za-z_]{3,4})["\'']|-?\d{1,3}\b|\.\w))(?:[^();]|\((?:[^()]|\([^()]{0,80}\)){0,80}\)){1,100}?,)?)\s*(?:\(\s*[\w.$]{1,40}\s*\)\s*)?(?!\.)(?:[\w$]{1,40}(?:\(\))?[?!]{0,2}\.){0,4}(?P<w>(?:new )?[\w$.]{1,40}\((?:[\w$.]{1,40}, ?)?"?)?[\w$.]{0,40}?))(?P<use>(?:(?<![A-Za-z])[mt]?pin|[MT]pin|P(?:in|IN)|[Pp]ass_?[cC]ode|PASS_?CODE)(?:_?[cC]ode|_?CODE)?(?![a-z]))(?(r)[\w$]{0,16}(?:\([^()\n]{0,60}\))?(?:[?!]{0,2}\.(?:text|value|toString|trim|orEmpty|hash|get(?:Text|Value|Bytes)?|to(?:ByteArray|Int))(?:\([^()\n]{0,40}\))?){0,4}(?(w)"?\s*(?:,[^()\n]{0,60})?\))(?=\s*(?:,(?!\s*(?:\(\s*[\w.$]{1,40}\s*\)\s*)?(?:null\b|nil\b|undefined\b|void 0\b|![01]\b|true\b|false\b|@?["\''](?:[^"\''\n]{0,2}|[A-Za-z_]{3,4})["\'']|-?\d{1,3}\b|\.\w))|[]);{}&|?:+]|->|else\b|$)))'
+              safe:
+                - '(?<![\w$])[\w$]{0,40}?(?:(?i:cert|ssl|tls|spki|publickey|gpio|marker|mapping|map_?pin)|SPIN|PIN(?!CODE)[A-Z](?![a-z]))[\w$]{0,40}'
+                - '(?<![\w$])[\w$]{0,40}?(?i:pin|passcode)[\w$]{0,24}?(?i:length|len|size|count|state|status|mode|type|set|enabled|visible|entered|required|attempts?|retry|tries|left|error|id|idx|index|position|yn|request|screen|step|dialog|fragment|button|btn|flag|label|title|time|date|version|max|min|key|name|tag|list|(?:error|result|request|req)_?code)\b'
+                - '(?<![\w$])[\w$]{0,40}?(?i:pin|passcode)[\w$]{0,24}?(?i:view|edittext|field|layout)\b(?!(?:\(\))?\??\.(?:getText|text))'
+                - '(?<![\w$])(?:is|has)_?(?i:pin|passcode)\b'
+                - '(?<!String\()\b(?:\w{1,30}_)?(?:KEY|EXTRA|REQUEST|RC|MODE|TYPE|ACTION|STATE|STEP|SCREEN|TAG|ID|ARG|ROUTE|MENU|TAB|CMD|EVENT|HAS|IS|NEED|USE|ERROR|ERR|RESULT|STATUS|WRONG|INVALID|INCORRECT)_(?:\w{1,30}_)?(?:PIN|PASSCODE)\w{0,30}'
+                - '\b(?!\w{0,40}(?:Const|Config|Pref|Stor|Session|Manager|Cache|Vault|Repo|Setting|Secret|Cred|Holder|Data)|\w{0,40}(?:Common|Globals?|Utils?|User|App|Application)\.)[A-Z]\w{0,40}\.(?:PIN|[Pp]in|PASSCODE|[Pp]ass[cC]ode)\b(?!\()'
+                - '(?:(?<![\w$.])[\w$.]{0,60}?(?i:type|mode|method|kind|state|status|screen|step|action|route|tag|id|category|option|view|field|focus|key|name|(?:error|result|request|status)_?code|event|command|page|tab)(?:\(\))?\s*(?:[!=]==?|\??\.equals\()|\b(?:areEqual|equals)\(\s*[\w$.]{0,60}?(?i:type|mode|method|kind|state|status|screen|step|action|route|tag|id|category|option|view|field|focus|key|name|(?:error|result|request|status)_?code|event|command|page|tab)(?:\(\))?\s*,)[^;&|{\n]{0,120}'
+                - '\bthis\.([\w$]{1,40})\s*(?:,|[!=]==?)\s*(?:\(\([\w.$]{1,80}\)\s*[\w$]{1,40}\)|(?!this\b)[\w$]{1,40})\.\1\b'
+                - '(?<![\w$])([\w$]{1,40})(?:\s*[!=]==?\s*|,\s*|\.equals\(\s*)(?:that|other|o|obj)\.(?:\1|get\w{1,40}\(\))'
+                - '(?:\b(?:null|undefined|void 0)|![01]|"")\s*(?:[!=]==?\s*|\.equals\(\s*)[\w$.]{1,80}'
+                - '\bR\.\w{1,20}\.\w{1,80}'
+                - '\A(?!(?s:.{200000}))(?:(?=(?s:.*?)\b(?:CertificatePinner|SubjectPublicKeyInfo|SecTrust\w*|LatLng|GoogleMap)\b)|(?=(?s:.*?)\.getPublicKey\(\))(?=(?s:.*?)(?:\bX509|TrustManager|\bSSL)))(?s:.*)'
+              desc: PIN·패스코드 값의 단말 내 비교 (서버 검증·키 결속 여부 확인)
+            - regex: '\b(?:String|val|var|int|let|const)\s+(?P<name>[\w$]{1,40})[^=;\n]{0,20}=[^;\n]{0,80}?\b(?:get(?:String|Int|Item(?:Async)?)|decode(?:String|Int))\((?![^();\n]{0,40}?(?i:cert|ssl|tls|spki))[^();\n]{0,40}?(?:(?<![A-Za-z])[mt]?pin|[MT]pin|P(?:in|IN)|[Pp]ass_?[cC]ode|PASS_?CODE)(?:_?[cC]ode|_?CODE)?(?![a-z])(?:_?(?i:hash|value|sha\d*|md5|enc\w{0,8}|digest|data|number))?"?\s*[,)](?s:.{0,240}?)(?P<use>(?=[acei])\b(?:areEqual|isEqual|(?:equals(?:IgnoreCase)?|contentEquals)(?:\$default)?)\((?:[^;\n]{1,100}?,)?\s*(?:\(\s*[\w.$]{1,40}\s*\)\s*)?(?P=name)\s*[,)]|(?<![\w$.])(?P=name)(?:\.(?:equals(?:IgnoreCase)?|contentEquals)(?:\$default)?\(|\s*[!=]==?)(?!\s*(?:\(\s*[\w.$]{1,40}\s*\)\s*)?(?:null\b|nil\b|undefined\b|void 0\b|![01]\b|true\b|false\b|@?["\''](?:[^"\''\n]{0,2}|[A-Za-z_]{3,4})["\'']|-?\d{1,3}\b|\.\w))|(?=[!=])[!=]==?\s*(?P=name)\b(?!\.))'
+              safe:
+                - '(?:\b(?:null|undefined|void 0)|![01]|"")\s*(?:[!=]==?\s*|\.equals\(\s*)[\w$.]{1,80}'
+                - '\A(?!(?s:.{200000}))(?:(?=(?s:.*?)\b(?:CertificatePinner|SubjectPublicKeyInfo|SecTrust\w*|LatLng|GoogleMap)\b)|(?=(?s:.*?)\.getPublicKey\(\))(?=(?s:.*?)(?:\bX509|TrustManager|\bSSL)))(?s:.*)'
+              desc: 저장된 PIN·패스코드를 읽어 단말에서 비교 (서버 검증·키 결속 여부 확인)
+            - regex: '(?<![A-Z])(?:Otp|OTP|[Oo]ne_?[Tt]ime_?(?:[Pp]assword|[Cc]ode|[Pp]in|PIN)|[Vv]erif(?:y|ication)_?[Cc]ode|(?<![A-Za-z])otp)(?:_?(?:[Cc]ode|CODE|[Vv]alue|[Nn]um(?:ber)?|[Ss]tr(?:ing)?|\d))?(?![\w$])(?:\s*:\s*[\w.]{1,40}\??)?\s*=(?!=)(?:[^;\n]|(?<=[(,=+{])\n|(?<![(,=+{])\n(?=\s*[.)+?:])){0,160}?(?=[rRnNsa])(?:(?:(?<![A-Za-z])|(?<=Secure)|(?<=ThreadLocal))[rR]andom(?!UUID\(\)(?:\.toString\(\))?\s*[,)])\w{0,20}\s*[(.]|[nN]ext(?:Int|Long)|shuffled?\b|arc4random)'
+              desc: 단말에서 난수로 만든 OTP 값 (서버 발급·검증 여부 확인)
+            - regex: '\b(?:generate|create|make|gen|random)_?\w{0,12}?(?:Otp|OTP|[Oo]ne_?[Tt]ime_?(?:[Pp]assword|[Cc]ode|[Pp]in|PIN)|[Vv]erif(?:y|ication)_?[Cc]ode|otp)(?:_?(?:[Cc]ode|CODE|[Vv]alue|[Nn]um(?:ber)?|[Ss]tr(?:ing)?|\d))?(?![\w$])\s*\([^()\n]{0,60}\)\s*(?::\s*\w+\??\s*|->\s*\w+\s*)?[{=](?:[^\n}]|\n(?!\s{0,4}\})|\}(?!\s*\n\s*\n)){0,300}?(?=[rRnNsa])(?:(?:(?<![A-Za-z])|(?<=Secure)|(?<=ThreadLocal))[rR]andom(?!UUID\(\)(?:\.toString\(\))?\s*[,)])\w{0,20}\s*[(.]|[nN]ext(?:Int|Long)|shuffled?\b|arc4random)'
+              desc: 단말에서 OTP 를 만드는 함수 (서버 발급·검증 여부 확인)
       - name: ios.binary_strings
         # scope main: LAContext·/mfa 류 문자열은 인증 SDK 프레임워크 바이너리에도 있어 주 실행파일의 사용만 집계.
         # 로컬 인증 API 참조는 로그인 생체 인증에도 쓰여 민감 작업 적용을 증명하지 못하므로 source.grep 과 같이 일치·미일치 모두 확인필요 (match_is_review + absent_status review)
         params:
           mode: match_is_review
           scope: main
-          fail_summary: 주 실행파일에 로컬 재인증 API·추가 인증 엔드포인트 참조 발견 → 민감 작업(송금·결제·정보 변경) 호출 경로 적용 여부와 서버 측 검증 수동 확인
+          fail_summary: 주 실행파일에 추가 인증 관련 참조 발견 → 민감 작업(송금·결제·정보 변경) 호출 경로 적용 여부와 서버 측 검증 수동 확인
           pass_summary: 주 실행파일에 로컬 재인증 API·추가 인증 엔드포인트 참조 없음 → 민감 작업 전 재인증 요구 여부를 동적 점검으로 확인
           absent_status: review
           absent_summary: 주 실행파일에 로컬 재인증 API·추가 인증 엔드포인트 참조 없음 → 민감 작업 전 재인증 요구 여부를 동적 점검으로 확인
@@ -402,11 +563,12 @@ items:
     masvs: MASVS-AUTH-3
     maswe: [MASWE-0024]
     mastg: []
-    mtop10: [M3, M1]
+    mtop10: [M3, M1, M9]
     covers: [COMMON-06]
     platform: [android, ios]
     severity: high
     method: hybrid
+    manual_list: true
     tags: [session, logout, token, monitoring]
     description: >
       로그아웃, 비활성 시간 초과, 백그라운드 전환·기기 잠금 등 세션 종료 조건 이후에도 세션 토큰이 서버에서 유효하거나 토큰·캐시된
@@ -417,11 +579,13 @@ items:
       [공통] MASTG v2 테스트 미정의 → MASWE-0024 설명 기반. 캡처 세션을 시작한 상태(`xraygun flows session start`)에서 로그인 후 인증된 요청을 수행하고 로그아웃한 뒤 같은 토큰으로 재전송해 서버가 401/403 으로 거부하는지 확인(허용되면 서버 측 세션 무효화 부재). 비활성 상태로 정책 시간(예: 5분에서 15분) 경과 후 요청 재전송, 앱 강제 종료·백그라운드 복귀 시 재인증 요구 여부, 갱신 토큰의 로그아웃 시 폐기 여부 확인. 자동 점검의 토큰 잔존 결과는 로그아웃 수행 후의 결과로 판정.
       [Android] 로그아웃 후 `adb shell run-as <pkg>` 또는 su 로 shared_prefs, databases, app_webview(Cookies), cache 에 액세스·갱신 토큰과 개인정보 잔존 여부 확인. jadx 소스에서 로그아웃 처리에 SharedPreferences.edit().remove/clear, CookieManager.removeAllCookies, WebStorage.deleteAllData, 암호화 저장소 항목 삭제가 포함되는지 확인. objection `memory search` 로 로그아웃 후 메모리 내 토큰 잔존 확인.
       [iOS] 로그아웃 후 objection `ios keychain dump`, `ios nsuserdefaults get`, `ios cookies get` 과 샌드박스(Library/Caches, Documents) 에서 토큰·세션 쿠키 잔존 확인. 소스·바이너리에서 SecItemDelete, HTTPCookieStorage.removeCookies, WKWebsiteDataStore.removeData, URLCache.removeAllCachedResponses 호출 여부 확인. 백그라운드 전환(applicationDidEnterBackground, sceneDidEnterBackground) 시 세션 상태 처리와 복귀 시 재인증 요구 확인.
-      [자동] flow.session(logout_paths: logout|signout|sign-out|revoke) 이 캡처 세션에서 로그아웃 요청 이후 동일 토큰(Authorization 헤더 지문)으로 2xx 응답을 받은 요청을 30초 주기로 찾아 확인필요(서버 측 무효화 부재 가능성)로 기록하고, 로그아웃 이후 재사용 미관측이면 재전송 시험으로 확정하도록 안내하며 로그아웃 요청 미관측이면 로그아웃 수행 후 재평가. 잔여 수동 단계: 로그아웃 전 요청을 재전송(Repeater)해 서버 거부 확인, 비활성 시간 초과·백그라운드 복귀 재인증 확인.
+      [자동] adb.prefs_plaintext·adb.sqlite_scan·ios.storage_scan(파일과 저장한 Keychain 덤프) 은 로그아웃 수행 여부를 알 수 없으므로 저장된 자격증명·토큰의 발견은 확인필요까지만, 미발견은 보조 근거로만 사용(평문 저장 자체는 STORAGE-01 에서 판정). flow.session(logout_paths: logout|signout|sign-out|revoke) 이 캡처 세션에서 로그아웃 요청 이후 동일 토큰(Authorization·세션 쿠키·사용자 정의 인증 헤더·본문 토큰을 저장 원문 또는 지문으로 비교)으로 2xx 응답을 받은 요청을 30초 주기로 찾아 확인필요(서버 측 무효화 부재 가능성)로 기록하고, 비교할 수 없는 토큰은 비교 불가로 기록하며, 로그아웃 이후 재사용 미관측이면 재전송 시험으로 확정하도록 안내하며 로그아웃 요청 미관측이면 로그아웃 수행 후 재평가. 잔여 수동 단계: 로그아웃 전 요청을 재전송(Repeater)해 서버 거부 확인, 비활성 시간 초과·백그라운드 복귀 재인증 확인.
+      [판정] 로그아웃이나 세션 만료 뒤에도 이전 토큰의 요청을 서버가 처리하거나 토큰·개인정보가 단말에 남으면 취약. 서버가 거부하고 남는 값이 없으면 양호, 로그인 기능이 없으면 해당없음.
     checks:
       - name: source.grep
         params:
           mode: match_is_pass
+          support_only: true
           pass_summary: 세션 종료 처리(토큰 삭제·서버 폐기·시간 초과) 구현 흔적 발견
           absent_status: review
           absent_summary: 로그아웃 시 토큰 삭제·서버 폐기 엔드포인트·시간 초과 설정 흔적 없음 → 로그아웃 후 토큰 재사용과 잔존 데이터를 동적 점검으로 확인
@@ -437,14 +601,38 @@ items:
       - name: adb.prefs_plaintext
         interval: 60
         params:
+          support_only: true
+          fail_as_review: 로그아웃을 수행한 뒤에도 남는 값이면 취약, 잔존 여부 수동 확인
           patterns:
             - {regex: '(?i)(access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?(id|key|token)|auth[_-]?token|jwt)\s*[:=]\s*\S{8,}', desc: 세션 토큰 값}
             - {regex: '(?i)name="[^"]*(access_?token|refresh_?token|id_?token|session|jwt|auth_?token)[^"]*"\s*>[^<]{8,}<', desc: 토큰 키 저장값}
             - {regex: 'eyJ[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_]{10,}', desc: JWT}
             - {regex: 'Bearer\s+[A-Za-z0-9\-_\.=]{16,}', desc: Bearer 토큰}
+      - name: adb.sqlite_scan
+        interval: 120
+        timeout: 300
+        params:
+          support_only: true
+          fail_as_review: 로그아웃을 수행한 뒤에도 남는 값이면 취약, 잔존 여부 수동 확인
+          patterns:
+            - {regex: '(?i)(access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?(id|key|token)|auth[_-]?token|jwt)\s*[:=]\s*\S{8,}', desc: 세션 토큰 값}
+            - {regex: 'eyJ[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_]{10,}', desc: JWT}
+            - {regex: 'Bearer\s+[A-Za-z0-9\-_\.=]{16,}', desc: Bearer 토큰}
+      - name: ios.storage_scan
+        interval: 120
+        timeout: 300
+        params:
+          support_only: true
+          keychain: all
+          fail_as_review: 로그아웃을 수행한 뒤에도 남는 값이면 취약, 잔존 여부 수동 확인
+          patterns:
+            - {regex: '(?i)(access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?(id|key|token)|auth[_-]?token|jwt)\s*[:=]\s*\S{8,}', desc: 세션 토큰 값}
+            - {regex: 'eyJ[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_]{10,}', desc: JWT}
+            - {regex: 'Bearer\s+[A-Za-z0-9\-_\.=]{16,}', desc: Bearer 토큰}
       - name: ios.binary_strings
         params:
           mode: match_is_pass
+          support_only: true
           pass_summary: 세션 데이터 삭제·로그아웃 엔드포인트 참조 발견
           absent_status: review
           absent_summary: 세션 데이터 삭제 API·로그아웃 엔드포인트 참조 없음 → 로그아웃 후 Keychain·쿠키 잔존을 동적 점검으로 확인
@@ -468,6 +656,7 @@ items:
     platform: [android, ios]
     severity: medium
     method: hybrid
+    manual_list: true
     tags: [non-repudiation, transaction-signing, protected-confirmation]
     description: >
       결제 승인·고액 송금·계약 동의 같은 중요 작업이 사용자가 실제로 확인한 내용에 대한 암호학적 증거(사용자 인증에 결속된 키의 서명,
@@ -476,14 +665,17 @@ items:
       서버의 서명 검증과 감사 기록(시각·식별자·내용).
     howto: |
       [공통] MASTG v2 테스트 미정의 → MASWE-0025 설명 기반. Burp 로 중요 작업 요청을 캡처해 거래 내용(금액·수취인) 에 대한 서명·MAC 필드가 있는지, 금액을 변조했을 때 서버가 거부하는지, 동일 요청 재전송(재생) 이 nonce·타임스탬프로 거부되는지 확인. 서명 키가 사용자 인증(생체·PIN) 에 결속되어 있고 서버가 등록된 공개키로 검증하는지, 감사 로그에 작업 시각·사용자·내용이 남는지 서비스 담당자와 확인.
+      [공통] 앱에서 확인할 수 없어 서비스 담당자에게 물을 것: (1) 거래 서명을 어느 서버에서 어떤 공개키로 검증하고 실패하면 어떻게 처리하는지. (2) 감사 로그에 남는 값(사용자·기기 식별자, 시각, 금액·수취인, 서명 원문). (3) 로그의 보관 기간과 수정·삭제를 막는 방법. (4) 사용자가 거래를 부인하면 제시할 근거.
       [Android] jadx 소스에서 android.security.ConfirmationPrompt(Android Protected Confirmation) 와 KeyGenParameterSpec.setUserConfirmationRequired(true), setUserAuthenticationRequired(true) 키로 Signature.sign 을 수행하는지, 서명 대상 데이터에 거래 내용이 포함되는지 확인. ConfirmationPrompt.isSupported 로 기기 지원 여부 확인. Frida 로 Signature.update/sign 인자를 기록해 서명 대상과 화면 표시 내용의 일치 여부 확인.
       [iOS] 소스·바이너리에서 Secure Enclave 키(kSecAttrTokenIDSecureEnclave, CryptoKit SecureEnclave.P256) 와 SecAccessControl(biometryCurrentSet) 로 생성한 키의 SecKeyCreateSignature 사용 여부, 서명 대상에 거래 내용 포함 여부 확인. Frida 로 SecKeyCreateSignature 의 데이터 인자를 기록하고 화면에 표시된 거래 내용과 서명 대상이 일치하는지 확인. 서버가 공개키로 검증하지 않고 클라이언트 불리언만 신뢰하면 취약.
+      [판정] 거래 내용을 바꾸거나 재전송한 요청을 서버가 처리하거나, 사용자 확인에 결속된 서명과 감사 기록이 없으면 취약. 서버가 거부하고 담당자가 감사 기록을 확인하면 양호, 결제·송금·계약 기능이 없으면 해당없음.
     checks:
       - name: source.grep
         # 서명·Secure Enclave API 는 인증 토큰 서명 등 다른 용도에도 쓰여 거래 부인 방지를 증명하지 못하므로 일치·미일치 모두 확인필요 (match_is_review + absent_status review)
         params:
           mode: match_is_review
-          fail_summary: 서명 생성·Protected Confirmation·Secure Enclave 키 사용 흔적 발견 → 서명 대상에 거래 내용 포함 여부와 서버 측 검증 수동 확인
+          app_code_only: true                                    # SDK 스텁의 ConfirmationPrompt 선언은 앱의 거래 확인이 아니다
+          fail_summary: 거래 확인·서명에 쓰일 수 있는 API 참조 발견 → 거래 내용이 서명 대상에 포함되는지와 서버 측 검증 수동 확인
           pass_summary: 거래 서명·Protected Confirmation 구현 흔적 없음 → 중요 작업의 부인 방지 수단을 수동 확인
           absent_status: review
           absent_summary: 거래 서명·Protected Confirmation 구현 흔적 없음 → 중요 작업의 부인 방지 수단을 수동 확인
@@ -497,10 +689,11 @@ items:
         # 바이너리의 서명·Secure Enclave API 참조도 인증 토큰 서명 등 다른 용도일 수 있어 거래 부인 방지를 증명하지 못하므로 source.grep 과 같이 일치·미일치 모두 확인필요 (match_is_review + absent_status review)
         params:
           mode: match_is_review
-          fail_summary: 서명 생성·Secure Enclave API 참조 발견 → 서명 대상에 거래 내용 포함 여부와 서버 측 검증 수동 확인
+          fail_summary: 거래 서명에 쓰일 수 있는 API 참조 발견 → 거래 내용이 서명 대상에 포함되는지와 서버 측 검증 수동 확인
           pass_summary: 서명 생성·Secure Enclave API 참조 없음 → 중요 작업의 부인 방지 수단을 수동 확인
           absent_status: review
           absent_summary: 서명 생성·Secure Enclave API 참조 없음 → 중요 작업의 부인 방지 수단을 수동 확인
           patterns:
-            - {regex: 'SecKeyCreateSignature|SecKeyRawSign|kSecAttrTokenIDSecureEnclave|CryptoKit\d{0,2}SecureEnclave', desc: 서명 생성·Secure Enclave API 참조}
+            - {regex: 'SecKeyCreateSignature|SecKeyRawSign', desc: 서명 생성 API 참조}
+            - {regex: 'kSecAttrTokenIDSecureEnclave|CryptoKit\d{0,2}SecureEnclave', desc: Secure Enclave API 참조}
     refs: [https://mas.owasp.org/MASWE/MASVS-AUTH/MASWE-0025/]

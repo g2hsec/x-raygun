@@ -11,18 +11,37 @@
 // @xraygun version: 1
 //
 // Observes javax.crypto / java.security parameter usage and tags each call (MASTG-TEST-0350/0308/0310, evidence for 0204/0205/0211/0212).
-// Key material is never sent: keys are identified by a sha256 prefix of their encoding (or the AndroidKeyStore alias), IVs by hash.
+// Keys are identified by a sha256 prefix of their encoding (or the AndroidKeyStore alias) and IVs by hash. With mask_mode off the raw
+// key and IV bytes (hex) are shown next to that identity; otherwise key material is never sent. java.util.Random calls are not limited
+// to app code (the backtrace shows the caller): calls whose whole stack is platform code only use a rate limit of their own.
+// The weak cipher tags (ecb, ecb-default, broken-alg) are dropped, leaving a note and the backtrace, only when the call comes from platform
+// code or a library in LIBRARIES. Obfuscated and unknown names keep them. AES/ECB/NoPadding never keeps them: it is also the
+// building block of AES-CMAC and CTR, and the number of blocks is not visible at getInstance.
 (function () {
   const P = xr.params || {};
   const TRACK_IV = P.track_iv_reuse !== false;
   const BT = Number(P.backtrace_frames || 6);
   const RANDOM_RATE = Number(P.random_rate || 2);
+  const RANDOM_STACK_RATE = 10;      // 호출자 확인용 스택 수집의 API 별 초당 상한 (Random 을 반복 호출하는 앱의 부하 제한)
   const OPMODE = { 1: "ENCRYPT_MODE", 2: "DECRYPT_MODE", 3: "WRAP_MODE", 4: "UNWRAP_MODE" };
   const BROKEN_ALG_RX = /^(DES|DESEDE|TRIPLEDES|3DES|RC2|RC4|ARCFOUR|BLOWFISH|IDEA)$/;
   const WEAK_HASH_RX = /^(MD2|MD4|MD5|SHA-?1)$/i;
   const WEAK_SIG_RX = /^(MD2|MD4|MD5|SHA1|SHA-1)WITH/i;
   // 비대칭 알고리즘의 "RSA/ECB/…" 는 JCA 표기 관례일 뿐 블록 모드가 아니다 (Android Keystore RSA 변환 문자열의 표준 형태): ECB 태그 제외 (SEM-04)
   const ASYMMETRIC_RX = /^(RSA|RSA-OAEP|RSAES|EC|ECIES|ECDH|ECDSA|DH|DSA|ELGAMAL|X25519|X448|ED25519|ED448|SM2)$/;
+  const WEAK_TAGS = ["ecb", "ecb-default", "broken-alg"];
+  // 알려진 라이브러리의 패키지. xraygun/checks/code_scope.py 의 목록에서 xr.platformFrame 이 가리는 플랫폼 패키지를 뺀 것
+  const LIBRARIES = ["bolts", "coil", "coil3", "dagger", "okhttp3", "okio", "retrofit2", "rx", "timber", "com.adjust", "com.airbnb", "com.amazonaws", "com.amplitude",
+    "com.applovin", "com.appsflyer", "com.braze", "com.bugsnag", "com.bumptech", "com.chartboost", "com.crashlytics", "com.datadog", "com.facebook", "com.fasterxml",
+    "com.flurry", "com.github", "com.google", "com.inmobi", "com.ironsource", "com.kakao", "com.microsoft", "com.mixpanel", "com.mopub", "com.naver", "com.navercorp",
+    "com.newrelic", "com.nhn", "com.nhncorp", "com.nimbusds", "com.onesignal", "com.scottyab", "com.squareup", "com.tapjoy", "com.tencent", "com.unity3d", "com.vungle",
+    "io.branch", "io.flutter", "io.grpc", "io.ktor", "io.netty", "io.reactivex", "io.realm", "io.sentry", "net.sqlcipher", "net.zetetic", "org.apache",
+    "org.bouncycastle", "org.conscrypt", "org.greenrobot", "org.intellij", "org.jetbrains", "org.joda", "org.json", "org.jsoup", "org.junit", "org.koin",
+    "org.objectweb", "org.osmdroid", "org.reactivestreams", "org.slf4j", "org.spongycastle", "org.tensorflow", "org.threeten", "org.w3c", "org.webrtc", "org.xml",
+    "org.xmlpull"];
+  const LIBRARY_RX = new RegExp("^(" + LIBRARIES.join("|").replace(/\./g, "\\.") + ")\\.[\\w$]+\\.");      // 패키지.클래스.메서드 (난독화한 클래스 rx 의 rx.a( 는 아니다)
+  const CALLER_NOTE = "라이브러리나 플랫폼 코드의 호출: 앱 데이터의 암호화에 쓰이는지 호출 스택 확인";
+  const BLOCK_NOTE = "패딩 없는 ECB: 한 블록만 처리하는 용도(AES-CMAC 등)인지 확인";
   const ivSeen = {};      // keyId -> { ivHash: true }
   const keyUse = {};      // keyId -> { cipher: true, sign: true, ... }
   let hooked = 0, failed = 0;
@@ -42,6 +61,18 @@
     const u = new Uint8Array(n);
     for (let i = 0; i < n; i++) u[i] = bytes[i] & 0xff;
     return xr.hash(u.buffer);
+  }
+
+  function hexOf(bytes, n) {
+    const out = [];
+    for (let i = 0; i < Math.min(bytes.length, n); i++) out.push(("0" + (bytes[i] & 0xff).toString(16)).slice(-2));
+    return out.join("") + (bytes.length > n ? "…" : "");
+  }
+
+  function keyShown(key, kid) {
+    // mask off: 식별자 뒤에 키 원문 (16진). AndroidKeyStore 키는 원문을 내주지 않아 별칭만 남는다
+    if (xr.mask !== "off" || kid.indexOf("k:sha256:") !== 0) return kid;
+    try { return kid + " raw=" + hexOf(key.getEncoded(), 64); } catch (e) { return kid; }
   }
 
   function isAllZero(bytes) {
@@ -92,6 +123,15 @@
     return tags;
   }
 
+  function callerOf(stack) {
+    // 플랫폼이 아닌 첫 호출자: app(앱 패키지나 같은 조직의 이름), library(LIBRARIES, 또는 플랫폼 코드만 있는 스택), unknown(난독화한 이름, 모르는 회사, 빈 스택)
+    const frames = stack.map(function (f) { return String(f).trim().replace(/^at\s+/, ""); }), org = xr._orgPrefix();
+    const first = frames.filter(function (f) { return !xr.platformFrame(f); })[0];
+    if (first === undefined) return frames.some(function (f) { return !/^(javax\.crypto|java\.security)\./.test(f); }) ? "library" : "unknown";
+    if (first.indexOf(xr.package + ".") === 0 || (org.length > 0 && first.indexOf(org) === 0)) return "app";
+    return LIBRARY_RX.test(first) ? "library" : "unknown";
+  }
+
   function ivTags(kid, opmode, iv) {
     if (iv == null) return [];
     const tags = [];
@@ -134,20 +174,25 @@
 
     javaHook(Cipher, "getInstance", function (args, ret) {
       const transformation = String(args[0]);
-      const tags = cipherTags(transformation);
+      let tags = cipherTags(transformation);
       const evArgs = [transformation];
+      const stack = tags.length > 1 || args.length > 1 ? xr.bt(undefined, BT) : [];
+      if (tags.some(function (t) { return WEAK_TAGS.indexOf(t) >= 0; })) {
+        const caller = callerOf(stack);
+        const note = caller === "library" ? CALLER_NOTE : /^\s*AES\s*\/\s*ECB\s*\/\s*NoPadding\s*$/i.test(transformation) ? BLOCK_NOTE : "";
+        if (note) { tags = tags.filter(function (t) { return WEAK_TAGS.indexOf(t) < 0; }); evArgs.push(note); }
+      }
       if (args.length > 1 && args[1] != null) { evArgs.push("provider=" + xr.str(args[1])); tags.push("provider-explicit"); }
       const items = tags.indexOf("provider-explicit") >= 0 ? ["CRYPTO-01", "CRYPTO-03"] : ["CRYPTO-01"];
       xr.evidence("javax.crypto.Cipher.getInstance", evArgs, {
-        ret: "Cipher(" + transformation + ")", tags: tags, test: "MASTG-TEST-0350", items: items,
-        backtrace: tags.length > 1 ? xr.bt(undefined, BT) : [] });
+        ret: "Cipher(" + transformation + ")", tags: tags, test: "MASTG-TEST-0350", items: items, backtrace: stack });
     });
 
     javaHook(Cipher, "init", function (args, ret, self) {
       const opmode = Number(args[0]);
       const key = args[1];
       const kid = keyId(key);
-      const evArgs = [OPMODE[opmode] || String(opmode), keyAlg(key), kid];
+      const evArgs = [OPMODE[opmode] || String(opmode), keyAlg(key), keyShown(key, kid)];
       let tags = [];
       let spec = args.length > 2 ? args[2] : null;
       let iv = null, tlen = null;
@@ -158,7 +203,7 @@
         }
       }
       if (iv != null) {
-        evArgs.push("iv=sha256:" + bytesToHash(iv).slice(0, 12) + " len=" + iv.length);
+        evArgs.push("iv=" + (xr.mask === "off" ? hexOf(iv, 32) : "sha256:" + bytesToHash(iv).slice(0, 12)) + " len=" + iv.length);
         if (tlen != null) evArgs.push("tLen=" + tlen);
         if (TRACK_IV) tags = ivTags(kid, opmode, iv);
       }
@@ -206,7 +251,7 @@
       const alg = args.length === 2 ? String(args[1]) : String(args[3]);
       const len = bytes == null ? 0 : (args.length === 2 ? bytes.length : Number(args[2]));
       xr.evidence("javax.crypto.spec.SecretKeySpec.$init", [alg, "keyLen=" + len,
-        "sha256:" + (bytes == null ? "null" : bytesToHash(bytes).slice(0, 12))],
+        xr.mask === "off" && bytes != null ? "raw=" + hexOf(bytes, 64) : "sha256:" + (bytes == null ? "null" : bytesToHash(bytes).slice(0, 12))],
         { tags: ["raw-key"], test: "MASTG-TEST-0205", items: ["STORAGE-04"], backtrace: xr.bt(undefined, BT) });
     });
 
@@ -250,9 +295,9 @@
       try { return Array.prototype.map.call(Java.cast(spec, cls).getBlockModes(), String); } catch (e) { return null; }
     }
     function symmetricKeyModes(api, label, modes) {
-      const ecb = modes.some(function (m) { return /^ECB$/i.test(m); });
-      xr.evidence(api, [label, "blockModes=" + modes.join(",")], { tags: ecb ? ["keystore-param", "ecb"] : ["keystore-param"], test: "MASTG-TEST-0232",
-        items: ecb ? ["CRYPTO-01", "STORAGE-04"] : ["STORAGE-04"], backtrace: ecb ? xr.bt(undefined, BT) : [] });
+      const ecb = modes.some(function (m) { return /^ECB$/i.test(m); }), stack = ecb ? xr.bt(undefined, BT) : [], library = ecb && callerOf(stack) === "library";
+      xr.evidence(api, [label, "blockModes=" + modes.join(",")].concat(library ? [CALLER_NOTE] : []), { tags: ["keystore-param"].concat(library ? ["cipher"] : ecb ? ["ecb"] : []),
+        test: "MASTG-TEST-0232", items: ecb ? ["CRYPTO-01", "STORAGE-04"] : ["STORAGE-04"], backtrace: stack });
     }
     if (KeyGenerator && KeyGenSpec) {
       javaHook(KeyGenerator, "init", function (args, ret, self) {
@@ -275,10 +320,19 @@
       });
     }
 
+    function toolTempFile(stack) {
+      // Java.registerClass 는 임시 dex 이름을 File.createTempFile 로 만든다: 호출자 없이 거기서 끝나는 짧은 스택은 이 도구의 호출이다
+      return stack.length > 0 && stack.length < BT && /^at\s+java\.io\.File\.createTempFile\(/.test(stack[stack.length - 1]);
+    }
     function insecureRandom(api, args) {
-      if (!xr.ratelimit("random", RANDOM_RATE)) return;
+      if (!xr.ratelimit("randomStack:" + api, RANDOM_STACK_RATE)) return;      // 나눠 쓰면 화면 전환 때의 프레임워크 new Random() 이 앱의 nextInt 를 밀어낸다
+      const stack = xr.bt(undefined, BT);
+      if (toolTempFile(stack)) return;
+      // 화면 생성마다 프레임워크가 여러 번 부르므로 상한을 따로 쓴다. 잘린 스택 아래에 앱이 있을 수 있어 버리지는 않는다
+      const platform = stack.length > 0 && stack.every(function (f) { return xr.platformFrame(f); });
+      if (!xr.ratelimit(platform ? "randomPlatform" : "random", RANDOM_RATE)) return;
       xr.evidence(api, Array.prototype.map.call(args, function (a) { return xr.str(a); }).slice(0, 2),
-        { tags: ["insecure-random"], items: ["CRYPTO-08"], backtrace: xr.bt(undefined, BT) });
+        { tags: ["insecure-random"], items: ["CRYPTO-08"], backtrace: stack });
     }
     if (Random) {
       javaHook(Random, "$init", function (args, ret, self) {
@@ -296,7 +350,11 @@
     javaHook(MathCls, "random", function (args) { insecureRandom("java.lang.Math.random", args); });
     if (SecureRandom) {
       javaHook(SecureRandom, "setSeed", function (args) {
-        xr.evidence("java.security.SecureRandom.setSeed", [typeof args[0] === "number" ? "long" : "byte[" + (args[0] == null ? 0 : args[0].length) + "]"],
+        // new SecureRandom() 마다 상위 클래스(Random)의 생성자가 setSeed(0) 을 부른다. 플랫폼은 long 0 을 무시하므로 시드 지정이 아니다. long 은 Int64 객체로 온다
+        const bytes = args[0] != null && args[0].length !== undefined;
+        if (!bytes && String(args[0]) === "0") return;
+        if (!xr.ratelimit("setSeed", RANDOM_STACK_RATE)) return;
+        xr.evidence("java.security.SecureRandom.setSeed", [bytes ? "byte[" + args[0].length + "]" : args[0] == null ? "null" : "long"],
           { tags: ["insecure-random"], items: ["CRYPTO-08"], backtrace: xr.bt(undefined, BT) });
       });
       javaHook(SecureRandom, "nextBytes", function (args) {
@@ -306,6 +364,11 @@
       });
     }
 
+    // 앱이 함께 배포한 네이티브 암호 라이브러리와 비JVM 런타임(Flutter·React Native·Unity·Mono)의 암호 연산은 java.security 훅에 나타나지 않는다
+    xr.require(["javax.crypto.Cipher.getInstance", "javax.crypto.Cipher.init", "java.security.MessageDigest.getInstance", "java.security.Signature.getInstance",
+      "javax.crypto.Mac.getInstance", "javax.crypto.spec.SecretKeySpec.$init", "java.security.KeyPairGenerator.initialize", "java.util.Random.$init",
+      "java.util.Random.nextInt", "java.util.Random.nextBytes", "java.lang.Math.random"]);
+    xr.watchLibs(/^lib(crypto|ssl|boringssl|openssl|sodium|mbed|wolfssl|gcrypt|tomcrypt|cryptopp|flutter|reactnative|hermes|jsc|il2cpp|monosgen|coreclr)[.\w-]*\.so$/i);
     xr.progress("hooked", { hooked: hooked, failed: failed });
   });
 })();

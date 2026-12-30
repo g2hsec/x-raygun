@@ -7,15 +7,16 @@
 // @xraygun priority: 56
 // @xraygun bridges: objc
 // @xraygun params: {"rate": 5, "js_head": 120, "rescan_seconds": [3, 15], "backtrace_frames": 6}
-// @xraygun description: WKUserContentController 스크립트 메시지 처리기·사용자 스크립트 등록(콘텐츠 월드 구분), evaluateJavaScript·callAsyncJavaScript 실행, 앱 처리기의 메시지 수신(이름·본문 키) 관측
+// @xraygun description: WKUserContentController 스크립트 메시지 처리기·사용자 스크립트 등록(콘텐츠 월드 구분), evaluateJavaScript·callAsyncJavaScript 실행, 앱 처리기의 메시지 수신(이름·본문) 관측
 // @xraygun version: 1
 //
 // Evidence for PLATFORM-08 on iOS (static MASTG-TEST-0376 native bridge APIs, MASTG-TEST-0377 evaluateJavaScript as bridge reply,
 // MASTG-TEST-0379 evaluateJavaScript without content world isolation, MASTG-TEST-0380 sensitive data written into the DOM). Registrations
 // record the handler name, the handler class and the content world (page world for the legacy APIs; default client or named worlds are
-// isolated custom worlds). Executed JavaScript is reduced to a masked head of js_head characters and tagged sensitive when it carries a
-// secret shape. Messages received by the app's WKScriptMessageHandler classes are reduced to the message name, the body type and its
-// dictionary keys. Nothing is altered.
+// isolated custom worlds). Executed JavaScript is reduced to its first js_head characters and tagged sensitive when it carries a
+// secret shape. Messages received by the app's WKScriptMessageHandler classes are reported with the message name, the body type and the
+// body values. Unless mask_mode is off the JavaScript head is masked and message bodies are reduced to their dictionary keys. Nothing
+// is altered.
 (function () {
   const P = xr.params || {};
   const RATE = Number(P.rate || 5);
@@ -23,6 +24,7 @@
   const RESCAN = (Array.isArray(P.rescan_seconds) ? P.rescan_seconds : [3, 15]).map(Number).filter(function (s) { return s > 0; });
   const BT = Number(P.backtrace_frames || 6);
   const SECRET_RX = /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|Bearer\s+[A-Za-z0-9._\-=]{16,}|(token|password|secret|session|apikey|api_key)[\x22\x27]?\s*[:=]\s*[\x22\x27]?[^\s\x22\x27,;)]{6,}/i;
+  const SECRET_NAME_RX = /(?:token|password|secret|session|apikey|api_key)$/i;
   const JS_TID = Process.getCurrentThreadId();
   const depth = {};
   const scriptWorlds = {};    // WKUserScript handle → world 설명
@@ -57,10 +59,11 @@
     try {
       const imp = method.implementation;
       const key = imp.toString() + "|" + sel;
-      if (attachedImps[key]) return true;
-      Interceptor.attach(imp, listener(cls + " " + sel, callbacks));
+      if (attachedImps[key]) { xr.applied(cls, sel); return true; }
+      xr.attach(imp, listener(cls + " " + sel, callbacks));
       attachedImps[key] = true;
       hooked++;
+      xr.applied(cls, sel);
       return true;
     } catch (e) { failed++; xr.log("warn", cls + " " + sel + " 후킹 실패: " + e); return false; }
   }
@@ -91,6 +94,11 @@
   function jsHead(p) {
     const js = raw(p, Math.max(JS_HEAD * 4, 512)) || "";
     return { text: js, head: xr.maskLike(xr.trunc(js.replace(/\s+/g, " "), JS_HEAD)) };
+  }
+  function sensitiveSource(text) { return xr.value.evident(text, "") || xr.value.paired(text, SECRET_NAME_RX, 6); }      // SECRET_RX 는 마스킹 사용 시 가릴 범위이다
+  function doubtful(text) {
+    const note = sensitiveSource(text) ? "" : xr.value.doubt(text, "", SECRET_NAME_RX);
+    return note ? [note] : [];
   }
   function emit(api, args, tags, ctx, test) {
     if (!xr.ratelimit("bridge", RATE)) return;
@@ -126,10 +134,10 @@
       const src = jsHead(s.source().handle);
       const tags = ["user-script", w.kind];
       const secret = SECRET_RX.test(src.text);
-      if (secret || xr.maskLike(src.text) !== src.text) tags.push("sensitive");
+      if (sensitiveSource(src.text)) tags.push("sensitive");
       const shown = ["injection=" + (Number(s.injectionTime()) === 0 ? "documentStart" : "documentEnd"), "mainFrameOnly=" + !!s.isForMainFrameOnly(), "world=" + w.label,
-        "source=" + (secret ? "<masked:" + src.head.length + ">" : src.head)];
-      emit("-[WKUserContentController addUserScript:]", shown, tags, this.context, "MASTG-TEST-0376");
+        "source=" + (secret && xr.mask !== "off" ? "<masked:" + src.head.length + ">" : src.head)];
+      emit("-[WKUserContentController addUserScript:]", shown.concat(doubtful(src.text)), tags, this.context, "MASTG-TEST-0376");
     }
   });
   objcAttach("WKUserContentController", "- removeScriptMessageHandlerForName:", {
@@ -143,13 +151,13 @@
         this.top = enter(this.threadId);
         if (!this.top) return;
         const src = jsHead(args[jsIdx]);
-        if (!xr.once("js:" + sel + ":" + src.head)) return;
+        if (!xr.once("js:" + sel + ":" + xr.redact(src.head))) return;
         const w = worldIdx >= 0 ? worldOf(args[worldIdx]) : { kind: "page-world", label: "page(legacy)" };
         const tags = [w.kind];
         const secret = SECRET_RX.test(src.text);
-        if (secret || xr.maskLike(src.text) !== src.text) tags.push("sensitive");
-        const shown = ["world=" + w.label, "js=" + (secret ? "<masked:" + src.head.length + ">" : src.head)];
-        emit("-[WKWebView " + sel.slice(2) + "]", shown, tags, this.context, tags.indexOf("sensitive") >= 0 ? "MASTG-TEST-0380" : test);
+        if (sensitiveSource(src.text)) tags.push("sensitive");
+        const shown = ["world=" + w.label, "js=" + (secret && xr.mask !== "off" ? "<masked:" + src.head.length + ">" : src.head)];
+        emit("-[WKWebView " + sel.slice(2) + "]", shown.concat(doubtful(src.text)), tags, this.context, tags.indexOf("sensitive") >= 0 ? "MASTG-TEST-0380" : test);
       },
       onLeave: function () { leave(this.threadId); }
     });
@@ -163,21 +171,25 @@
     const m = new ObjC.Object(msgPtr);
     const name = m.name() !== null ? m.name().toString() : "?";
     const body = m.body();
-    let bodyType = "nil", keys = [];
+    let bodyType = "nil", keys = [], text = [];
     if (body !== null) {
       bodyType = body.$className;
       if (body.respondsToSelector_(ObjC.selector("allKeys"))) {
         const k = body.allKeys();
         const n = Math.min(Number(k.count()), 12);
-        for (let i = 0; i < n; i++) keys.push(xr.maskLike(xr.trunc(k.objectAtIndex_(i).toString(), 30)));
-      }
+        for (let i = 0; i < n; i++) {
+          const key = xr.maskLike(xr.trunc(k.objectAtIndex_(i).toString(), 30));
+          keys.push(xr.mask === "off" ? key + "=" + xr.trunc(String(body.objectForKey_(k.objectAtIndex_(i))), 60) : key);
+        }
+      } else if (xr.mask === "off") text = ["text=" + xr.trunc(body.toString(), 120)];
     }
     let frame = "?", origin = "?";
     try {
       const f = m.frameInfo();
       if (f !== null) { frame = f.isMainFrame() ? "main" : "sub"; const o = f.securityOrigin(); if (o !== null) origin = o.protocol().toString() + "://" + o.host().toString(); }
     } catch (e) { /* 프레임 정보 없음 */ }
-    return ["name=" + xr.maskLike(xr.trunc(name, 60)), "body=" + bodyType, "keys=" + keys.join(","), "frame=" + frame, "origin=" + xr.maskLike(origin)];
+    const shown = xr.argList("keys=", keys);
+    return ["name=" + xr.maskLike(xr.trunc(name, 60)), "body=" + bodyType, shown[0], "frame=" + frame, "origin=" + xr.maskLike(origin)].concat(text, shown.slice(1));
   }
   let appDir = "";
   try { const main = Process.mainModule; appDir = main.path.slice(0, main.path.lastIndexOf("/") + 1); } catch (e) { appDir = ""; }
@@ -206,7 +218,7 @@
         if (imp === null || handlerImps[imp.toString()]) return;
         handlerImps[imp.toString()] = true;
         try {
-          Interceptor.attach(imp, listener(cls + " " + sel, {
+          xr.attach(imp, listener(cls + " " + sel, {
             onEnter: function (args) {
               if (args[3].isNull()) return;
               const shown = ["handler=" + cls].concat(messageInfo(args[3]));
@@ -221,6 +233,8 @@
     if (hooked !== before) report();
   }
 
+  if (ObjC.classes.WKUserContentController) xr.require(["WKUserContentController - addScriptMessageHandler:name:", "WKUserContentController - addUserScript:"]);
+  xr.watchClasses(["WKUserContentController"]);
   if (xr.stage === "early") { try { scanHandlers(); } catch (e) { xr.log("warn", "메시지 처리기 검사 실패: " + e); } }
   else setTimeout(guard("scan", scanHandlers), 300);
   RESCAN.forEach(function (sec) { setTimeout(guard("rescan", scanHandlers), sec * 1000); });

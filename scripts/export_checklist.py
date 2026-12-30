@@ -7,7 +7,7 @@
   python scripts/export_checklist.py --check                 # 문서가 최신인지 확인만 (다르면 종료 코드 1)
 
 문서 구성:
-  1. 개요 (체크리스트 이름·버전, 표준 버전, 항목 수 통계)
+  1. 개요 (체크리스트 이름·버전, 표준 버전, 항목 수 통계, 수동 점검표에 두는 항목)
   2. 그룹별 항목 표: ID, 항목, 심각도, 방식, 플랫폼, MASVS, MASWE, MASTG, Top10, 점검 코드(covers), 자동 점검 플러그인(주기·시간 상한;
      hook.observe 는 연결 후킹 스크립트 (scripts=a, b), 증적 전용(evidence_only) hook.*·flow.* 스펙은 (증적) 표기)
   3. 커버리지 매트릭스: MASVS 컨트롤 → 항목 ID, MASWE ID → 항목 ID, Mobile Top 10 → 항목 ID
@@ -212,6 +212,7 @@ def render(data: dict[str, Any], source_name: str) -> str:
         for label in check_labels(it, scripts=False):
             plugin_names.add(label.split(" ", 1)[0])
     specs = spec_summary(items)
+    listed = [str(it.get("id")) for it in items if it.get("manual_list") is True]
     maswe_ids = {w for it in items for w in ids(it.get("maswe"))}
     mastg_ids = {t for it in items for t in ids(it.get("mastg"))}
 
@@ -231,6 +232,7 @@ def render(data: dict[str, Any], source_name: str) -> str:
         ["자동 점검 스펙", (f"전체 {specs['specs']}, 주기 지정 {specs['periodic']}, 후킹 hook.* {specs['hook']}, "
                        f"트래픽 flow.* {specs['flow']}")],
         ["후킹 스크립트", f"{len(specs['scripts'])}종 연결"],
+        ["수동 점검표", f"{len(listed)}개: {', '.join(listed)}" if listed else "없음"],
     ])
     out += ["", ("표기: 심각도 상/중/하/정보 = high/medium/low/info, 방식 자동/자동+수동/수동 = auto/hybrid/manual. "
                  "점검 코드는 플랫폼 상세 점검 코드(아래 표)이며 자동 점검 플러그인 뒤의 주기는 모니터링 실행의 최소 간격(초, 실행 완료 시점부터 계산), "
@@ -238,7 +240,8 @@ def render(data: dict[str, Any], source_name: str) -> str:
                  "항목 설명과 수동 점검 절차(howto)는 `xraygun items --json` 또는 TUI·대시보드 상세 패널에서 확인한다. "
                  "hook.observe 뒤의 scripts 는 연결 후킹 스크립트(내장 이름 또는 custom/ 경로), (증적) 은 판정 없이 증적만 남기는 스펙 표시. "
                  "flow.* 는 캡처 세션의 프록시 플로우를 평가하며 flow.pinning 은 항목별 CA 신뢰 단계 세션"
-                 "(NETWORK-04 none, NETWORK-05 user, NETWORK-06 system)만 판정 근거로 사용."), ""]
+                 "(NETWORK-04 none, NETWORK-05 user, NETWORK-06 system)만 판정 근거로 사용. "
+                 "수동 점검표의 항목은 도구만으로 확실하게 판정할 수 없는 항목이다. 자동 점검이 취약이나 오류를 낼 때만 결과로 옮기고, 의심할 근거는 점검표 안에 단서로 남긴다."), ""]
 
     out += ["## 목차", ""]
     for g in groups:
@@ -302,6 +305,8 @@ def render(data: dict[str, Any], source_name: str) -> str:
             top_map.setdefault(m, []).append(str(it.get("id")))
     rows = [[m, cell(MTOP10_TITLES.get(m, m)), str(len(v)), cell(", ".join(v)) if v else "(미커버)"] for m, v in top_map.items()]
     out += table(["ID", "제목", "항목 수", "항목 ID"], rows) + [""]
+    out += ["항목이 있다는 것은 휴대폰에서 볼 수 있는 부분을 점검한다는 뜻이다. 서버의 권한 확인(M3)과 입력 검증(M4), 개발·배포 과정의 공급망 관리(M2), 위조 앱의 유통 감시(M7), "
+            "클라우드와 백엔드 설정(M8), 서버의 키 관리(M10)는 이 도구로 확인할 수 없으므로 서버 점검과 담당자 확인이 따로 필요하다.", ""]
 
     # ---- 플랫폼 상세 점검 코드
     out += [anchor("covers"), "", "## 플랫폼 상세 점검 코드 → 항목", "",
@@ -313,9 +318,8 @@ def render(data: dict[str, Any], source_name: str) -> str:
     rows = [[c, cell(COVERS_DESC.get(c, "")), str(len(v)), cell(", ".join(v)) if v else "(미커버)"] for c, v in covers_map.items()]
     out += table(["코드", "내용", "항목 수", "항목 ID"], rows) + [""]
 
-    note = standards.get("license_note")
-    if note:
-        out += ["## 출처 고지", "", str(note), ""]
+    if notes := [str(standards[key]) for key in ("license_note", "snapshot_note") if standards.get(key)]:
+        out += ["## 출처 고지", "", *notes, ""]
     return "\n".join(out).rstrip() + "\n"
 
 
@@ -338,7 +342,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[error] items 가 없는 체크리스트: {src}", file=sys.stderr)
         return 1
     try:
-        source_name = str(src.resolve().relative_to(ROOT))
+        source_name = src.resolve().relative_to(ROOT).as_posix()
     except ValueError:
         source_name = str(src)
     text = render(data, source_name)

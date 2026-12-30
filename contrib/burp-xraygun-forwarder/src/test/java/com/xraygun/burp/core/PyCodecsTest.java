@@ -119,11 +119,13 @@ class PyCodecsTest {
         assertNull(decode("text/plain; charset=iso-2022-kr", bytes(0x1B, '$', ')', 'C', 'a')));
         assertNull(decode("text/plain; charset=shift_jis_2004", bytes('a', '\\')));                         // 0x5C 는 엔 기호로 해석되는 코덱
         assertEquals("a~b", decode("text/plain; charset=shift_jis", bytes('a', '~', 'b')));
-        Map<String, Object> desc = Bodies.descriptor(BodyCapture.capture(ByteSource.of(gbk), List.<String[]>of(new String[] {"Content-Type",
-                "text/plain; charset=gbk"}), 262144), 262144, "full", "response_body", new ArrayList<>());
-        assertEquals("<masked:" + gbk.length + ">", desc.get("text"));
-        assertEquals("utf-8", desc.get("encoding"));
-        assertFalse(String.valueOf(desc.get("text")).contains("hunter2"));
+        for (String mode : Masking.MODES) {                                // 해석을 보장할 수 없는 본문은 off 에서도 자리표시자
+            Map<String, Object> desc = Bodies.descriptor(BodyCapture.capture(ByteSource.of(gbk), List.<String[]>of(new String[] {"Content-Type",
+                    "text/plain; charset=gbk"}), 262144), 262144, mode, "response_body", new ArrayList<>());
+            assertEquals("<masked:" + gbk.length + ">", desc.get("text"));
+            assertEquals("utf-8", desc.get("encoding"));
+            assertFalse(String.valueOf(desc.get("text")).contains("hunter2"));
+        }
         Map<String, Object> tiny = Bodies.descriptor(BodyCapture.capture(ByteSource.of(gbk), List.<String[]>of(new String[] {"Content-Type",
                 "text/plain; charset=gbk"}), 4), 4, "full", "response_body", new ArrayList<>());
         assertEquals("", tiny.get("text"));                                // 자리표시자가 상한보다 길면 빈 문자열

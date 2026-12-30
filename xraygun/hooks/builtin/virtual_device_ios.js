@@ -12,7 +12,8 @@
 //
 // MASTG-TEST-0367 (runtime use of virtual device detection techniques, MASTG-DEMO-0131). Unambiguous probes (Corellium or simulator
 // paths, SIMULATOR_* variables, App Attest isSupported, NFC readingAvailable, isiOSAppOnMac, a model value with a virtual signature) are
-// reported when made by the app's own modules. Ordinary device queries that analytics SDKs also make (hw.machine and friends, uname,
+// reported when made by the app's own modules; only a path probe of a named app function counts as detection logic, every other event
+// carries the undetermined tag. Ordinary device queries that analytics SDKs also make (hw.machine and friends, uname,
 // Metal device, Bluetooth manager, default camera, UIDevice model, process environment) count only as a burst: burst_min distinct ones
 // within burst_window_ms from app code, or next to an unambiguous probe. App Attest results are verified server-side and stay
 // unobservable. Nothing is altered.
@@ -57,7 +58,7 @@
   function cAttach(mod, name, callbacks) {
     const target = exportOf(mod, name);
     if (!target) { xr.log("debug", "내보내기 미발견: " + name); return false; }
-    try { Interceptor.attach(target, listener(name, callbacks)); hooked++; return true; } catch (e) { failed++; xr.log("warn", name + " 후킹 실패: " + e); return false; }
+    try { xr.attach(target, listener(name, callbacks)); hooked++; return true; } catch (e) { failed++; xr.log("warn", name + " 후킹 실패: " + e); return false; }
   }
   const attachedImps = {};
   function objcAttach(cls, sel, callbacks) {
@@ -71,7 +72,7 @@
       const imp = method.implementation;
       const key = imp.toString() + "|" + sel;
       if (attachedImps[key]) return true;
-      Interceptor.attach(imp, listener(cls + " " + sel, callbacks));
+      xr.attach(imp, listener(cls + " " + sel, callbacks));
       attachedImps[key] = true;
       hooked++;
       return true;
@@ -103,6 +104,7 @@
     const shown = ["target=" + xr.maskLike(xr.trunc(e.target, 120))];
     if (e.ret !== null && e.ret !== undefined) shown.push("ret=" + xr.maskLike(xr.trunc(String(e.ret), 80)));
     if (e.burst) shown.push("burst=" + e.burst);
+    if (e.general) tags.push("undetermined");
     xr.evidence(e.api, shown, { tags: tags, test: "MASTG-TEST-0367", items: ["RESILIENCE-04"], backtrace: e.bt });
   }
   function flush(reason) {
@@ -111,15 +113,19 @@
   }
   function strong(api, tag, target, ret, ctx, retAddr) {
     if (!fromApp(retAddr)) return;
+    // 이름 있는 앱 함수의 가상 기기 경로 검사만 그 자체로 탐지 로직의 근거다. SIMULATOR_* 환경 변수(기기 모델 이름을 구하는 도우미가 읽는다),
+    // NFC·App Attest 지원 여부, 모델 값(가상 기기에서는 분석 SDK 의 조회도 가상 서명을 돌려받는다), 묶음 조회는 다른 기능에서도 쓰이고, 심볼이
+    // 지워진 호출은 정적으로 링크된 SDK 와 구분되지 않으므로 증적만 남기고 존재의 근거로는 세지 않는다 (undetermined)
+    const general = tag !== "vd-check-file" || !xr.namedCaller(retAddr);
     lastStrong = Date.now();
     flush("unambiguous");
-    deliver({ api: api, tag: tag, target: target, ret: ret, bt: xr.bt(ctx, BT) });
+    deliver({ api: api, tag: tag, target: target, ret: ret, bt: xr.bt(ctx, BT), general: general });
   }
   function weak(api, tag, target, ret, ctx, retAddr) {
     if (!fromApp(retAddr)) return;
     const now = Date.now();
     while (pending.length > 0 && now - pending[0].t > WINDOW) pending.shift();
-    const e = { api: api, tag: tag, target: target, ret: ret, bt: xr.bt(ctx, BT), t: now };
+    const e = { api: api, tag: tag, target: target, ret: ret, bt: xr.bt(ctx, BT), t: now, general: true };
     if (now - lastStrong <= WINDOW) { e.burst = "unambiguous"; deliver(e); return; }
     pending.push(e);
     const distinct = {};

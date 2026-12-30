@@ -7,17 +7,17 @@
 // @xraygun priority: 40
 // @xraygun bridges: objc
 // @xraygun params: {"rate": 15, "connect_events": true, "backtrace_frames": 6}
-// @xraygun description: NSURLSession 작업·NSURLConnection·WKWebView 요청 URL, URLSession·Network.framework·SecureTransport TLS 최소 버전, CFStream SSL 설정, 소켓 connect 목적지 관측 (헤더 값은 기록하지 않음)
+// @xraygun description: NSURLSession 작업·NSURLConnection·WKWebView 요청 URL, URLSession·Network.framework·SecureTransport TLS 최소 버전, CFStream SSL 설정, 소켓 connect 목적지 관측 (마스킹 사용 시 인증 헤더는 이름만)
 // @xraygun version: 1
 //
 // TLS and cleartext configuration evidence for NETWORK-03 on iOS (MASTG-TEST-0343 URLSession TLS configuration, MASTG-TEST-0344
 // Network.framework TLS configuration, MASTG-TEST-0345 TLS configured outside both (SecureTransport), MASTG-TEST-0323 low-level
 // networking, MASTG-TEST-0321 HTTP URLs); the verdict belongs to flow.*.
-// URLs keep scheme, host and path (masked) and only the query parameter names; request headers are reduced to the names that carry
-// credentials (Authorization, Cookie, API key headers) and their values are never read; a request that carries such a header (auth-header)
-// is also hinted to AUTH-02, the evidence-only row of the token transport (network_apis_android hints its header calls the same way).
-// Socket destinations are joined to host names learnt from getaddrinfo results. Third-party TLS stacks (OpenSSL in Flutter or games)
-// are outside this script. Nothing is altered.
+// URLs and the headers that carry credentials (Authorization, Cookie, API key headers) are reported with their values; unless mask_mode
+// is off, URLs keep scheme, host and path (masked) with the query parameter names and the headers are reduced to their names; a request
+// that carries such a header (auth-header) is also hinted to AUTH-02, the evidence-only row of the token transport (network_apis_android
+// hints its header calls the same way). Socket destinations are joined to host names learnt from getaddrinfo results. Third-party TLS
+// stacks (OpenSSL in Flutter or games) are outside this script. Nothing is altered.
 (function () {
   const P = xr.params || {};
   const RATE = Number(P.rate || 15);
@@ -28,6 +28,7 @@
     10: "TLSv1.3", 11: "DTLSv1.2", 999: "max" };
   const AUTH_HEADER_RX = /^(authorization|proxy-authorization|cookie|x-api-key|x-auth-token|x-access-token|api-key|apikey)$/i;
   const LOOPBACK_RX = /^(localhost|127\.|::1$|0\.0\.0\.0)/;
+  const WEAK_TAGS = ["cleartext", "plain-tcp-80", "weak-tls", "validation-off"];
   const TLS_ITEMS = ["NETWORK-03"];
   const AUTH_ITEMS = ["NETWORK-03", "AUTH-02"];   // Authorization 계열 헤더를 실은 요청: AUTH-02 증적 전용 행에도 전달
   const JS_TID = Process.getCurrentThreadId();
@@ -61,7 +62,7 @@
   function cAttach(mod, name, callbacks) {
     const target = exportOf(mod, name);
     if (!target) { xr.log("debug", "내보내기 미발견: " + name); return false; }
-    try { Interceptor.attach(target, listener(name, callbacks)); hooked++; return true; } catch (e) { failed++; xr.log("warn", name + " 후킹 실패: " + e); return false; }
+    try { xr.attach(target, listener(name, callbacks)); hooked++; return true; } catch (e) { failed++; xr.log("warn", name + " 후킹 실패: " + e); return false; }
   }
   const attachedImps = {};
   function objcAttach(cls, sel, callbacks) {
@@ -75,7 +76,7 @@
       const imp = method.implementation;
       const key = imp.toString() + "|" + sel;
       if (attachedImps[key]) return true;
-      Interceptor.attach(imp, listener(cls + " " + sel, callbacks));
+      xr.attach(imp, listener(cls + " " + sel, callbacks));
       attachedImps[key] = true;
       hooked++;
       return true;
@@ -86,18 +87,21 @@
     try { const s = new ObjC.Object(p).toString(); return s.length > (n || 1024) ? s.slice(0, n || 1024) : s; } catch (e) { return null; }
   }
   function emit(api, args, tags, ctx, test, items) {
-    if (!xr.ratelimit("network", RATE)) return;
+    // 평문·취약 설정은 상한을 따로 쓴다: 같은 상한을 나눠 쓰면 https 요청 폭주에 묻힌다
+    const weak = tags.some(function (t) { return WEAK_TAGS.indexOf(t) >= 0; });
+    if (!xr.ratelimit(weak ? "networkWeak" : "network", RATE)) return;
     const body = { tags: tags, items: items || TLS_ITEMS, backtrace: xr.bt(ctx, BT) };
     if (test) body.test = test;
     xr.evidence(api, args, body);
   }
 
-  // ---------------------------------------------------------------- URL·요청 요약 (질의 값·헤더 값은 제외)
+  // ---------------------------------------------------------------- URL·요청 요약 (마스킹 사용 시 질의 값·헤더 값은 제외)
   function maskUrl(url) {
     const s = String(url || "");
+    if (xr.mask === "off") return xr.trunc(s, 160);
     const q = s.indexOf("?");
     const base = (q >= 0 ? s.slice(0, q) : s).split("#")[0];
-    // 경로의 24자 이상 토큰형 구간(재설정·인증 링크의 토큰)은 길이만 남긴다
+    // 마스킹 사용 시 경로의 24자 이상 토큰형 구간(재설정·인증 링크의 토큰)은 길이만 남긴다
     const path = base.replace(/[A-Za-z0-9_~.%-]{24,}/g, function (seg) { return /^[a-z0-9.-]+$/.test(seg) && seg.indexOf(".") > 0 ? seg : "<masked:" + seg.length + ">"; });
     let shown = xr.maskLike(xr.trunc(path, 160));
     if (q >= 0) {
@@ -111,8 +115,8 @@
     return m ? { scheme: m[1].toLowerCase(), host: m[2].toLowerCase() } : { scheme: "", host: "" };
   }
   function requestInfo(reqPtr) {
-    // NSURLRequest → { url, method, authHeaders }
-    const info = { url: null, method: "GET", auth: [] };
+    // NSURLRequest → { url, method, auth(헤더 이름), shown(표시: mask off 는 이름=값) }
+    const info = { url: null, method: "GET", auth: [], shown: [] };
     if (!reqPtr || reqPtr.isNull()) return info;
     const req = new ObjC.Object(reqPtr);
     const u = req.URL();
@@ -123,7 +127,12 @@
       if (headers !== null) {
         const keys = headers.allKeys();
         const n = Math.min(Number(keys.count()), 64);
-        for (let i = 0; i < n; i++) { const k = keys.objectAtIndex_(i).toString(); if (AUTH_HEADER_RX.test(k)) info.auth.push(k); }
+        for (let i = 0; i < n; i++) {
+          const k = keys.objectAtIndex_(i).toString();
+          if (!AUTH_HEADER_RX.test(k)) continue;
+          info.auth.push(k);
+          info.shown.push(xr.mask === "off" ? k + "=" + xr.trunc(String(headers.objectForKey_(keys.objectAtIndex_(i))), 160) : k);
+        }
       }
     } catch (e) { /* 헤더 없음 */ }
     return info;
@@ -135,8 +144,7 @@
     const tags = ["url"];
     if ((sh.scheme === "http" || sh.scheme === "ws") && !LOOPBACK_RX.test(sh.host)) tags.push("cleartext");
     if (info.auth.length > 0) tags.push("auth-header");
-    const shown = [info.method, maskUrl(info.url)];
-    if (info.auth.length > 0) shown.push("authHeaders=" + info.auth.join(","));
+    const shown = [info.method, maskUrl(info.url)].concat(info.auth.length > 0 ? xr.argList("authHeaders=", info.shown) : []);
     emit(api, shown, tags, ctx, tags.indexOf("cleartext") >= 0 ? "MASTG-TEST-0321" : null, info.auth.length > 0 ? AUTH_ITEMS : TLS_ITEMS);
   }
 

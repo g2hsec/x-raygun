@@ -6,11 +6,11 @@
 // @xraygun priority: 50
 // @xraygun bridges: java
 // @xraygun params: {"install_id_window_ms": 1000, "rate": 20, "backtrace_frames": 6}
-// @xraygun description: ANDROID_ID·IMEI/MEID/IMSI·시리얼·MAC·블루투스 주소·Widevine ID(hardware-id), 광고 ID·App Set ID(advertising-id, LAT 무시), randomUUID 후 저장(install-id), AccountManager 계정 조회(account) 호출 관측, 반환값 해시 축약
+// @xraygun description: ANDROID_ID·IMEI/MEID/IMSI·시리얼·MAC·블루투스 주소·Widevine ID(hardware-id), 광고 ID·App Set ID(advertising-id, LAT 무시), randomUUID 후 저장(install-id), AccountManager 계정 조회(account) 호출 관측 (마스킹 사용 시 반환값 해시 축약)
 // @xraygun version: 1
 //
-// Evidence for PRIVACY-04 (MASWE-0068; the network side is flow.sensitive). Identifier values never leave the device in clear: the
-// event carries a sha256 prefix and the length. lat-ignored is set when getId() runs on an AdvertisingIdClient.Info whose
+// Evidence for PRIVACY-04 (MASWE-0068; the network side is flow.sensitive). The event carries the identifier value; unless
+// mask_mode is off it is reduced to a sha256 prefix and the length. lat-ignored is set when getId() runs on an AdvertisingIdClient.Info whose
 // isLimitAdTrackingEnabled() returned true; install-id when a UUID.randomUUID() value is written to SharedPreferences or a file within
 // install_id_window_ms on the same thread. The first non-framework frame names the caller (app or SDK). Nothing is altered.
 (function () {
@@ -56,8 +56,14 @@
     if (v == null) return "null";
     const s = String(v);
     if (!s.length) return "empty";
+    if (xr.mask === "off") return xr.trunc(s, 80);
     const h = xr.hash(s);
     return "sha256:" + (h ? String(h).substring(0, 12) : "?") + " len=" + s.length;
+  }
+  function hexOf(bytes, sep) {
+    const out = [];
+    for (let i = 0; i < Math.min(bytes.length, 64); i++) out.push(("0" + (bytes[i] & 0xff).toString(16)).slice(-2));
+    return out.join(sep);
   }
   function caller(frames) {
     for (let i = 0; i < frames.length; i++) {
@@ -110,7 +116,7 @@
       try { name = String(self.getName()); } catch (e) { name = "?"; }
       let len = 0;
       try { len = ret == null ? 0 : ret.length; } catch (e) { len = 0; }
-      idEvent("java.net.NetworkInterface.getHardwareAddress", ["interface=" + name], ["hardware-id"], len ? "mac len=" + len : "null");
+      idEvent("java.net.NetworkInterface.getHardwareAddress", ["interface=" + name], ["hardware-id"], len ? (xr.mask === "off" ? "mac " + hexOf(ret, ":") : "mac len=" + len) : "null");
     });
     const MediaDrm = xr.javaUse("android.media.MediaDrm");
     javaHook(MediaDrm, "getPropertyByteArray", function (args, ret) {
@@ -118,7 +124,7 @@
       if (prop !== "deviceUniqueId") return;
       let len = 0;
       try { len = ret == null ? 0 : ret.length; } catch (e) { len = 0; }
-      idEvent("android.media.MediaDrm.getPropertyByteArray", ["deviceUniqueId"], ["hardware-id"], "bytes len=" + len);
+      idEvent("android.media.MediaDrm.getPropertyByteArray", ["deviceUniqueId"], ["hardware-id"], len && xr.mask === "off" ? "bytes " + hexOf(ret, "") : "bytes len=" + len);
     });
 
     ["com.google.android.gms.ads.identifier.AdvertisingIdClient", "androidx.ads.identifier.AdvertisingIdClient"].forEach(function (name) {
@@ -145,7 +151,7 @@
     const AppSet = xr.javaUse("com.google.android.gms.appset.AppSet");
     if (AppSet) javaHook(AppSet, "getClient", function () { idEvent("com.google.android.gms.appset.AppSet.getClient", [], ["advertising-id"], "client"); });
     try {
-      Java.enumerateMethods("com.google.android.gms.appset.*!getAppSetIdInfo").forEach(function (group) {
+      Java.enumerateMethods("com.google.android.gms.appset.*!getAppSetIdInfo/u").forEach(function (group) {
         group.classes.forEach(function (c) {
           let cls = null;
           try { cls = Java.ClassFactory.get(group.loader).use(c.name); } catch (e) { cls = null; }

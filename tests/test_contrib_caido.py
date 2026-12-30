@@ -3,7 +3,8 @@
 node 로 플러그인 핵심 모듈(src/core.js)·진입점(src/index.js)·빌드 묶음(backend/index.js)을 실행하고, 결과를 xraygun 의 실제 함수로 검사한다:
 - 정적: 패키지 배치·manifest(@caido/plugin-manifest 0.3.0 스키마 필수 항목)·버전 일치·외부 의존성 없음·node --check·결정적 ZIP 빌드
 - 동등성: 마스킹·JWT 파생·바이너리 판정·charset 해석·UTF-8 자르기·SHA-256·base64·Content-Encoding 해제가 mitmproxy 애드온
-  (xraygun/proxy_addon.py)과 같은 결과, 가짜 Caido Request/Response 의 스냅숏으로 만든 이벤트가 애드온 build_event 결과와 동일
+  (xraygun/proxy_addon.py)과 같은 결과, 가짜 Caido Request/Response 의 스냅숏으로 만든 이벤트가 애드온 build_event 결과와 동일.
+  기본 수준 off 는 원문 전송에 derived 블록은 full 과 동일
 - 수집 계약: 모든 이벤트가 parsers.envelope_error·normalize_event·masking.derive_and_mask 를 통과, 배치 본문이 server.decompress_ingest·
   parse_ingest_body 를 통과, Content-Length·Bearer 토큰·500건·8 MiB 상한
 - 전송: 로컬 수신기(127.0.0.1:8923)로 배치·재시도(5xx)·413/429 분할·본문 생략 재전송·401 실패 계수·연결 실패 보존 후 순서대로 전송·
@@ -34,6 +35,7 @@ import subprocess
 import threading
 import time
 import urllib.request
+from urllib.parse import parse_qsl
 import zipfile
 import zlib
 
@@ -186,11 +188,14 @@ class Sink:
             def log_message(self, *args) -> None:
                 return
 
+        class Server(http.server.ThreadingHTTPServer):
+            allow_reuse_address = sys.platform != "win32"       # Windows 의 SO_REUSEADDR 는 다른 프로세스가 쓰는 포트도 열어 병렬 실행 시 요청이 섞인다
+
         candidates = [port] if port else [SINK_PORT, 0]
         self.server = None
         for candidate in candidates:
             try:
-                self.server = http.server.ThreadingHTTPServer(("127.0.0.1", candidate), Handler)
+                self.server = Server(("127.0.0.1", candidate), Handler)
                 break
             except OSError:
                 continue
@@ -251,6 +256,12 @@ def test_package_layout_manifest_and_versions():
     assert manifest["version"] == package["version"] == version
     assert package["private"] is True and package["type"] == "module"
     assert not package.get("dependencies") and not package.get("devDependencies")
+
+
+def test_mask_mode_values_and_default_match_the_addon():
+    core = (PLUGIN / "src" / "core.js").read_text(encoding="utf-8")
+    assert tuple(json.loads(re.search(r"export const MASK_MODES = (\[[^\]]*\]);", core).group(1))) == pa._MASK_MODES
+    assert re.search(r'mask_mode: "([a-z]+)",', core).group(1) == pa.ForwarderSettings().mask_mode == "off"
 
 
 def test_sources_are_self_contained_and_parse():
@@ -486,6 +497,78 @@ def test_events_equal_the_addon_build_event_for_the_same_snapshot(mode):
     assert noraw["request"]["pretty_url"].startswith("https://[::1]:8443/u/<masked:24>/")
 
 
+def _decoded_body(snap: dict | None, limit: int) -> str | None:
+    """스냅숏 본문의 원문 텍스트 (본문 상한까지). 본문 없음·바이너리는 None."""
+    if not snap or not snap["content"] or pa._is_binary(snap["content"], snap["ctype"]):
+        return None
+    return pa._cut_utf8(pa._decode_text(snap["content"][:limit + pa.TEXT_SLACK], snap["ctype"]), limit)
+
+
+def test_off_mode_events_keep_raw_values_and_the_derived_block_of_full_mode():
+    """기본 수준(off): 헤더·URL·쿼리·본문은 스냅숏 원문 그대로, derived 블록(JWT·토큰 쿼리 키·공개 키)과 본문 크기·해시·절단 표시는 full 과 동일,
+    이벤트 전체는 애드온 off 결과와 동일. 서버 분석 태그는 서버 저장 수준과 무관하고 full 로 보낸 이벤트의 태그를 모두 포함 (원문을 받은 서버는
+    일반 헤더·경로의 JWT 도 민감정보로 추가 판정, partial 전송과 동일). XRAYGUN_MASK_HEADERS 값은 off 에서 영향 없음."""
+    flows = PARITY_FLOWS + KOREAN_FLOWS
+    for limit in (48, 4096, 262144):
+        off, bare, full = (run_node({"cmd": "snapshot", "flows": flows, "native_sha256": True, "settings": {"body_limit": limit, **extra}})["results"]
+                           for extra in ({}, {"mask_mode": "off", "mask_headers": False}, {"mask_mode": "full"}))
+        settings = pa.ForwarderSettings(mask_mode="off", body_limit=limit)
+        for spec, result, plain, masked_result in zip(flows, off, bare, full):
+            evt, masked_evt, snap = result["event"], masked_result["event"], unbytes(result["snapshot"])
+            where = (spec["request"]["id"], limit)
+            assert evt == plain["event"] == json.loads(json.dumps(pa.build_event(snap, settings, source={"tool": "caido", "version": "0.53.1"}))), where
+            assert "<masked:" not in json.dumps(evt), where
+            assert [evt["request"][k] for k in ("path", "url", "pretty_url", "headers")] == [snap["request"][k] for k in ("path", "url", "pretty_url", "headers")], where
+            assert evt["response"]["headers"] == snap["response"]["headers"], where
+            assert evt["request"]["query"] == [list(kv) for kv in parse_qsl(snap["request"]["path"].partition("?")[2], keep_blank_values=True)], where
+            for side in ("request", "response"):
+                text = _decoded_body(snap[side]["body"], limit)
+                assert text is None or evt[side]["body"]["text"] == text, (where, side)
+                assert {k: v for k, v in evt[side]["body"].items() if k != "text"} == {k: v for k, v in masked_evt[side]["body"].items() if k != "text"}
+            assert evt["derived"] == {**masked_evt["derived"], "mask_mode": "off"}, where
+            stored, judged = (masking.derive_and_mask(parsers.normalize_event(evt), mode=m) for m in ("off", "full"))
+            seen = set(masking.derive_and_mask(parsers.normalize_event(masked_evt)).tags)
+            assert stored.tags == judged.tags and seen <= set(stored.tags), (where, stored.tags, judged.tags, seen)
+    login = off[0]["event"]
+    assert login["request"]["body"]["text"] == "user=alice&password=hunter2" and ["access_token", "abcdef0123456789"] in login["request"]["query"]
+    assert ["Authorization", f"Bearer {JWT}"] in login["request"]["headers"] and ["Cookie", "sid=s3cr3t; theme=dark"] in login["request"]["headers"]
+    assert login["derived"]["token_params"] == ["access_token", "key"] and login["derived"]["public_key_params"] == ["key"]
+    assert login["derived"]["jwt"][0]["alg"] == "HS256" and SIG not in json.dumps(login["derived"])
+    assert "110-123-456789" in off[len(PARITY_FLOWS)]["event"]["response"]["body"]["text"]
+
+
+def test_off_mode_keeps_urls_that_cannot_be_parsed_and_still_collects_token_params():
+    got = iter(call_core([{"fn": fn, "args": [value, "off", []], "out_arg": 2} for fn, cases in (("maskPath", PATHS), ("maskUrl", URLS + BRACKET_URLS))
+                          for value in cases]
+                         + [{"fn": "maskHeaderPairs", "args": [[list(h) for h in HEADER_CASES], "off"]}]
+                         + [{"fn": "maskText", "args": [text, "off", ct]} for text, ct in TEXTS]))
+    with forwarder_urlsplit_rule():
+        for fn, cases in ((pa._mask_path, PATHS), (pa._mask_url, URLS + BRACKET_URLS)):
+            for value in cases:
+                params: list[str] = []
+                fn(value, "full", params)
+                assert next(got) == {"value": value, "out": params}, value
+    assert next(got) == [list(h) for h in HEADER_CASES]
+    assert [next(got) for _ in TEXTS] == [text for text, _ct in TEXTS]
+
+
+@pytest.mark.parametrize("mode", ["off", "full"])
+def test_malformed_host_headers_are_not_bracketed_and_the_flow_is_stored(mode):
+    """형식이 어긋난 Host 값(범위 밖·숫자 아닌 포트, 계정 포함)은 mitmproxy 처럼 괄호 없이 원문 그대로 URL 에 들어가고 서버가 해석 가능.
+    "[호스트:99999]" 처럼 감싸면 원문을 받는 서버가 IPv6 오류로 흐름을 버림. IPv6 주소만 괄호로 감쌈."""
+    shown = {"api.example.test:99999": "api.example.test:99999", "api.example.test:abc": "api.example.test:abc",
+             "u:p@api.example.test": "u:p@api.example.test" if mode == "off" else "<masked:3>@api.example.test",
+             "[2001:db8::10]:8443": "[2001:db8::10]:8443", "api.example.test:8443": "api.example.test:8443"}
+    flows = [{"request": {"id": str(i), "host": "api.example.test", "tls": True, "path": "/v1/me", "query": "lang=ko", "headers": [["Host", host]]},
+              "response": {"status": 200, "headers": [], "body": "ok"}} for i, host in enumerate(shown)]
+    results = run_node({"cmd": "snapshot", "flows": flows, "settings": {"mask_mode": mode}})["results"]
+    for (host, authority), result in zip(shown.items(), results):
+        evt = result["event"]
+        assert evt["request"]["host_header"] == host and evt["request"]["pretty_url"] == f"https://{authority}/v1/me?lang=ko", host
+        stored = masking.derive_and_mask(parsers.normalize_event(evt), mode=mode)
+        assert stored.request["url"] == f"https://{authority}/v1/me?lang=ko", host
+
+
 def test_body_limit_truncation_binary_and_derived_fields_at_a_small_limit():
     results = run_node({"cmd": "snapshot", "flows": PARITY_FLOWS[:4], "settings": {"mask_mode": "full", "body_limit": 48}})["results"]
     form = results[0]["event"]["request"]["body"]
@@ -514,7 +597,7 @@ def test_snapshot_reads_header_records_chunked_bodies_and_http2_authority():
                       "raw_b64": base64.b64encode(b"HTTP/2 200\r\ncontent-type: text/plain\r\ntransfer-encoding: chunked\r\n\r\n"
                                                   b"not-chunked text body").decode()}},
     ]
-    a, b = (r["event"] for r in run_node({"cmd": "snapshot", "flows": flows})["results"])
+    a, b = (r["event"] for r in run_node({"cmd": "snapshot", "flows": flows, "settings": {"mask_mode": "full"}})["results"])
     assert a["request"]["headers"] == [["Host", "api.example.test"], ["X-Multi", "1"], ["X-Multi", "2"]]          # getHeaders() 기록 (raw 없음)
     assert a["response"]["body"]["text"] == '{"password":"<masked:10>"}' and a["response"]["body"]["size"] == 25     # chunked 해제 후 마스킹
     assert b["request"]["http_version"] == "HTTP/2" and b["request"]["host_header"] == "h2.example.test" and b["request"]["pretty_host"] == "h2.example.test"
@@ -613,11 +696,14 @@ def test_unported_charset_bodies_are_masked_whole_unless_plain_ascii():
     assert first["response"]["body"]["text"] == f"<masked:{len(gbk)}>" and first["response"]["body"]["encoding"] == "utf-8"
     assert first["response"]["body"]["size"] == len(gbk) and "hunter2" not in json.dumps(first)
     snap = unbytes(results[1]["snapshot"])
-    want = json.loads(json.dumps(pa.build_event(snap, pa.ForwarderSettings(body_limit=4096), source={"tool": "caido", "version": "0.53.1"})))
+    want = json.loads(json.dumps(pa.build_event(snap, pa.ForwarderSettings(mask_mode="full", body_limit=4096), source={"tool": "caido", "version": "0.53.1"})))
     assert second == want and second["response"]["body"]["text"] == '{"password":"<masked:13>","n":1}'
     assert third["response"]["body"]["text"].startswith("<masked:") and "pw-2022" not in json.dumps(third)
     for evt in (first, second, third):
         validate_event(evt)
+    # 원문 수준(off)에서도 해석을 보장할 수 없는 본문은 같은 자리표시자, ASCII 본문은 원문
+    raw = [r["event"]["response"]["body"]["text"] for r in run_node({"cmd": "snapshot", "flows": flows, "settings": {"body_limit": 4096}})["results"]]
+    assert raw == [first["response"]["body"]["text"], '{"password":"hunter2-ascii","n":1}', third["response"]["body"]["text"]]
 
 
 BRACKET_URLS = [
@@ -722,8 +808,10 @@ def test_tokens_with_control_characters_are_rejected_without_logging_the_value(s
 
 # ---------------------------------------------------------------------------- 전송 (로컬 수신기)
 
-def test_batches_carry_content_length_bearer_token_and_respect_the_ingest_limits(sink):
-    out = deliver(sink.url, [], env={"XRAYGUN_BATCH_SIZE": "3", "XRAYGUN_SESSION": "cap-caido"},
+@pytest.mark.parametrize("mode", ["off", "full"])
+def test_batches_carry_content_length_bearer_token_and_respect_the_ingest_limits(sink, mode):
+    env = {"XRAYGUN_BATCH_SIZE": "3", "XRAYGUN_SESSION": "cap-caido"}                                  # off 는 변수 없이 (기본값)
+    out = deliver(sink.url, [], env=env if mode == "off" else {**env, "XRAYGUN_MASK_MODE": mode},
                   phases=[{"flows": [flow(i) for i in range(7)], "wait_sent": 7}])
     status = out["status"]
     assert status["sent"] == 7 and status["failed"] == 0 and status["dropped"] == 0 and out["pending"] == 0 and status["posts"] == len(sink.records) >= 3
@@ -739,7 +827,9 @@ def test_batches_carry_content_length_bearer_token_and_respect_the_ingest_limits
         assert evt["session"] == "cap-caido" and fd["session"] == "cap-caido" and fd["source"]["tool"] == "caido"
         assert re.fullmatch(r"caido-[0-9a-f]{8}-\d+", evt["flow_id"]) and fd["dedupe_key"] == f"live|{evt['flow_id']}"
     raw = b"".join(r["raw"] for r in sink.records).decode()
-    assert "pw-3" not in raw and "tok-secret-0003" not in raw and "abcdef0123456789" not in raw and SIG not in raw
+    assert [s in raw for s in ("pw-3", "tok-secret-0003", "abcdef0123456789", SIG)] == [mode == "off"] * 4
+    assert all(e["derived"]["mask_mode"] == mode and e["derived"]["token_params"] == ["access_token"] and e["derived"]["jwt"] for e in events)
+    assert any(f"마스킹 {mode}," in m for _l, m in out["logs"])
     assert any("xraygun 전송 시작" in m and "토큰 설정" in m for _l, m in out["logs"]) and TOKEN not in json.dumps(out["logs"])
 
 
@@ -866,7 +956,7 @@ def test_invalid_settings_keep_the_previous_ones_and_never_log_the_token(sink):
     errors = [m for level, m in out["logs"] if level == "error"]
     assert errors == [
         '[xraygun] 설정 오류: XRAYGUN_URL 값 "ftp://example.test/x" → http:// 또는 https:// 주소 필요 → 이전 설정 유지',
-        '[xraygun] 설정 오류: XRAYGUN_MASK_MODE 값 "half" → full 또는 partial 필요 → 이전 설정 유지',
+        '[xraygun] 설정 오류: XRAYGUN_MASK_MODE 값 "half" → off, partial 또는 full 필요 → 이전 설정 유지',
         '[xraygun] 설정 오류: XRAYGUN_BATCH_SIZE 값 "0" → 1 이상 500 이하 정수 필요 → 이전 설정 유지',
         '[xraygun] 설정 오류: XRAYGUN_MASK_HEADERS 값 "maybe" → true 또는 false 필요 → 이전 설정 유지',
         '[xraygun] 설정 오류: XRAYGUN_LISTENER 값 "nohost" → 호스트:포트 형식 필요 (예: 127.0.0.1:8080) → 이전 설정 유지',
@@ -876,8 +966,8 @@ def test_invalid_settings_keep_the_previous_ones_and_never_log_the_token(sink):
     assert any("xraygun 전송 시작 → " + sink.url in m and "마스킹 partial" in m for _l, m in out["logs"])            # 첫 유효 설정 적용
     evt = sink.ok_events()[0]
     assert evt["derived"]["mask_mode"] == "partial" and evt["client"]["sockname"] == ["127.0.0.1", 8080]
-    assert {k.lower(): v for k, v in evt["request"]["headers"]}["authorization"] == f"Bearer {JWT}"     # XRAYGUN_MASK_HEADERS=false: 원문 (서버가 마스킹)
-    assert evt["request"]["path"].endswith("access_token=<masked:16>")                                     # URL 은 항상 마스킹 (애드온과 같음)
+    assert {k.lower(): v for k, v in evt["request"]["headers"]}["authorization"] == f"Bearer {JWT}"     # XRAYGUN_MASK_HEADERS=false: 원문
+    assert evt["request"]["path"].endswith("access_token=<masked:16>")                                     # partial·full 의 URL 은 계속 마스킹 (애드온과 같음)
 
 
 def test_scope_filter_own_traffic_project_change_and_remote_warning(sink):
@@ -970,9 +1060,9 @@ def wait_for_stats(port: int, ready, timeout: float = 15.0) -> dict:
         time.sleep(0.05)
 
 
-@pytest.mark.parametrize("worker_delay", [0.0, 0.5], ids=["idle", "slow-worker"])
-def test_real_xraygun_server_ingests_the_forwarded_flows(tmp_path, worker_delay):
-    """실제 xraygun 수집 서버가 플러그인 전송분을 저장한다. slow-worker: 수집 워커 처리를 0.5초 늦춰 부하 상황을 재현 (전송 완료 응답 직후
+@pytest.mark.parametrize(("worker_delay", "mode"), [(0.0, "off"), (0.5, "full")], ids=["idle-off", "slow-worker-full"])
+def test_real_xraygun_server_ingests_the_forwarded_flows(tmp_path, worker_delay, mode):
+    """실제 xraygun 수집 서버가 플러그인 전송분(원문)을 저장한다: 서버의 traffic.mask_mode 가 off 면 원문, full 이면 가린 값, 태그는 동일. slow-worker: 수집 워커 처리를 0.5초 늦춰 부하 상황을 재현 (전송 완료 응답 직후
     목록을 읽던 이전 시험은 이 경우 저장 전 목록을 읽어 실패, 지금은 /api/flows/stats 의 저장 완료를 기다린 뒤 읽음)."""
     from xraygun import flows as flows_pkg
     from xraygun.checklist import load_checklist
@@ -983,7 +1073,7 @@ def test_real_xraygun_server_ingests_the_forwarded_flows(tmp_path, worker_delay)
 
     evidence = tmp_path / "evidence"
     target = Target(platform="android", package="com.example.demoapp", device="demo", evidence_dir=str(evidence))
-    svc = flows_pkg.FlowService(target, TrafficConfig(enabled=True, ingest_token=TOKEN), evidence_dir=str(evidence))
+    svc = flows_pkg.FlowService(target, TrafficConfig(enabled=True, ingest_token=TOKEN, mask_mode=mode), evidence_dir=str(evidence))
     if worker_delay:
         process = svc._process_events
 
@@ -1025,7 +1115,7 @@ def test_real_xraygun_server_ingests_the_forwarded_flows(tmp_path, worker_delay)
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/flows/{row['id']}", timeout=10) as resp:
                 details.append(json.loads(resp.read()))
         text = json.dumps(details)
-        assert "pw-1" not in text and "tok-secret-0001" not in text and "abcdef0123456789" not in text and SIG not in text
+        assert [s in text for s in ("pw-1", "tok-secret-0001", "abcdef0123456789", SIG)] == [mode == "off"] * 4
         assert all(d["source"]["tool"] == "caido" and d["source"]["kind"] == "live" and d["source"]["version"] == "0.53.1" for d in details), details[0]
         bad = deliver(url, [], env={"XRAYGUN_INGEST_TOKEN": "wrong-token-0000"}, phases=[{"flows": [flow(9)], "wait_ms": 500}])
         assert bad["status"]["failed"] == 1 and any("수집 토큰 불일치(401)" in m for _l, m in bad["logs"])

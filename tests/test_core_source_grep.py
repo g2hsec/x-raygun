@@ -49,9 +49,18 @@ def assert_wording(result) -> None:
 def write_capped_tree(root: Path, benign: int = 60) -> None:
     root.mkdir(parents=True, exist_ok=True)
     for i in range(benign):
-        (root / f"a{i:03d}.java").write_text("class A { int x = 1; }\n", encoding="utf-8")
+        (root / f"a{i:03d}.java").write_text("package com.bank.app; class A { int x = 1; }\n", encoding="utf-8")
     (root / "zz").mkdir()
     (root / "zz" / "Vuln.java").write_text('String pw = "password=hunter22";\nString k = "AKIAIOSFODNN7EXAMPLE";\n', encoding="utf-8")
+
+
+def whole_app_ctx(tmp_path: Path) -> CheckContext:
+    """앱 전체로 대조되는 트리: 앱 패키지의 클래스와, 그 클래스를 컴포넌트로 선언한 매니페스트(트리 밖)."""
+    write_capped_tree(tmp_path / "src", benign=2)
+    manifest = tmp_path / "AndroidManifest.xml"
+    manifest.write_text('<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.bank.app">'
+                        '<application><activity android:name=".a000"/></application></manifest>', encoding="utf-8")
+    return make_ctx(tmp_path / "src", manifest=str(manifest))
 
 
 PATTERNS = [{"regex": r"password\s*=", "desc": "비밀번호 상수", "flags": "i"}, {"regex": "AKIA[0-9A-Z]{16}", "desc": "AWS 키"}]
@@ -79,13 +88,22 @@ def test_source_grep_capped_tree_is_review_not_pass(tmp_path):
     assert res.status == "review" and res.data["truncated"] is True
     full = get_check("source.grep").fn(ctx, {"mode": "match_is_fail", "patterns": PATTERNS})
     assert full.status == "fail" and full.data["truncated"] is False and full.data["counts"] == {"비밀번호 상수": 1, "AWS 키": 1}
-    # 증적 발췌문의 비밀값은 마스킹된다 (redact_hit)
-    assert full.evidence[0] == '[비밀번호 상수] zz/Vuln.java:1: String pw = "password=h******2";'   # 닫는 따옴표 유지
-    assert full.evidence[1] == '[AWS 키] zz/Vuln.java:2: String k = "AK****************LE";'
+    # 증적 발췌문은 원문 그대로 남는다
+    assert full.evidence[0] == '[비밀번호 상수] zz/Vuln.java:1: String pw = "password=hunter22";'
+    assert full.evidence[1] == '[AWS 키] zz/Vuln.java:2: String k = "AKIAIOSFODNN7EXAMPLE";'
     assert not any("←" in ev for ev in full.evidence)   # 증적 구분자는 "[설명] 위치: 발췌" (ios.binary_strings 와 동일 형식)
     # 상한 도달 + 탐지 있음: 판정은 유지하되 일부 점검임을 요약·증적에 남긴다
     partial = get_check("source.grep").fn(ctx, {"mode": "match_is_fail", "patterns": ["class A"], "max_files": 5})
     assert partial.status == "fail" and "일부" in partial.summary and partial.evidence[-1].startswith("점검 파일 5개")
+
+
+def test_hit_paths_use_forward_slashes_on_every_platform(tmp_path):
+    """실기기 회귀(Windows): 증적 줄의 경로가 역슬래시로 남아 리포트·무시 목록의 경로 표기와 어긋났다."""
+    nested = tmp_path / "com" / "example"
+    nested.mkdir(parents=True)
+    (nested / "Key.java").write_text('String k = "needle-1234";\n', encoding="utf-8")
+    hits, _counts = sg.grep_dir(str(tmp_path), ["needle-[0-9]+"], [".java"])
+    assert hits and all("com/example/Key.java" in str(h) and "\\" not in str(h) for h in hits)
 
 
 def test_source_grep_rejects_bad_regex_as_error(tmp_path):
@@ -271,8 +289,7 @@ def grep(ctx, params):
 
 
 def test_source_grep_summaries_always_carry_a_judgement_clause(tmp_path):
-    write_capped_tree(tmp_path / "src", benign=2)
-    ctx = make_ctx(tmp_path / "src")
+    ctx = whole_app_ctx(tmp_path)
     absent = ["NOPE_[0-9]{9}"]
     hit = grep(ctx, {"mode": "match_is_fail", "patterns": PATTERNS, "fail_summary": "민감 키 저장 패턴"})
     assert hit.status == "fail" and hit.summary == f"민감 키 저장 패턴 (2건: 비밀번호 상수: 1, AWS 키: 1) → {sg.FAIL_JUDGEMENT}"
@@ -301,8 +318,7 @@ def test_source_grep_summaries_always_carry_a_judgement_clause(tmp_path):
 
 
 def test_source_grep_absent_status_for_fail_and_review_modes(tmp_path):
-    write_capped_tree(tmp_path / "src", benign=2)
-    ctx = make_ctx(tmp_path / "src")
+    ctx = whole_app_ctx(tmp_path)
     base = {"mode": "match_is_fail", "patterns": ["NOPE_[0-9]{9}"], "pass_summary": "패턴 없음"}
     assert grep(ctx, base).status == "pass"                                                   # 기본값(pass) 유지
     r = grep(ctx, {**base, "absent_status": "review", "absent_summary": "보호 구현 흔적 없음"})
@@ -383,9 +399,8 @@ def test_source_grep_param_exclude_prefixes_works_with_exclude_dirs(tmp_path):
 
 # ---------------------------------------------------------------------------- AND-05 (checks.base.mask)
 
-def test_source_grep_evidence_masks_secret_values_but_keeps_identifiers(tmp_path):
-    """증적 발췌문(소스 한 줄)에 포함된 시크릿 형태 값(API 키·토큰, 시크릿 변수에 할당된 리터럴)은 ios.binary_strings 와 같이
-    마스킹되고, 비밀값이 아닌 식별자·API 이름·설정 키 이름은 그대로 남는다 (데모 픽스처의 Stripe 키·DES 키 노출 회귀)."""
+def test_source_grep_evidence_shows_the_source_line(tmp_path):
+    """증적 발췌문(소스 한 줄)은 시크릿 형태 값(API 키·토큰, 시크릿 변수에 할당된 리터럴)까지 원문으로 싣는다."""
     root = tmp_path / "src"
     root.mkdir()
     (root / "KeychainStore.swift").write_text(
@@ -404,23 +419,31 @@ def test_source_grep_evidence_masks_secret_values_but_keeps_identifiers(tmp_path
     assert res.status == "fail" and res.data["counts"] == {"대상 구문": 7}
     assert_wording(res)
     joined = "\n".join(res.evidence)
-    assert "sk_live_51H8xQ2eZvKYlo2C9DEMO0000000000000000" not in joined and 'apiSecret = "sk_l' in joined
-    assert '"12345678"' not in joined and 'DES_KEY = "1******8"' in joined
-    assert 'Log.d(TAG, "user=" + user + " password=" + password);' in joined        # 변수 참조는 비밀값이 아니므로 유지
-    assert 'Cipher.getInstance("DES/ECB/PKCS5Padding")' in joined                 # API 이름·알고리즘 문자열 유지
-    assert 'putString("auth_token", token)' in joined                             # 설정 키 이름 유지
-    assert 'PREF_KEY_TOKEN = "auth_token"' in joined                              # 식별자 형태 리터럴은 비밀값 아님
+    assert 'apiSecret = "sk_live_51H8xQ2eZvKYlo2C9DEMO0000000000000000"' in joined and 'DES_KEY = "12345678"' in joined
+    assert 'Log.d(TAG, "user=" + user + " password=" + password);' in joined and 'Cipher.getInstance("DES/ECB/PKCS5Padding")' in joined
+    assert 'putString("auth_token", token)' in joined and 'PREF_KEY_TOKEN = "auth_token"' in joined
     assert 'KeychainStore.load("session_token")' in joined
     assert all(ev.startswith("[대상 구문] ") for ev in res.evidence) and len(res.evidence) == 7
-    # 헬퍼 단독: 비밀값이 없는 줄은 바뀌지 않는다
-    for plain in ('android:exported="true"', 'String url = "http://api.example.com/v1/";', 'MODE_WORLD_READABLE',
-                  'UserDefaults.standard.set(password, forKey: "saved_password")',
-                  'NSLog("login request user=\\(user) password=\\(password)")', 'params.put("password", password);'):
-        assert sg.redact_hit(plain) == plain, plain
-    assert sg.redact_hit('log("password=hunter22");') == 'log("password=h******2");'                    # 닫는 따옴표·괄호·세미콜론 유지
-    assert sg.redact_hit('header("Authorization: Basic dXNlcjpzdXBlcnNlY3JldA==")') == 'header("Authorization: Basic dXNl****************dA==")'
-    assert sg.redact_hit('apiKey = "AIzaSyA0123456789abcdefghijklmnopqrstuv"').startswith('apiKey = "AIza') \
-        and "0123456789abcdef" not in sg.redact_hit('apiKey = "AIzaSyA0123456789abcdefghijklmnopqrstuv"')
+
+
+def test_app_lines_come_before_library_lines_in_every_mode(tmp_path):
+    """라이브러리의 일치가 많아도 증적 상한(max_hits) 안에 앱 코드가 먼저 남고, 요약이 라이브러리 건수를 구분해 적는다."""
+    lib = tmp_path / "androidx" / "core"
+    lib.mkdir(parents=True)
+    (lib / "Util.java").write_text("package androidx.core;\nclass Util {\n" + "  void f() { Log.d(TAG, msg); }\n" * 9 + "}\n", encoding="utf-8")
+    app = tmp_path / "com" / "bank" / "app"
+    app.mkdir(parents=True)
+    (app / "Login.java").write_text('package com.bank.app;\nclass Login { void f() { Log.d("t", password); } }\n', encoding="utf-8")
+    params = {"patterns": [{"regex": r"Log\.d\(", "desc": "로그"}], "max_hits": 3}
+    for mode, status in (("match_is_review", "review"), ("match_is_fail", "fail")):
+        r = grep(make_ctx(tmp_path), {**params, "mode": mode})
+        assert r.status == status and "com/bank/app/Login.java:2" in r.evidence[0], r.evidence
+        assert "(10건, 라이브러리 코드 9건 포함: 로그: 10)" in r.summary and r.data["library_hits"] == 9, r.summary
+        assert_wording(r)
+    (app / "Login.java").write_text("package com.bank.app;\nclass Login { }\n", encoding="utf-8")
+    sg.clear_file_cache()
+    r = grep(make_ctx(tmp_path), {**params, "mode": "match_is_review"})
+    assert r.status == "review" and "(9건, 모두 라이브러리 코드: 로그: 9)" in r.summary, r.summary       # 라이브러리에만 있어도 양호로 바꾸지 않는다
 
 
 def test_mask_hides_most_of_short_secrets_and_keeps_long_value_behaviour():

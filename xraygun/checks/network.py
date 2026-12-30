@@ -4,7 +4,9 @@
   accepted(서버가 수락) / rejected(서버가 거부: protocol_version·handshake_failure 알림, 핸드셰이크 중 연결 종료) /
   untested(연결 실패, 시간 초과, 클라이언트 측 프로토콜 미지원, TLS 아닌 응답). untested 는 거부로 세지 않는다.
 - HTTPS_PROXY(https_proxy) 환경 변수가 있으면 CONNECT 터널로 접속한다 (NO_PROXY 준수). 프록시 경유 사실을 증적에 남긴다.
+  프록시를 거친 연결에서 레거시 버전이 협상되면 수락한 쪽이 서버인지 프록시인지 모르므로 review 이다.
 - 인증서 검증 실패(호스트명 불일치·비신뢰 발급자)는 TLS 가로채기 프록시 가능성으로 review 처리한다.
+- 만료가 가까운 인증서는 아직 유효하므로 판정에 넣지 않고 증적에만 적는다.
 """
 from __future__ import annotations
 
@@ -17,7 +19,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import getproxies, proxy_bypass
 
-from .base import CheckContext, failed, passed, register, review, skipped
+from .base import CheckContext, failed, passed, register, review, skipped, supported
 
 LEGACY = [("TLSv1.0", ssl.TLSVersion.TLSv1), ("TLSv1.1", ssl.TLSVersion.TLSv1_1)]
 ACCEPTED, REJECTED, UNTESTED = "accepted", "rejected", "untested"
@@ -164,7 +166,7 @@ def tls_scan(ctx: CheckContext, params: dict) -> Any:
         return skipped("target.api_hosts 가 비어 있음")
     timeout = float(params.get("timeout", DEFAULT_TIMEOUT))
     ev: list[str] = []
-    bad = unverified = untested = connect_fail = 0
+    bad = relayed = unverified = untested = connect_fail = 0
     via_note: str | None = None
     for entry in hosts:
         host, port = split_host(entry)
@@ -172,14 +174,15 @@ def tls_scan(ctx: CheckContext, params: dict) -> Any:
             connect_fail += 1
             ev.append(f"{entry!r}: 호스트 형식 오류 (host 또는 host:port)")
             continue
+        proxy = proxy_for(host)
+        via = f"{proxy[0]}:{proxy[1]}" if proxy else None
         try:
             info = cert_info(host, port, timeout)
-            via_note = info.get("via") or via_note
+            via = info.get("via") or via
             ev.append(f"{host}:{port} 기본 협상 {info['version']} {info['cipher']}, CN={info['subject'] or '-'}, "
                       f"발급자={info['issuer'] or '-'}, 만료까지 {info['days_left']}일")
             if info["days_left"] is not None and info["days_left"] < EXPIRY_WARN_DAYS:
-                bad += 1
-                ev.append(f"  인증서 만료 임박 ({info['not_after']}) → 만료 전 갱신 필요")
+                ev.append(f"  인증서 만료 {info['days_left']}일 전 ({info['not_after']}) → 갱신 일정 확인, 취약 근거에는 넣지 않음")
         except ssl.SSLCertVerificationError as e:
             unverified += 1
             ev.append(f"{host}:{port} 인증서 검증 실패 ({getattr(e, 'verify_message', None) or e}) → 호스트명 불일치 또는 비신뢰 발급자, "
@@ -190,21 +193,28 @@ def tls_scan(ctx: CheckContext, params: dict) -> Any:
         for name, ver in LEGACY:
             state, msg = probe_version(host, port, ver, timeout)
             ev.append(f"  {name}: {msg}")
-            if state == ACCEPTED:
+            if state == ACCEPTED and via:
+                relayed += 1
+            elif state == ACCEPTED:
                 bad += 1
             elif state == UNTESTED:
                 untested += 1
+        via_note = via or via_note
     if via_note:
         ev.insert(0, f"프록시 경유 ({via_note}) → 프록시가 TLS 를 종단하면 결과는 프록시 설정을 반영")
     n = len(hosts)
-    data = {"hosts": n, "bad": bad, "unverified": unverified, "untested": untested, "connect_fail": connect_fail,
+    data = {"hosts": n, "bad": bad, "relayed": relayed, "unverified": unverified, "untested": untested, "connect_fail": connect_fail,
             "proxy": via_note}
     if bad:
-        return failed(f"레거시 TLS 허용 또는 인증서 문제 {bad}건 → 다운그레이드·중간자 공격 노출, TLS 1.2 이상 강제 및 인증서 점검 필요",
-                      ev, **data)
+        return failed(f"레거시 TLS 협상 허용 {bad}건 → 다운그레이드·중간자 공격 노출, TLS 1.2 이상 강제 필요", ev, **data)
+    if relayed:
+        return review(f"프록시({via_note}) 경유 연결에서 레거시 TLS 협상 성공 {relayed}건 → 서버와 프록시 중 어느 쪽이 수락했는지 서버 직접 연결로 재점검", ev, **data)
     if connect_fail == n:
         return review(f"호스트 {n}개 모두 연결 실패 → 네트워크·프록시(HTTPS_PROXY) 환경 확인 후 재점검", ev, **data)
     if connect_fail or unverified or untested:
         return review(f"호스트 {n}개 중 미확인 항목 존재 (연결 실패 {connect_fail}, 인증서 검증 실패 {unverified}, "
                       f"레거시 TLS 프로브 미확인 {untested}) → 해당 호스트 수동 확인 필요", ev, **data)
+    if via_note:
+        # 프록시가 TLS 를 종단하면 협상·인증서가 서버가 아니라 프록시의 것이므로 단독 근거로 쓰지 않는다
+        return supported(f"호스트 {n}개 TLS 1.0/1.1 거부, 인증서 유효(프록시 {via_note} 경유) → 서버 직접 연결로 재점검하여 확정 필요", ev, **data)
     return passed(f"호스트 {n}개 TLS 1.0/1.1 거부, 인증서 유효 → 전송 계층 설정 적정", ev, **data)

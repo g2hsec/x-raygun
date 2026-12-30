@@ -69,13 +69,14 @@
     const target = exportOf(mod, name);
     if (!target) { xr.log("debug", "내보내기 미발견: " + name); return; }
     try {
-      Interceptor.attach(target, {
+      xr.attach(target, {
         onEnter: function () {
           if (this.threadId === JS_TID) return;
           try { reportCall(name, tag, this.context, this.returnAddress); } catch (e) { if (xr.ratelimit("cb_error", 1)) xr.log("warn", name + " 콜백 오류: " + e); }
         }
       });
       hooked++;
+      xr.applied(name);
     } catch (e) { failed++; xr.log("warn", name + " 후킹 실패: " + e); }
   }
   INSECURE.forEach(function (name) { attachHot("libsystem_c.dylib", name, "insecure-random"); });
@@ -98,7 +99,7 @@
         let n = 0;
         matches.forEach(function (m) {
           try {
-            Interceptor.attach(m.address, {
+            xr.attach(m.address, {
               onEnter: function () {
                 if (this.threadId === JS_TID) return;
                 try { reportCall("SystemRandomNumberGenerator.next", "secure-random", this.context, this.returnAddress); } catch (e) { /* 관측 실패 무시 */ }
@@ -112,5 +113,6 @@
     }, 1500);
   }
 
+  xr.require(["rand", "random", "srand", "srandom", "rand_r", "drand48", "erand48", "lrand48", "nrand48", "mrand48", "jrand48", "srand48", "seed48"]);
   report();
 })();

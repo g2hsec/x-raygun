@@ -14,7 +14,7 @@
 // protection bits, NSFileProtectionKey attributes, NSPersistentStoreFileProtectionKey, NSURLFileProtectionKey, directory attributes) are
 // reported at the call; every other observed write is followed by one read-only attributesOfItemAtPath:error: lookup, done later on the
 // script thread (never on the app thread) at most once per path per lookup_interval_ms. Paths are shown relative to the data container
-// and masked; file contents are never read. Nothing is altered.
+// (masked unless mask_mode is off); file contents are never read. Nothing is altered.
 (function () {
   const P = xr.params || {};
   const RATE = Number(P.rate || 10);
@@ -65,7 +65,7 @@
   function cAttach(mod, name, callbacks) {
     const target = exportOf(mod, name);
     if (!target) { xr.log("debug", "내보내기 미발견: " + name); return false; }
-    try { Interceptor.attach(target, listener(name, callbacks)); hooked++; return true; } catch (e) { failed++; xr.log("warn", name + " 후킹 실패: " + e); return false; }
+    try { xr.attach(target, listener(name, callbacks)); hooked++; xr.applied(name); return true; } catch (e) { failed++; xr.log("warn", name + " 후킹 실패: " + e); return false; }
   }
   function objcAttach(cls, sel, callbacks) {
     let klass = null;
@@ -77,10 +77,11 @@
     try {
       const imp = method.implementation;
       const key = imp.toString() + "|" + sel;
-      if (attachedImps[key]) return true;
-      Interceptor.attach(imp, listener(cls + " " + sel, callbacks));
+      if (attachedImps[key]) { xr.applied(cls, sel); return true; }
+      xr.attach(imp, listener(cls + " " + sel, callbacks));
       attachedImps[key] = true;
       hooked++;
+      xr.applied(cls, sel);
       return true;
     } catch (e) { failed++; xr.log("warn", cls + " " + sel + " 후킹 실패: " + e); return false; }
   }
@@ -341,6 +342,11 @@
   }
   if (SUMMARY_MS > 0) setInterval(guard("summary", sendSummary), SUMMARY_MS);
 
+  xr.require(["NSData - writeToFile:options:error:", "NSData - writeToURL:options:error:", "NSString - writeToFile:atomically:encoding:error:", "NSFileManager - createFileAtPath:contents:attributes:",
+    "NSFileManager - setAttributes:ofItemAtPath:error:"]);
+  if (POSIX) xr.require(["open", "openat"]);
   report();
-  [3000, 15000].forEach(function (ms) { setTimeout(guard("retry", function () { if (retryMissing() > 0) report(); }), ms); });
+  function retry() { if (retryMissing() > 0) report(); }
+  setTimeout(guard("retry", retry), 3000);
+  setInterval(guard("retry", function () { if (missing.length > 0) retry(); }), 15000);      // 늦게 올라오는 프레임워크의 클래스
 })();

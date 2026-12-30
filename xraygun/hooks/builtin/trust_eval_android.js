@@ -22,6 +22,11 @@
   const EMPTY_ISSUERS = P.empty_issuers_as_accept_all !== false;
   const BT = Number(P.backtrace_frames || 6);
   const PLATFORM_RX = /^(java\.|javax\.|android\.|com\.android\.|org\.conscrypt|org\.apache\.harmony|sun\.|dalvik\.|libcore\.|kotlin\.|kotlinx\.|com\.google\.android\.gms\.|okhttp3\.internal\.|org\.chromium\.|com\.datatheorem\.android\.trustkit\.pinning\.OkHostnameVerifier)/;
+  // "/u" limits the class search to app loaders: visiting every boot class stalls the first query for about 10 s on a real device.
+  // Boot classes are platform code (PLATFORM_RX) except the legacy Apache verifiers below, which apps still pass to HttpsURLConnection.
+  // AbstractVerifier declares the boolean verify(String, SSLSession) that HttpsURLConnection calls; its subclasses only add void overloads.
+  const BOOT_VERIFIERS = ["org.apache.http.conn.ssl.AbstractVerifier", "org.apache.http.conn.ssl.AllowAllHostnameVerifier",
+    "org.apache.http.conn.ssl.BrowserCompatHostnameVerifier", "org.apache.http.conn.ssl.StrictHostnameVerifier"];
   const hookedClasses = {};
   const pendingSslError = {};   // tid -> { host, error }
   let hooked = 0, failed = 0, rescans = 0;
@@ -59,15 +64,18 @@
     } catch (e) { return "?"; }
   }
   function className(obj) {
-    try { return obj == null ? "null" : String(obj.getClass().getName()); } catch (e) { return xr.str(obj); }
+    // 인자 타입이 인터페이스(HostnameVerifier·TrustManager)이면 래퍼에 getClass 가 없다 → Object 로 바꿔 실제 클래스를 읽는다
+    try {
+      return obj == null ? "null" : String((obj.getClass ? obj : Java.cast(obj, Java.use("java.lang.Object"))).getClass().getName());
+    } catch (e) { return xr.str(obj); }
   }
   function implementations(ifaceName, methodName) {
     const found = [];
     const iface = xr.javaUse(ifaceName);
     if (!iface) return found;
-    let candidates = [];
+    let candidates = BOOT_VERIFIERS.slice();
     try {
-      Java.enumerateMethods("*!" + methodName).forEach(function (group) {
+      Java.enumerateMethods("*!" + methodName + "/u").forEach(function (group) {
         group.classes.forEach(function (c) { candidates.push(c.name); });
       });
     } catch (e) {

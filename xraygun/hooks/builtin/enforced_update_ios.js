@@ -52,7 +52,7 @@
       const out = {};
       if (callbacks.onEnter) out.onEnter = guard(cls + " " + sel, callbacks.onEnter);
       if (callbacks.onLeave) out.onLeave = guard(cls + " " + sel, callbacks.onLeave);
-      Interceptor.attach(imp, out);
+      xr.attach(imp, out);
       attachedImps[key] = true;
       hooked++;
       return true;
@@ -71,9 +71,10 @@
   }
   function maskUrl(url) {
     const s = String(url || "");
+    if (xr.mask === "off") return xr.trunc(s, 160);
     const q = s.indexOf("?");
     const base = (q >= 0 ? s.slice(0, q) : s).split("#")[0];
-    // 경로의 24자 이상 토큰형 구간(재설정·인증 링크의 토큰)은 길이만 남긴다
+    // 마스킹 사용 시 경로의 24자 이상 토큰형 구간(재설정·인증 링크의 토큰)은 길이만 남긴다
     const path = base.replace(/[A-Za-z0-9_~.%-]{24,}/g, function (seg) { return /^[a-z0-9.-]+$/.test(seg) && seg.indexOf(".") > 0 ? seg : "<masked:" + seg.length + ">"; });
     let shown = xr.maskLike(xr.trunc(path, 160));
     if (q >= 0) {
@@ -130,7 +131,7 @@
     if (urlPtr.isNull()) return;
     const url = new ObjC.Object(urlPtr).absoluteString().toString();
     if (!STORE_RX.test(url)) return;
-    emit(api, [maskUrl(url)], ["store-redirect"], ctx);
+    emit(api, [maskUrl(url)], ["store-redirect", "undetermined"], ctx);       // 평가·리뷰 링크도 스토어로 이동한다: 업데이트 확인의 근거로 세지 않는다
   }
   objcAttach("UIApplication", "- openURL:options:completionHandler:", { onEnter: function (args) { storeOpen("-[UIApplication openURL:options:completionHandler:]", args[2], this.context); } });
   objcAttach("UIApplication", "- openURL:", { onEnter: function (args) { storeOpen("-[UIApplication openURL:]", args[2], this.context); } });
@@ -139,7 +140,7 @@
     if (ctx.threadId === JS_TID) return;
     let id = "?";
     try { const v = new ObjC.Object(a[2]).objectForKey_("id"); if (v !== null) id = v.toString(); } catch (e) { id = "?"; }
-    emit("-[SKStoreProductViewController loadProductWithParameters:completionBlock:]", ["itemIdentifier=" + xr.trunc(id, 20)], ["store-redirect"], ctx.context);
+    emit("-[SKStoreProductViewController loadProductWithParameters:completionBlock:]", ["itemIdentifier=" + xr.trunc(id, 20)], ["store-redirect", "undetermined"], ctx.context);
   });
   if (sk) hooked++;
 

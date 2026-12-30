@@ -20,18 +20,18 @@ import pytest
 from xraygun.checks import CheckContext, get_check
 from xraygun.checks import hook as H
 from xraygun.checks.base import REGISTRY, is_device_check
-from xraygun.models import CheckItem, Target
+from xraygun.models import CheckItem, CheckSpec, Target
 from tests.fakes import FakeClock, FakeHooksService, make_hook_event
 
 EMOJI = re.compile("[\U0001F300-\U0001FAFF☀-➿⭐⭕‼⁉™ℹ↔-↪⌚-⏿▪-◾]")
 OBSERVE = get_check("hook.observe").fn
 PROBE = get_check("hook.probe").fn
-DATA_KEYS = {"session_id", "restored_from", "scripts", "events", "unique", "dropped", "counts", "tags", "bypass_active", "signals", "files"}
+DATA_KEYS = {"session_id", "restored_from", "scripts", "events", "event_refs", "unique", "dropped", "counts", "tags", "bypass_active", "signals", "files"}
 CRYPTO01 = {"scripts": ["crypto_params_android", "crypto_params_ios"], "fail_tags": ["ecb", "ecb-default", "broken-alg"], "review_tags": ["cipher"],
             "absent_status": "pass",
-            "summary_fail": "Cipher/CCCrypt 변환에 ECB 모드·모드 미지정 또는 DES/3DES/RC2/RC4/Blowfish 사용 {k}건(백트레이스 기록) → 암호문 패턴 노출·복호화 가능",
-            "summary_review": "표준 변환 문자열(AES/GCM 등) 호출 {n}건 → 보호 대상 데이터의 민감성은 호출부 확인",
-            "absent_summary": "대칭 암호 API 호출 미관측(세션 {s}초) → 런타임 대칭 암호 미사용 추정"}
+            "summary_fail": "Cipher/CCCrypt 변환에 ECB 모드·모드 미지정 또는 DES/3DES/RC2/RC4/Blowfish 사용 {k}건(실행 중에 관측한 호출이므로 앱 패키지 밖의 코드도 포함, 백트레이스 기록) → 암호문 패턴 노출·복호화 가능",
+            "summary_review": "대칭 암호 API 호출 {k}건({apis}; {tags}), 앱 코드의 ECB·취약 알고리즘 호출 미확인 → 증적의 변환 문자열·호출자와 보호 대상 데이터의 민감성 확인(AES/ECB/NoPadding 은 넣는 블록 수가 후킹에 보이지 않음)",
+            "absent_summary": "대칭 암호 API 호출 미관측(세션 {s}초) → 수행한 기능 범위에서 암호 사용 미확인, 암복호화 기능 수행 후 재평가"}
 PROBE_SCRIPT = {"name": "hook_detection_probe_android", "mode": "probe"}
 
 
@@ -62,8 +62,13 @@ def probe(svc, params: dict, platform: str = "android", state: dict | None = Non
     return result
 
 
+def applied(*names: str) -> list[dict]:
+    """훅 적용 결과(progress hooked)를 알린 스크립트 목록 원소: 결과를 알리지 않은 스크립트의 '미관측' 은 근거가 아니다 (RH-02)."""
+    return [{"name": n, "progress": {"phase": "hooked", "hooked": 5, "failed": 0}} for n in names]
+
+
 def crypto_service(**kw) -> FakeHooksService:
-    kw.setdefault("scripts", ["crypto_params_android", "crypto_params_ios"])
+    kw.setdefault("scripts", applied("crypto_params_android", "crypto_params_ios"))
     return FakeHooksService(**kw)
 
 
@@ -150,6 +155,26 @@ def test_preamble_startup_terminated_is_review():
     assert result.summary == H.STARTUP_TERMINATED_SUMMARY
 
 
+def test_startup_termination_does_not_hide_what_the_same_run_observed():
+    """앱이 다시 부착된 직후 꺼져도 앞선 부착에서 관측한 취약은 남고, 사유는 증적 줄로 붙는다. 양호는 이 상태에서 확정하지 않는다."""
+    svc = crypto_service(signals={"startup_terminated": True})
+    svc.add_event(tags=["logging"], items=["OTHER-01"])
+    none = observe(svc, CRYPTO01)
+    assert (none.status, none.summary, none.data["waiting"]) == ("review", H.STARTUP_TERMINATED_SUMMARY, True)
+    assert H.STARTUP_TERMINATED_NOTE not in none.evidence
+    svc.add_event(tags=["cipher", "ecb-default"])
+    seen = observe(svc, CRYPTO01)
+    assert seen.status == "fail" and H.STARTUP_TERMINATED_NOTE in seen.evidence and "waiting" not in seen.data
+    assert any("ecb-default" in line for line in seen.evidence)
+    svc.set_load_state("crypto_params_android", "error")               # 적용 도중 앱이 꺼져 생긴 적용 실패도 관측을 가리지 않는다
+    svc.set_load_state("crypto_params_ios", "error")
+    assert observe(svc, CRYPTO01).status == "fail"
+    svc = crypto_service(signals={"startup_terminated": True})
+    svc.add_event(tags=["cipher", "gcm"])
+    good = observe(svc, {**CRYPTO01, "review_tags": [], "pass_tags": ["gcm"]})
+    assert (good.status, good.summary) == ("review", H.STARTUP_TERMINATED_SUMMARY)
+
+
 # ---------------------------------------------------------------------------- 스크립트 해석·적용
 
 def test_unknown_script_ref_is_errored_with_ref_name():
@@ -217,6 +242,17 @@ def test_script_error_lines_and_all_failed_is_errored():
     assert result.status == "error" and result.summary.startswith("후킹 스크립트 적용 실패") and len(result.evidence) == 2
 
 
+def test_failure_reason_of_the_service_is_shown_instead_of_the_lint_advice():
+    """휴대폰 화면이 꺼져 앱이 멈춘 것인데 스크립트 구문을 확인하라고 안내하던 결함 (실기기 확인)."""
+    svc = FakeHooksService(scripts=[{"name": "crypto_params_android", "state": "pending", "error": "앱이 응답하지 않음 → 화면 확인"},
+                                    {"name": "logging_android", "state": "error", "error": "스크립트 생성 시간 초과 (30초): logging_android"}],
+                           load_states={"crypto_params_android": "pending", "logging_android": "error"}, attached_seconds=300)
+    result = observe(svc, {"scripts": ["crypto_params_android", "logging_android"]})
+    assert result.status == "review" and "lint" not in result.summary
+    assert "[crypto_params_android] 대기: 앱이 응답하지 않음 → 화면 확인" in result.evidence
+    assert "[logging_android] 적용 실패: 스크립트 생성 시간 초과 (30초): logging_android" in result.evidence
+
+
 def test_progress_unsupported_detail_surfaces_as_evidence_line():
     svc = FakeHooksService(scripts=[{"name": "crypto_params_android", "progress": {"phase": "unsupported", "detail": "javax.crypto.Cipher 클래스 미발견"}}])
     svc.add_event(tags=["cipher"])
@@ -252,11 +288,13 @@ def test_review_pass_and_other_status_variants():
     svc = crypto_service()
     svc.add_event(tags=["cipher"])
     assert observe(svc, {"scripts": ["crypto_params_android"], "review_tags": ["cipher"]}).status == "review"
-    assert observe(svc, {"scripts": ["crypto_params_android"], "pass_tags": ["cipher"]}).status == "pass"
+    good = observe(svc, {"scripts": ["crypto_params_android"], "pass_tags": ["cipher"]})
+    assert good.status == "pass" and good.data["support_only"] is True                        # 양호 사례를 하나 보았을 뿐: 보조 근거
     assert observe(svc, {"scripts": ["crypto_params_android"]}).status == "review"            # other_status 기본 review
-    assert observe(svc, {"scripts": ["crypto_params_android"], "other_status": "pass"}).status == "pass"
+    seen = observe(svc, {"scripts": ["crypto_params_android"], "other_status": "pass"})
+    assert seen.status == "pass" and "support_only" not in seen.data                          # 존재 확인 행은 확정 근거
     ignored = observe(svc, {"scripts": ["crypto_params_android"], "other_status": "ignore", "absent_status": "pass"})
-    assert ignored.status == "pass" and ignored.summary.startswith("관련 API 호출 미관측(세션 300초)")
+    assert ignored.status == "pass" and ignored.summary.startswith("관련 API 호출 미관측(세션 300초)") and ignored.data["support_only"] is True
     assert ignored.data["counts"]["other"] == 1
 
 
@@ -363,15 +401,16 @@ def test_events_hinting_other_items_are_not_candidates():
 # ---------------------------------------------------------------------------- 부재 판정·duration·evidence_only·suspend_on
 
 def test_absent_status_gated_by_min_session_seconds_and_events_total():
-    svc = FakeHooksService(scripts=["crypto_params_android", "logging_android"], attached_seconds=130)
+    svc = FakeHooksService(scripts=applied("crypto_params_android", "logging_android"), attached_seconds=130)
     svc.add_event(script="logging_android", api="android.util.Log.d", args=["Auth", "x"], tags=["log"])
     result = observe(svc, CRYPTO01)
-    assert result.status == "pass" and result.summary == "대칭 암호 API 호출 미관측(세션 130초) → 런타임 대칭 암호 미사용 추정"
-    short = FakeHooksService(scripts=["crypto_params_android", "logging_android"], attached_seconds=119)
+    assert result.status == "pass" and result.summary == "대칭 암호 API 호출 미관측(세션 130초) → 수행한 기능 범위에서 암호 사용 미확인, 암복호화 기능 수행 후 재평가"
+    assert result.data["support_only"] is True
+    short = FakeHooksService(scripts=applied("crypto_params_android", "logging_android"), attached_seconds=119)
     short.add_event(script="logging_android", api="android.util.Log.d", args=["Auth", "x"], tags=["log"])
     waiting = observe(short, CRYPTO01)
     assert waiting.status == "review" and waiting.summary == "관찰 119초, 앱 이벤트 1건 → 세션 지속 후 재평가"
-    silent = FakeHooksService(scripts=["crypto_params_android"], attached_seconds=600)
+    silent = FakeHooksService(scripts=applied("crypto_params_android"), attached_seconds=600)
     assert observe(silent, CRYPTO01).summary == "관찰 600초, 앱 이벤트 0건 → 세션 지속 후 재평가"
     custom = observe(svc, {**CRYPTO01, "min_session_seconds": 200})
     assert custom.status == "review" and custom.summary.startswith("관찰 130초")
@@ -379,13 +418,14 @@ def test_absent_status_gated_by_min_session_seconds_and_events_total():
     assert default_summary.status == "fail" and default_summary.summary == "관련 API 호출 미관측(세션 130초) → 기능 수행 후 재점검"
 
 
-def test_restored_seconds_count_toward_the_session_basis():
-    svc = FakeHooksService(scripts=["crypto_params_android", "logging_android"], attached_seconds=30)
+def test_restored_seconds_do_not_count_toward_the_session_basis():
+    """RH-04: 복원된 이전 세션의 시간은 지금 스크립트가 끊김 없이 관측한 시간이 아니다 → 미관측의 근거로 더하지 않는다."""
+    svc = FakeHooksService(scripts=applied("crypto_params_android", "logging_android"), attached_seconds=30)
     svc.set_restored("hk-old", events=1, seconds=100)
     svc.add_event(script="logging_android", api="android.util.Log.d", args=["Auth", "x"], tags=["log"], restored=True)
     result = observe(svc, CRYPTO01)
-    assert result.status == "pass" and "세션 130초" in result.summary and result.data["signals"]["restored_seconds"] == 100
-    assert result.evidence[0].split(" | ")[2] == "관측 130초"
+    assert result.status == "review" and result.summary == "관찰 30초, 앱 이벤트 1건 → 세션 지속 후 재평가" and result.data["signals"]["restored_seconds"] == 100
+    assert result.evidence[0].split(" | ")[2] == "부착 130초"
 
 
 def test_duration_window_excludes_old_events():
@@ -454,7 +494,7 @@ def test_summary_templates_fill_placeholders_and_get_a_judgement_clause():
     assert absent.summary == "미관측 200초 → 기능 수행 후 재점검"
 
 
-def test_evidence_lines_shape_newest_first_with_backtrace_count_and_keep():
+def test_evidence_lines_shape_deciding_first_then_newest_with_backtrace_count_and_keep():
     clock = FakeClock(now=1_700_000_000.0)
     svc = crypto_service(clock=clock, attached_seconds=300)
     svc.dropped = 7
@@ -463,15 +503,20 @@ def test_evidence_lines_shape_newest_first_with_backtrace_count_and_keep():
     svc.add_event(tags=["cipher"], api="javax.crypto.Cipher.getInstance", args=["AES/CBC/PKCS5Padding"], ts=1_700_000_030_000)
     result = observe(svc, {"scripts": ["crypto_params_android"], "fail_tags": ["ecb"], "review_tags": ["cipher"], "keep": 2})
     first, rest = result.evidence[0], result.evidence[1:]
-    assert first.startswith("집계 시작 ") and " | 세션 hk-20260101-000000-4242 | 관측 300초 | 이벤트 6건 (중복 제거 3건, 폐기 7건)" in first
+    assert first.startswith("첫 점검 ") and first.endswith(
+        " | 세션 hk-20260101-000000-4242 | 부착 300초 | 이벤트 6건 (세션 전체, 고유 3건, 스크립트 폐기 7건)")
     event_lines = [line for line in rest if line.startswith("[")]
-    assert len(event_lines) == 2 and "AES/GCM/NoPadding" in event_lines[0] and "AES/CBC/PKCS5Padding" in event_lines[1]
-    assert "→" not in event_lines[0] and "[cipher]" in event_lines[0]
+    assert len(event_lines) == 2 and "[cipher, ecb]" in event_lines[0] and "AES/GCM/NoPadding" in event_lines[1]      # 취약 판정의 근거가 먼저, 그다음 최신순
+    assert "→" not in event_lines[1] and "[cipher]" in event_lines[1]
+    assert rest[0] == "고유 이벤트 3건 중 일부 표시 (판정에 쓰인 이벤트 먼저)"
     assert result.evidence[-1] == "증적 파일: hooks/hk-20260101-000000-4242/crypto_params_android.jsonl"
     full = observe(svc, {"scripts": ["crypto_params_android"], "fail_tags": ["ecb"], "review_tags": ["cipher"]})
     ecb_index = next(i for i, line in enumerate(full.evidence) if "ecb" in line)
     assert full.evidence[ecb_index].endswith("[cipher, ecb] ×4") and re.match(r"^\[\d{2}:\d{2}:\d{2}\] 신규 javax", full.evidence[ecb_index])
     assert full.evidence[ecb_index + 1:ecb_index + 4] == ["    f1", "    f2", "    f3"] and not full.evidence[ecb_index + 4].startswith("    f4")
+    order = [line for line in full.evidence if line.startswith("[")]
+    assert ["ecb" in order[0], "AES/GCM/NoPadding" in order[1], "AES/CBC/PKCS5Padding" in order[2]] == [True] * 3 and len(order) == 3
+    assert not any(line.startswith("고유 이벤트") for line in full.evidence)
 
 
 def test_idempotent_runs_and_new_marker_only_on_first_sight():
@@ -499,7 +544,24 @@ def test_ctx_state_is_json_serialisable_and_resets_seen_on_session_change():
     svc.add_event(tags=["cipher"])
     result = observe(svc, CRYPTO01, state=state)
     assert state["session_id"].startswith("hk-restart-") and any(" 신규 " in line for line in result.evidence)
-    assert state["since"] == result.evidence[0].split(" | ")[0].replace("집계 시작 ", "")
+    assert result.evidence[0].split(" | ")[0] == f"첫 점검 {state['since']}"
+
+
+def test_event_refs_follow_the_event_lines():
+    """근거의 이벤트 줄과 같은 순서로 `세션:번호` 를 싣는다: 줄마다 그 후킹 이벤트를 연다."""
+    from xraygun import findings
+    svc = crypto_service()
+    old = svc.add_event(tags=["cipher", "ecb"], args=["AES/ECB/PKCS5Padding"], session="hk-20251231-235900-4000", backtrace=["f1", "f2"])
+    svc.add_event(tags=["cipher"], args=["AES/CBC/PKCS5Padding"])
+    new = svc.add_event(tags=["cipher"], args=["AES/GCM/NoPadding"])
+    params = {"scripts": ["crypto_params_android"], "fail_tags": ["ecb"], "review_tags": ["cipher"], "keep": 2}
+    result = observe(svc, params)
+    assert result.data["event_refs"] == [old.ref, new.ref]
+    lines = [line for line in result.evidence if re.match(r"\[\d\d:", line)]
+    assert len(lines) == 2 and "AES/ECB" in lines[0] and "AES/GCM" in lines[1]
+    item = CheckItem(id="CRYPTO-01", group="CRYPTO", title="t", checks=[CheckSpec("hook.observe", params)])
+    rows = findings.rows(item, {"status": "fail", "results": {"hook.observe": result.to_dict()}})
+    assert {row["ref"]["ref"]: row["value"].split(" →")[0] for row in rows} == {old.ref: "AES/ECB/PKCS5Padding", new.ref: "AES/GCM/NoPadding"}
 
 
 def test_seen_is_capped():
@@ -557,7 +619,7 @@ def test_probe_not_loaded_without_auto_load_is_review_with_manual_line():
     assert result.status == "review" and result.summary == H.PROBE_NOT_LOADED
     assert result.evidence[-1] == "[hook_detection_probe_android] 수동 적용 대상 (xraygun hooks load hook_detection_probe_android)"
     assert result.evidence[1].startswith("대상 API 14종: AccountManager.getPassword")
-    assert svc.calls_named("command") == [] and set(result.data) == DATA_KEYS
+    assert svc.calls_named("command") == [] and set(result.data) == DATA_KEYS | {"waiting"}
     args = svc.calls_named("ensure_loaded")[0][2]
     assert args["targets"] == H.PROBE_TARGETS["android"] and args["grace_seconds"] == 20
 
@@ -716,7 +778,7 @@ def spec_platform(params: dict) -> str:
 
 def spec_service(params: dict, platform: str, attached: int = 300) -> tuple[FakeHooksService, list[str]]:
     names = [s for s in params["scripts"] if s.endswith(f"_{platform}")]
-    svc = FakeHooksService(scripts=names, platform=platform, attached_seconds=attached)
+    svc = FakeHooksService(scripts=applied(*names), platform=platform, attached_seconds=attached)
     return svc, names
 
 
@@ -748,6 +810,7 @@ def test_section_7_2_item_params_classify_their_tags(item):
     absent = observe(svc, params, item=item, platform=platform)
     expected_absent = "review" if evidence_only else params.get("absent_status", "review")
     assert absent.status == expected_absent, (item, absent.summary)
+    assert absent.data.get("support_only", False) is (expected_absent == "pass"), (item, absent.data)          # 미관측은 항상 보조 근거
     assert not PLACEHOLDER_RX.search(absent.summary)
     if params.get("absent_summary"):
         assert absent.summary == H._render(params["absent_summary"], {"s": 300, "n": 0, "k": 0}, H.ABSENT_JUDGEMENT)
@@ -982,7 +1045,7 @@ def test_probe_auto_load_records_command_failures_and_requests_again():
     assert clean["error"] is None
 
 
-def test_absence_needs_a_loaded_script_or_a_restored_observation_basis():
+def test_absence_needs_a_loaded_script_even_with_a_restored_session():
     """H2 보강: 스펙의 스크립트가 로드되지 않은(대기·수동 해제) 동안의 '미관측' 은 부재 판정(absent_status) 근거가 아니다."""
     params = {"scripts": ["crypto_params_android"], "fail_tags": ["ecb"], "other_status": "ignore", "absent_status": "pass"}
     svc = crypto_service(load_states={"crypto_params_android": "pending"}, attached_seconds=300)
@@ -991,8 +1054,8 @@ def test_absence_needs_a_loaded_script_or_a_restored_observation_basis():
     assert waiting.status == "review" and waiting.summary == "관찰 스크립트 미적용(crypto_params_android 대기) → 적용 후 재평가"
     svc.set_load_state("crypto_params_android", "unloaded")
     assert observe(svc, params).summary == "관찰 스크립트 미적용(crypto_params_android 해제) → 적용 후 재평가"
-    svc.set_restored("hk-20251231-230000-4242", events=3, seconds=200)                                  # 복원 세션의 관찰 시간 = 근거
-    assert observe(svc, params).status == "pass"
+    svc.set_restored("hk-20251231-230000-4242", events=3, seconds=200)                                  # 이전 세션의 시간은 훅 적용 범위를 말해 주지 않는다
+    assert observe(svc, params).status == "review"
     loaded = crypto_service(attached_seconds=300)
     loaded.add_event(script="logging_android", tags=["log"], api="android.util.Log.d", args=["x"])
     assert observe(loaded, params).status == "pass"
@@ -1050,7 +1113,7 @@ def test_partial_observation_scripts_turn_absent_pass_into_review():
               "absent_summary": "StrictMode API·상세 로그 미관측(세션 {s}초) → 이상 없음"}
     result = observe(svc, params, item="RESILIENCE-13")
     assert result.status == "review"
-    assert result.summary == "관찰 스크립트 부분 관측(strictmode_android: attach 모드: Application.onCreate 구간 미관측 → spawn 모드로 재평가) → spawn 모드로 재평가"
+    assert result.summary == "관찰 스크립트 부분 관측(strictmode_android: attach 모드: Application.onCreate 구간 미관측 → spawn 모드로 재평가) → 미관측 범위 수동 확인"
     assert "[strictmode_android] 부분 관측: attach 모드: Application.onCreate 구간 미관측 → spawn 모드로 재평가" in result.evidence
     svc.add_event(script="strictmode_android", api="android.os.StrictMode.setVmPolicy", args=[], tags=["strictmode"], items=["RESILIENCE-13"])
     assert observe(svc, params, item="RESILIENCE-13").status == "fail"
@@ -1058,6 +1121,25 @@ def test_partial_observation_scripts_turn_absent_pass_into_review():
                                       "logging_android"], attached_seconds=300)
     whole.add_event(script="logging_android", api="android.util.Log.d", args=["t", "m"], tags=["log"], items=["STORAGE-07"])
     assert observe(whole, params, item="RESILIENCE-13").status == "pass"
+
+
+@pytest.mark.parametrize("progress, reason", [
+    ({"phase": "unsupported", "detail": "android.app.ContextImpl 클래스 미발견"}, "android.app.ContextImpl 클래스 미발견"),
+    ({"phase": "error", "detail": "Java 브리지 로드 실패"}, "Java 브리지 로드 실패"),
+    ({"phase": "hooked", "hooked": 0, "failed": 3}, "적용된 훅 0개"),
+])
+def test_scripts_without_any_hook_turn_absent_pass_into_review(progress, reason):
+    """훅을 하나도 걸지 못한 스크립트의 '미관측' 은 양호의 근거가 아니다. 훅이 걸린 뒤에는 평소대로 판정한다."""
+    params = {"scripts": ["implicit_intents_android"], "fail_tags": ["implicit"], "absent_status": "pass", "absent_summary": "암시적 인텐트 미관측(세션 {s}초) → 이상 없음"}
+    svc = FakeHooksService(scripts=[{"name": "implicit_intents_android", "mode": "observe", "progress": progress}, "logging_android"], attached_seconds=300)
+    svc.add_event(script="logging_android", api="android.util.Log.d", args=["t", "m"], tags=["log"], items=["STORAGE-07"])
+    result = observe(svc, params, item="PLATFORM-08")
+    assert result.status == "review"
+    assert result.summary == f"관찰 스크립트 훅 미적용(implicit_intents_android: {reason}) → 미관측을 양호로 볼 근거 없음"
+    hooked = FakeHooksService(scripts=[{"name": "implicit_intents_android", "mode": "observe", "progress": {"phase": "hooked", "hooked": 2, "failed": 0}},
+                                       "logging_android"], attached_seconds=300)
+    hooked.add_event(script="logging_android", api="android.util.Log.d", args=["t", "m"], tags=["log"], items=["STORAGE-07"])
+    assert observe(hooked, params, item="PLATFORM-08").status == "pass"
 
 
 def test_header_reports_evicted_apart_from_dropped_and_restored_plus_live_label():
@@ -1074,7 +1156,7 @@ def test_header_reports_evicted_apart_from_dropped_and_restored_plus_live_label(
     svc.add_event(tags=["cipher"], count=5, extra={"restored_count": 3})
     svc.add_event(tags=["cipher"], api="javax.crypto.Cipher.init", restored=True, count=2)
     result = observe(svc, CRYPTO01)
-    assert "(중복 제거 2건, 폐기 2건, 버퍼 밖 12건 (파일 보존))" in result.evidence[0]
+    assert "(세션 전체, 고유 2건, 스크립트 폐기 2건, 버퍼 밖 12건 (파일 보존))" in result.evidence[0]
     lines = "\n".join(result.evidence)
     assert "복원+신규 javax.crypto.Cipher.getInstance" in lines and "×5 (복원 3건 포함)" in lines and " 복원 신규 javax.crypto.Cipher.init" in lines
     assert "복원+신규 신규" not in lines

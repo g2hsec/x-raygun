@@ -32,6 +32,7 @@ from xraygun.checklist import load_checklist
 from xraygun.client import InProcessClient, ServerError, WsClient
 from xraygun.engine import Engine
 from xraygun.flows.parsers import MITM_MISSING
+from xraygun.hooks.service import UNLOAD_REFUSED
 from xraygun.models import Target
 from starlette.websockets import WebSocketDisconnect
 
@@ -193,7 +194,7 @@ class _StrictHooks(FakeHooksService):
         "attach": _ServiceRefusal(409, "이미 부착된 세션 → 분리 후 재시도"),
         "restart": _ServiceRefusal(409, "전환 진행 중 → 완료 후 재요청"),
         "load": _ServiceRefusal(422, "훅 스크립트 검증 실패", [{"level": "error", "line": 3, "message": "훅 스크립트 구문 오류 x.js:3 → SyntaxError"}]),
-        "unload": _ServiceRefusal(409, "관측 스크립트 해제·재적용은 세션 재시작으로 수행 → xraygun hooks restart"),
+        "unload": _ServiceRefusal(409, UNLOAD_REFUSED),
         "import": _ServiceRefusal(404, "복원할 후킹 세션 없음: hk-20250101-000000-1"),
         "probe": KeyError("알 수 없는 스크립트: hook_detection_probe_android"),
         "detach": RuntimeError("unexpected"),
@@ -212,7 +213,7 @@ def test_hook_service_refusals_map_to_http_status():
         r = c.post("/api/hooks/scripts/crypto_params_android/load")
         assert r.status_code == 422 and r.json()["detail"] == "훅 스크립트 검증 실패" and r.json()["issues"][0]["line"] == 3
         r = c.post("/api/hooks/scripts/crypto_params_android/unload")
-        assert r.status_code == 409 and r.json()["detail"].endswith("xraygun hooks restart")
+        assert r.status_code == 409 and r.json()["detail"] == UNLOAD_REFUSED
         r = c.post("/api/hooks/import", json={"session": "hk-20250101-000000-1"})
         assert r.status_code == 404 and r.json()["detail"] == "복원할 후킹 세션 없음: hk-20250101-000000-1"
         r = c.post("/api/hooks/probe")
@@ -1039,7 +1040,7 @@ def test_dns_rebinding_host_is_refused_on_every_route_and_ws(tmp_path):
     c = TestClient(app, base_url=f"http://{REBIND}", client=LOOPBACK)
     same_origin = {"Origin": f"http://{REBIND}"}                                       # 재바인딩 페이지: Host 와 Origin 이 같다
     for method, path, kw in (("GET", "/", {}), ("GET", "/api/snapshot", {}), ("GET", "/api/hooks/events", {}),
-                             ("GET", "/static/app.js", {}), ("GET", "/api/report.md", {}),
+                             ("GET", "/static/js/main.js", {}), ("GET", "/api/report.md", {}),
                              ("POST", "/api/flows/session", {"json": {"action": "start", "ca_trust": "none"}}),
                              ("POST", "/api/flows", {"json": EVENT}),
                              ("POST", "/api/items/STORAGE-01/status", {"json": {"status": "pass"}}),

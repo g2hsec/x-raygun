@@ -44,11 +44,11 @@ ANDROID_SCRIPTS = ["crypto_params_android", "storage_writes_android", "logging_a
 IOS_SCRIPTS = ["keychain_access_ios", "logging_ios", "pinning_observe_ios", "hook_detection_probe_ios"] + list(IOS_SECOND_WAVE)
 FIXTURES = [("android", s) for s in ANDROID_SCRIPTS + ["custom_demo"]] + [("ios", s) for s in IOS_SCRIPTS + ["custom_demo"]]
 PROBES = {"hook_detection_probe_android", "hook_detection_probe_ios"}
-COMMON_TAGS = {"sensitive", "raw", "unsupported"}
+COMMON_TAGS = {"sensitive", "raw", "unsupported", "undetermined"}
 # §5.6 고정 태그 어휘 (첫 물결 12개 + 데모 사용자 스크립트)
 VOCAB: dict[str, set[str]] = {
     "storage_writes_android": {"prefs-write", "plaintext", "plaintext-sensitive", "encrypted-prefs", "crypto-op", "encoding-op", "sqlite-write", "file-create"},
-    "logging_android": {"log", "sensitive", "verbose", "pii-candidate", "marker"},
+    "logging_android": {"log", "sensitive", "verbose", "verbose-platform", "pii-candidate", "marker"},
     "crypto_params_android": {"cipher", "ecb", "ecb-default", "broken-alg", "asymmetric", "weak-hash", "raw-key", "iv-seen", "iv-reuse", "iv-fixed", "key-multiuse",
                               "provider-explicit", "insecure-random", "secure-random", "keystore-param"},
     "network_apis_android": {"url", "cleartext", "loopback", "plain-socket", "weak-tls", "proxy-set", "auth-header", "connect"},
@@ -70,7 +70,6 @@ EMOJI = re.compile("[\U0001F300-\U0001FAFF☀-➿⭐⭕‼⁉™ℹ↔-↪⌚-�
 POLITE = re.compile(r"[가-힣](합니다|습니다|입니다|세요|십시오)")
 FORBIDDEN = re.compile(r"(?<![A-Za-z])AI(?![A-Za-z])|인공지능|스마트|[←↔⇒]|~")
 HANGUL_EXCLAMATION = re.compile(r"[가-힣].*!|!.*[가-힣]")        # 느낌표는 한국어 문구에서만 금지 (Module!symbol 백트레이스 표기는 허용)
-RAW_SECRET = re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|Bearer\s+[A-Za-z0-9._\-=]{16,}|(password|token|secret)=(?!<masked)[A-Za-z0-9@!#$%^&*_-]{6,}", re.I)
 
 
 def fixture_path(platform: str, script: str) -> Path:
@@ -138,13 +137,13 @@ def test_fixture_lines_are_schema_valid_with_one_invalid_and_one_file_message(pl
 
 
 @pytest.mark.parametrize("platform,script", FIXTURES, ids=[f"{p}/{s}" for p, s in FIXTURES])
-def test_fixture_text_is_masked_and_follows_the_writing_rules(platform, script):
+def test_fixture_text_holds_raw_fictitious_values_and_follows_the_writing_rules(platform, script):
     text = fixture_path(platform, script).read_text(encoding="utf-8")
     assert not EMOJI.search(text) and not POLITE.search(text), script
     for entry in load_lines(platform, script):
         for value in _strings(entry):
             assert not FORBIDDEN.search(value) and not HANGUL_EXCLAMATION.search(value), (script, value)
-            assert not RAW_SECRET.search(value), (script, value)
+            assert "<masked:" not in value and "<marker:" not in value, (script, value)      # 스크립트의 기본 출력(원문)과 같은 형태의 가상 값
     for pm in parsed(platform, script):
         if pm.kind in ("finding", "verdict", "log"):
             text = pm.event.summary or pm.event.msg or ""
@@ -170,7 +169,7 @@ def test_fixtures_exercise_the_designed_tag_sequences():
     assert mask_event(token[0]).args[1].startswith("<masked:")        # 고정 파일은 원문 → 수집기가 [키, 값] 쌍 규칙으로 가린다
     assert any("encrypted-prefs" in e.tags for e in storage) and any("file-create" in e.tags for e in storage) and any("sqlite-write" in e.tags for e in storage)
     logging = events_of("android", "logging_android")
-    assert any(e.args[:2] == ["Auth", "token=<masked:28>"] and "sensitive" in e.tags for e in logging) and any("verbose" in e.tags for e in logging)
+    assert any(e.args[:2] == ["Auth", "token=Zx9TfQ2pL7mN4vB8kQaW3eR5tY7u"] and "sensitive" in e.tags for e in logging) and any("verbose" in e.tags for e in logging)
     network = {t for e in events_of("android", "network_apis_android") for t in e.tags}
     assert {"cleartext", "weak-tls", "plain-socket", "auth-header", "url", "connect"} <= network
     trust = events_of("android", "trust_eval_android")
@@ -199,7 +198,7 @@ def test_fixtures_exercise_the_designed_tag_sequences():
     assert any("accept-all" in e.tags for e in ios_trust) and any("custom-anchor" in e.tags for e in ios_trust) and any("trust-eval" in e.tags for e in ios_trust)
     assert any(e.api == "+[NSURLCredential credentialForTrust:]" and "evaluated=false" in e.args for e in ios_trust)
     ios_sdk = events_of("ios", "sdk_data_ios")
-    assert any("marker" in e.tags and e.args[:1] == ["<marker:1>"] for e in ios_sdk) and any("pii-pattern" in e.tags for e in ios_sdk)
+    assert any("marker" in e.tags and e.args[:1] == ["alice@demo.test"] for e in ios_sdk) and any("pii-pattern" in e.tags for e in ios_sdk)
     for platform in ("android", "ios"):
         verdicts = events_of(platform, "custom_demo", "verdict")
         assert len(verdicts) == 1 and verdicts[0].item == "STORAGE-01" and verdicts[0].status == "review" and "→" in verdicts[0].summary
@@ -224,13 +223,13 @@ def make_ctx(svc, item: str, platform: str = "android") -> CheckContext:
 class DemoRun:
     """DemoFrida + VirtualTime + FakeEngineBridge 를 한 루프 안에서 돌리는 도우미."""
 
-    def __init__(self, tmp_path: Path, platform: str = "android", builtin: str = "all") -> None:
+    def __init__(self, tmp_path: Path, platform: str = "android", builtin: str = "all", mask_mode: str = "off") -> None:
         self.vt = hooks_fakes.VirtualTime(FakeClock())
         self.target = demo_target(tmp_path, platform)
         self.cfg = demo_config(tmp_path, platform, builtin=builtin)
         demo.copy_demo_custom_script(self.cfg.scripts_dir)
         self.svc = demo.DemoFrida(self.target, self.cfg, evidence_dir=self.target.evidence_dir, project_dir=tmp_path, clock=self.vt.clock,
-                                  sleep=self.vt.sleep, schedule=self.vt.schedule, driver_clock=self.vt.now)
+                                  sleep=self.vt.sleep, schedule=self.vt.schedule, driver_clock=self.vt.now, mask_mode=mask_mode)
         self.bridge = hooks_fakes.FakeEngineBridge({}, platform=platform, target=self.target, evidence_dir=self.target.evidence_dir)
         self.task: asyncio.Task | None = None
 
@@ -255,6 +254,13 @@ class DemoRun:
             await asyncio.wait_for(self.task, timeout=5)
 
 
+def test_every_builtin_script_passes_the_demo_syntax_check():
+    """시연 드라이버의 구문 검사는 정규식을 알아보지 못하고 중괄호만 센다. 정규식 안에서 짝이 없는 중괄호는 \\x7b 로 적어야 시연에서도 스크립트가 적재된다."""
+    paths = sorted((Path(hooks_pkg.__file__).parent / "builtin").glob("*.js"))
+    assert {"logging_android", "logging_ios", "storage_writes_android"} <= {path.stem for path in paths}
+    assert {path.stem: error for path in paths if (error := demo._check_braces(path.read_text(encoding="utf-8")))} == {}
+
+
 def test_demo_replay_fills_the_buffers_and_hook_observe_decides_from_them(tmp_path):
     async def scenario():
         run = DemoRun(tmp_path)
@@ -266,7 +272,8 @@ def test_demo_replay_fills_the_buffers_and_hook_observe_decides_from_them(tmp_pa
         loaded = {s["name"] for s in svc.scripts() if s["state"] == "loaded"}
         assert {"crypto_params_android", "storage_writes_android", "logging_android", "root_detection_android", "custom_demo"} <= loaded
         assert "hook_detection_probe_android" not in loaded          # 프로브는 autorun: false
-        assert status["counts"]["invalid"] >= 7 and status["counts"]["file"] >= 7 and status["counts"]["evidence"] >= 40
+        assert status["counts"]["invalid"] == 1                          # 규약에 어긋난 메시지의 경고가 스크립트마다 쌓이지 않는다
+        assert status["counts"]["file"] >= 7 and status["counts"]["evidence"] >= 40
         assert status["counts"]["hello"] == len(loaded)                  # 스크립트당 hello 1건 (고정 파일에는 hello 없음)
         results = {}
         for item, params in (("CRYPTO-01", CRYPTO01), ("STORAGE-01", SPECS["STORAGE-01"]), ("STORAGE-07", SPECS["STORAGE-07"]),
@@ -422,8 +429,9 @@ def test_collector_masking_is_idempotent_over_every_fixture_event(platform):
 
 
 def test_demo_replay_never_stores_raw_fixture_secrets(tmp_path):
+    """mask_mode full: 고정 파일의 원문 비밀값이 이벤트·저장 파일 어디에도 없다."""
     async def scenario():
-        run = DemoRun(tmp_path)
+        run = DemoRun(tmp_path, mask_mode="full")
         await run.start()
         await run.vt.advance(6.0)
         blob = json.dumps([e.to_dict() for e in run.svc.events(None, limit=10**6)], ensure_ascii=False)
@@ -436,6 +444,28 @@ def test_demo_replay_never_stores_raw_fixture_secrets(tmp_path):
             text = path.read_text(encoding="utf-8", errors="replace")
             assert not any(secret in text for secret in RAW_FIXTURE_SECRETS), path
     asyncio.run(scenario())
+
+
+def test_demo_replay_keeps_raw_fixture_values_in_off_mode_with_the_same_facts(tmp_path):
+    """mask_mode off: 비밀값이 원문으로 남고, 스크립트별 이벤트 수·API·태그·항목·판정은 full 과 같다."""
+    async def scenario(mode: str):
+        root = tmp_path / mode
+        root.mkdir()
+        run = DemoRun(root, mask_mode=mode)
+        await run.start()
+        await run.vt.advance(6.0)
+        events = run.svc.events(None, limit=10**6)
+        await run.stop()
+        stored = "".join(p.read_text(encoding="utf-8", errors="replace") for p in (root / "evidence" / "hooks").rglob("*") if p.is_file())
+        return events, stored
+
+    (off, off_text), (full, _text) = asyncio.run(scenario("off")), asyncio.run(scenario("full"))
+    blob = json.dumps([e.to_dict() for e in off], ensure_ascii=False)
+    assert all(secret in blob or secret in off_text for secret in RAW_FIXTURE_SECRETS) and RAW_FIXTURE_SECRETS[1] in blob and RAW_FIXTURE_SECRETS[1] in off_text
+    def facts(events):
+        return sorted((e.script, e.kind, e.api or "", e.tags, e.items, e.status or "", e.count) for e in events)
+
+    assert facts(off) == facts(full)
 
 
 def test_demo_frida_ios_version_matches_the_demo_ios_backend():

@@ -10,13 +10,16 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import builtins
 import hashlib
 import json
+import os
 import re
 import threading
 
 import pytest
 
+from xraygun import savefile
 from xraygun.flows import masking, parsers
 from xraygun.flows.model import (SESSIONS_SCHEMA, CaptureSession, Flow, FlowQueryError, SessionConflict, SessionNotFound, SessionRequestError,
                                 flow_summary, iso, normalize_iso, parse_iso)
@@ -101,6 +104,26 @@ def test_merge_flows_combines_attribution_tags_and_lists():
     assert merged.markers == ["marker:1", "marker:2 (base64)"] and merged.sensitive_hits == ["[x] a", "[y] b"]
     assert [j["fp"] for j in merged.jwt] == ["1", "2"] and merged.response is not None
     assert a.tags == ["decrypted"]                                   # 기록 시 복사: 원본 불변
+
+
+def test_merge_flows_replaces_a_masked_record_with_the_raw_one_sent_again():
+    """full 로 저장한 기록과 같은 플로우를 기본값(off)으로 다시 가져오면 저장값·발췌·JWT 가 원문으로 바뀌고 건수만 합쳐진다."""
+    def flow(mode, **over):
+        evt = addon.response("https://api.example.test/v1/login?token=tok-0123456789", ts=1794538800.0, flow_id="m2", method="POST",
+                             req_headers=[["Authorization", "Bearer secret-0123456789"]], req_body=body(text="password=hunter2", content_type="application/x-www-form-urlencoded"))
+        return masking.derive_and_mask(parsers.normalize_event({**evt, **over}), mode=mode)
+
+    full, off = flow("full"), flow("off")
+    assert full.id == off.id and full.sensitive_hits and "hunter2" not in json.dumps(full.to_dict(), ensure_ascii=False)     # 시험 전제
+    merged = merge_flows(full, off)
+    assert merged.count == 2 and merged.mask_mode == "off" and merged.tags == full.tags
+    assert merged.request == off.request and merged.response == off.response and merged.sensitive_hits == off.sensitive_hits
+    assert "<masked:" not in json.dumps(merged.to_dict(), ensure_ascii=False)
+    assert full.mask_mode == "full" and "<masked:" in full.request["url"]                                       # 기록 시 복사: 원본 불변
+    kept = merge_flows(off, full)
+    assert kept.mask_mode == "off" and kept.request == off.request
+    partial = flow("off", response=None)                                                                      # 응답이 빠진 이벤트로는 응답 기록을 지우지 않음
+    assert merge_flows(full, partial).response == full.response and merge_flows(full, partial).mask_mode == "full"
 
 
 # --- jsonl·복원·회전 --------------------------------------------------------------------
@@ -221,6 +244,50 @@ def test_retag_ca_trust_and_trust_counts(tmp_path):
     assert {f.id: f.ca_trust for f in fresh.all_flows() if f.session == sess.id} == {fid: "system" for fid in ids}
 
 
+def test_ca_record_belongs_to_the_trust_state_it_was_made_for(tmp_path):
+    """CA 확인 기록(ca_hash·ca_fingerprint)은 확인한 신뢰 상태에만 유효하다: 상태가 바뀌면 같은 요청에 온 기록만 남고, unknown 에는 두지 않는다."""
+    store, _clock = store_at(tmp_path)
+    sess = store.start_session(name="t", ca_trust="system", ca_hash="0a1b2c3d", ca_fingerprint="ab" * 32)
+
+    def record(**fields):
+        updated = store.update_session(sess.id, **fields)
+        return updated.ca_trust, updated.ca_hash, updated.ca_fingerprint
+    assert record(name="이름만 변경") == ("system", "0a1b2c3d", "ab" * 32)
+    assert record(ca_trust="system") == ("system", "0a1b2c3d", "ab" * 32)                      # 같은 상태를 다시 적어도 기록은 그대로다
+    assert record(ca_trust="user") == ("user", None, None)
+    assert record(ca_trust="user", ca_hash="0a1b2c3d", ca_fingerprint="ab" * 32) == ("user", "0a1b2c3d", "ab" * 32)
+    assert record(ca_trust="system", ca_hash="99999999") == ("system", "99999999", None)       # 이전 지문은 새 기록에 섞이지 않는다
+    assert record(ca_trust="unknown", ca_hash="0a1b2c3d", ca_fingerprint="ab" * 32) == ("unknown", None, None)
+    store.stop_session(sess.id, reason="operator")
+    assert store.start_session(name="u", ca_trust="unknown", ca_hash="0a1b2c3d").ca_hash is None
+    store.close()
+
+
+def test_flag_before_ca_check_marks_the_failures_of_the_session(tmp_path):
+    """CA 확인 기록보다 먼저 온 핸드셰이크 실패에만 표시하고, 표시는 기록 파일에 남아 다시 읽어도 유지된다."""
+    store, _clock = store_at(tmp_path)
+    sess = store.start_session(name="t", ca_trust="unknown")
+
+    def failure(port: int, session: str | None) -> Flow:
+        flow = masking.derive_and_mask(parsers.normalize_event(addon.tls_failed("api.example.test", port=port)))
+        flow.session = session
+        store.append(flow)
+        return flow
+    early, foreign = failure(40001, sess.id), failure(40002, None)
+    ok = make_flow(fid="ok", session=sess.id)
+    store.append(ok)
+    assert store.flag_before_ca_check(sess.id) == [early.id] and store.flag_before_ca_check(sess.id) == []
+    late = failure(40003, sess.id)
+
+    def flagged(source: FlowStore) -> set[str]:
+        return {f.id for f in source.all_flows() if (f.extra or {}).get("before_ca_check")}
+    assert flagged(store) == {early.id} and not {foreign.id, ok.id, late.id} & flagged(store)
+    store.close()
+    fresh = FlowStore(tmp_path / "evidence", clock=FakeClock())
+    fresh.reload()
+    assert flagged(fresh) == {early.id} and len(fresh) == 4
+
+
 def test_flush_writes_one_line_per_flow_after_many_updates(tmp_path):
     store, _clock = store_at(tmp_path)
     for i in range(150):
@@ -246,6 +313,8 @@ def test_persist_false_writes_nothing(tmp_path):
     flow = make_flow(resp_body=body('{"ok": true}'))
     store.append(flow)
     assert store.write_body("x") is None and store.flush(force=True) == 0
+    store.set_import_record("/work/a.har", {"kind": "har", "imported": 1})
+    assert not store.save_due()                                       # 저장하지 않는 설정이면 매 주기 저장을 시도하지 않는다
     assert not (tmp_path / "evidence" / "flows").exists()
     assert store.body(flow.id, "response") == '{"ok": true}' and store.body(flow.id, "request") is None
 
@@ -508,6 +577,64 @@ def test_stats_and_hosts_shapes(tmp_path):
     assert store.query(host="*.example.test", status=200, limit=1)[0] == 3 and len(store.query(limit=1)[1]) == 1
 
 
+def test_an_unsessioned_record_takes_the_session_sent_again_and_keeps_it_after_a_restart(tmp_path):
+    """세션 없이 저장한 기록이 세션과 함께 다시 들어오면 그 세션에 들어간다: 귀속·CA 신뢰·호스트 집계·세션 건수가 따라오고, 이미 세션에 있으면 그대로 둔다."""
+    store, clock = store_at(tmp_path)
+    first = store.start_session(name="a", ca_trust="system").id
+    store.stop_session()
+    second = store.start_session(name="b", ca_trust="user").id
+
+    def failed(session: str | None) -> Flow:
+        flow = masking.derive_and_mask(parsers.normalize_event(addon.tls_failed("api.example.test")))
+        flow.session, flow.host_class = session, "first_party"
+        flow.attribution = {"level": "strong", "score": 0.8, "methods": [], "foreground_app": None}
+        return flow
+
+    def sent(session: str | None, score: float = 0.8) -> Flow:
+        flow = make_flow(fid="u1", session=session, score=score)
+        flow.ca_trust = "system" if session else "unknown"
+        return flow
+
+    rest = make_flow(fid="u2", session=None, score=0.4)                              # 다시 오지 않는 같은 호스트의 미세션 기록
+    assert [store.add(f)[1] for f in (sent(None, 0.4), rest, failed(None))] == ["new"] * 3
+    assert store.hosts("unsessioned")[0]["count"] == 3 and store.get_session(first).flows == 0
+    stored, how = store.add(sent(first), recount=False)
+    assert how == "assigned" and (stored.session, stored.ca_trust, stored.count) == (first, "system", 1)
+    assert stored.attribution["score"] == 0.8 and store.deduped == 0
+    assert store.add(failed(first), recount=False)[1] == "assigned"
+    assert (store.get_session(first).flows, store.get_session(first).tls_failures) == (2, 1)
+    assert store.unsessioned_count() == 1 and store.stats(first)["flows"] == 2
+    row, left = store.hosts(first)[0], store.hosts("unsessioned")[0]
+    assert (row["count"], row["decrypted"], row["tls_failed"]) == (2, 1, 1) and (left["count"], left["decrypted"], left["tls_failed"]) == (1, 1, 0)
+    assert store.hosts()[0]["count"] == 3 and store.hosts()[0]["sessions"] == [first]
+    # 이미 세션에 있는 기록: 다시 읽은 파일이면 그대로, 새로 들어온 기록이면 건수만 합친다
+    assert store.add(sent(second), recount=False)[1] == "merged" and store.get(stored.id).count == 1
+    again, how = store.add(sent(second))
+    assert how == "merged" and (again.session, again.ca_trust, again.count) == (first, "system", 2) and store.deduped == 1
+    assert store.get_session(second).flows == 0
+    store.close()
+    reloaded, _clock = store_at(tmp_path, clock=clock)
+    reloaded.reload()
+    assert (reloaded.get(stored.id).session, reloaded.get(stored.id).ca_trust, reloaded.get(stored.id).count) == (first, "system", 2)
+    assert (reloaded.get_session(first).flows, reloaded.get_session(first).tls_failures) == (2, 1)
+    assert reloaded.unsessioned_count() == 1 and reloaded.hosts(first)[0]["count"] == 3
+
+
+def test_reading_a_file_again_does_not_double_websocket_samples(tmp_path):
+    store, _clock = store_at(tmp_path, persist=False)
+
+    def chat(session: str | None) -> Flow:
+        evt = addon.response("wss://chat.example.test/ws", flow_id="ws-again", websocket={"messages": 2, "closed_by_client": None, "close_code": None})
+        flow = masking.derive_and_mask(parsers.normalize_event(evt))
+        flow.session, flow.websocket = session, {"messages": 2, "from_client": 1, "close_code": None, "samples": [{"text": "a"}, {"text": "b"}], "unread": 1}
+        return flow
+
+    store.add(chat(None))
+    stored, how = store.add(chat("cap-x"), recount=False)
+    assert how == "assigned" and stored.session == "cap-x"
+    assert [s["text"] for s in stored.websocket["samples"]] == ["a", "b"] and stored.websocket["unread"] == 1
+
+
 def test_retag_consent_and_session_window(tmp_path):
     store, clock = store_at(tmp_path, persist=False)
     sess = store.start_session(name="c")
@@ -616,6 +743,143 @@ def test_import_records_are_listed_with_the_file_key_in_time_order(tmp_path):
     fresh = FlowStore(tmp_path / "evidence", clock=clock, log=lambda m, lv="info": None)
     fresh.reload()
     assert [r["file"] for r in fresh.import_records()] == ["/work/a.xml", "/work/b.har"]      # imports.json 재적재
+
+
+# --- 잠기거나 손상된 저장 파일 ------------------------------------------------------------------
+
+def lock_file(patcher, name: str) -> None:
+    """다른 프로그램이 그 파일을 연 상태 (Windows 공유 위반): 읽기, 이어 쓰기, 교체가 모두 거부된다."""
+    real_open, real_read, real_replace = builtins.open, Path.read_bytes, os.replace
+
+    def deny(path, action, *args, **kw):
+        if Path(path).name == name:
+            raise PermissionError(13, "Permission denied", str(path))
+        return action(*args, **kw)
+
+    patcher.setattr(builtins, "open", lambda path, *a, **kw: deny(path if isinstance(path, (str, Path)) else "", real_open, path, *a, **kw))
+    patcher.setattr(Path, "read_bytes", lambda self: deny(self, real_read, self))
+    patcher.setattr(os, "replace", lambda src, dst: deny(dst, real_replace, src, dst))
+
+
+@pytest.mark.parametrize("name", ["sessions.json", "imports.json", "flows.jsonl"])
+def test_locked_record_file_stops_the_reload_and_is_never_overwritten(tmp_path, monkeypatch, name):
+    """시작할 때 읽지 못한 파일을 빈 목록으로 보고 이어 쓰면 캡처 세션(이름, CA 신뢰 상태, 마커)과 가져오기 기록이 사라진다. 잠금이 풀리면 그대로 읽는다."""
+    store, clock = store_at(tmp_path)
+    sess = store.start_session(name="로그인 단계", ca_trust="system")
+    store.append(make_flow(session=sess.id))
+    store.set_import_record("/work/a.har", {"kind": "har", "imported": 1, "ts": "2026-01-01T00:00:00+09:00"})
+    store.close()
+    path = tmp_path / "evidence" / "flows" / name
+    before = path.read_bytes()
+    monkeypatch.setattr(savefile, "RETRY_DELAYS", (0, 0))
+    fresh, _clock = store_at(tmp_path, clock=clock)
+    with monkeypatch.context() as m:
+        lock_file(m, name)
+        with pytest.raises(savefile.StateFileError) as refused:
+            fresh.reload()
+        if name != "flows.jsonl":
+            with pytest.raises(PermissionError):                      # 시작하지 못한 저장소를 닫아도 덮어쓰지 않는다
+                fresh.close()
+    assert str(refused.value).startswith(f"트래픽 기록 파일을 읽지 못함: {path} (다른 프로그램이 사용 중이거나 권한 없음) → ") and path.read_bytes() == before
+    again, _clock = store_at(tmp_path, clock=clock)
+    assert again.reload() == 1 and [s.name for s in again.sessions()] == ["로그인 단계"] and again.import_record("/work/a.har")["imported"] == 1
+
+
+def test_damaged_session_list_is_kept_as_a_copy(tmp_path):
+    logs: list[tuple[str, str]] = []
+    store, _clock = store_at(tmp_path, logs=logs)
+    flows_dir = tmp_path / "evidence" / "flows"
+    flows_dir.mkdir(parents=True)
+    (flows_dir / "sessions.json").write_bytes(b'{"sessions": [{"id": "cap-')
+    store.reload()
+    store.start_session(name="새 세션")
+    copies = list(flows_dir.glob("sessions.json.*.bak"))
+    assert [p.read_bytes() for p in copies] == [b'{"sessions": [{"id": "cap-']
+    assert any(level == "warn" and f"트래픽 기록 파일 해석 실패: {flows_dir / 'sessions.json'}" in msg and str(copies[0]) in msg for level, msg in logs)
+
+
+def test_records_that_could_not_be_written_are_written_later(tmp_path, monkeypatch):
+    """flows.jsonl 이 잠긴 동안의 기록은 버리지 않고 다음 저장에서 쓴다. 그사이 바뀐 기록은 바뀐 내용으로 한 번만 쓴다."""
+    store, clock = store_at(tmp_path)
+    store.append(make_flow(fid="a", session=None))
+    store.flush(force=True)
+    sess = store.start_session(name="s", ca_trust="system")
+    with monkeypatch.context() as m:
+        lock_file(m, "flows.jsonl")
+        assert store.add(make_flow(fid="a", session=sess.id), recount=False)[1] == "assigned"
+        with pytest.raises(PermissionError):
+            store.flush(force=True)
+        store.append(make_flow(fid="b", session=sess.id))
+        store.append(make_flow(fid="b", session=sess.id))
+        with pytest.raises(PermissionError):
+            store.flush(force=True)
+    assert store.flush(force=True) == 2
+    fresh, _clock = store_at(tmp_path, clock=clock)
+    fresh.reload()
+    assert sorted((f.session, f.count) for f in fresh.all_flows()) == [(sess.id, 1), (sess.id, 2)]
+
+
+def test_line_cut_by_a_crash_does_not_spoil_the_next_record(tmp_path):
+    store, clock = store_at(tmp_path)
+    store.append(make_flow(fid="a"))
+    store.flush(force=True)
+    path = tmp_path / "evidence" / "flows" / "flows.jsonl"
+    path.write_bytes(path.read_bytes() + b'{"id":"cut","ts":17945')
+    store.append(make_flow(fid="b"))
+    store.flush(force=True)
+    fresh, _clock = store_at(tmp_path, clock=clock)
+    assert fresh.reload() == 2 and fresh.invalid == 1
+
+
+def test_session_command_succeeds_while_the_list_is_locked_and_is_saved_later(tmp_path, monkeypatch):
+    """세션 명령은 메모리에 적용된 뒤 저장한다: 저장하지 못했다고 실패로 돌려주면 점검자는 시작되지 않은 것으로 안다. 저장은 다음 주기에 다시 한다."""
+    store, _clock = store_at(tmp_path)
+    store.reload()
+    first = store.start_session(name="a")
+    with monkeypatch.context() as m:
+        lock_file(m, "sessions.json")
+        assert store.stop_session().id == first.id and store.seen_due()
+        with pytest.raises(PermissionError):
+            store.save_sessions()
+    assert store.seen_due()
+    store.save_sessions()
+    doc = json.loads((tmp_path / "evidence" / "flows" / "sessions.json").read_text(encoding="utf-8"))
+    assert not store.seen_due() and doc["active"] is None and doc["sessions"][0]["ended_reason"] == "operator"
+
+
+def test_file_is_not_marked_as_imported_until_its_records_are_saved(tmp_path, monkeypatch):
+    """플로우를 쓰지 못했는데 가져온 파일로 남으면 재시작 뒤 같은 파일을 '이미 가져옴' 으로 건너뛰어 그 기록을 되찾을 수 없다."""
+    store, clock = store_at(tmp_path)
+    store.append(make_flow(fid="a"))
+    store.flush(force=True)
+    imports = tmp_path / "evidence" / "flows" / "imports.json"
+    with monkeypatch.context() as m:
+        lock_file(m, "flows.jsonl")
+        store.append(make_flow(fid="b"))
+        store.set_import_record("/work/a.har", {"kind": "har", "imported": 1})
+        with pytest.raises(PermissionError):
+            store.close()
+        assert not imports.exists() and store.import_record("/work/a.har")
+    store.close()
+    fresh, _clock = store_at(tmp_path, clock=clock)
+    assert fresh.reload() == 2 and fresh.import_record("/work/a.har")["imported"] == 1
+
+
+@pytest.mark.parametrize("name", ["imports.json", "sessions.json"])
+def test_import_record_is_saved_after_a_short_lock(tmp_path, monkeypatch, name):
+    """가져오는 순간에만 잠긴 파일: 종료할 때까지 미루면 강제 종료 뒤 같은 파일을 다시 가져와 건수가 배가된다. 세션 목록이 잠겨도 가져오기 기록은 저장한다."""
+    store, _clock = store_at(tmp_path)
+    store.reload()
+    sess = store.start_session(name="s")
+    imports = tmp_path / "evidence" / "flows" / "imports.json"
+    with monkeypatch.context() as m:
+        lock_file(m, name)
+        store.append(make_flow(session=sess.id))
+        store.set_import_record("/work/a.har", {"kind": "har", "imported": 1})
+        assert store.save_due() and imports.exists() is (name == "sessions.json")
+    store.save()
+    assert "/work/a.har" in json.loads(imports.read_text(encoding="utf-8"))["files"] and not store.save_due()
+    assert json.loads((imports.parent / "sessions.json").read_text(encoding="utf-8"))["sessions"][0]["flows"] == 1
 
 
 # --- 검토 지적 회귀 (FIX-flows) ----------------------------------------------------------------

@@ -22,10 +22,11 @@ import pytest
 import yaml
 
 from xraygun import report as report_mod
+from xraygun import savefile
 from xraygun.checklist import builtin_checklists, load_checklist
 from xraygun.cli import DEFAULT_SERVER, describe_standard, format_event, main
 from xraygun.engine import Engine
-from xraygun.models import STATUS_KO, Target
+from xraygun.models import RAW_VALUES_WARNING, STATUS_KO, Target
 from xraygun.server import create_app, make_uvicorn_server
 from xraygun.standards import lookup
 
@@ -202,7 +203,7 @@ def test_doctor_without_project(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     for tool in ("adb", "idevice_id", "apktool", "jadx", "androguard"):
         assert tool in out
-    assert "설치" in out and "기기 연결 상태는 프로젝트 설정" in out
+    assert "설치" in out and "연결된 기기 0대 (자세히: xraygun devices)" in out and "후킹 상태는 프로젝트 설정(-p FILE 또는 --demo)이 있을 때 점검" in out
 
 
 def test_doctor_with_demo_project(tmp_path, capsys):
@@ -270,6 +271,26 @@ def test_pull_demo_and_update(tmp_path, capsys):
     assert payload["base"].endswith("base.apk") and payload["artifact"]["sha256"] == art["sha256"] and payload["suggest"]["apk"] == "apk/base.apk"
 
 
+def test_pull_update_keeps_the_comments_of_the_settings_file(tmp_path, monkeypatch, capsys):
+    """빠른 시작(init → pull --update)대로 하면 설정 파일의 설명이 모두 지워지던 문제."""
+    from xraygun.config import load_project, render_project_template
+
+    proj = tmp_path / "xraygun.yaml"
+    before = render_project_template().replace("package: com.example.app  ", f"package: {PKG}").replace("  device:    ", "  device: demo")
+    proj.write_text(before, encoding="utf-8")
+    assert main(["pull", "-p", str(proj), "--out", str(tmp_path / "apk"), "--update"]) == 0
+    after = proj.read_text(encoding="utf-8")
+    changed = [(a, b) for a, b in zip(before.splitlines(), after.splitlines(), strict=True) if a != b]
+    assert len(changed) == 1 and changed[0][1].startswith("  apk: ") and changed[0][0].split("#")[1] == changed[0][1].split("#")[1]
+    assert Path(load_project(str(proj)).target.apk) == (tmp_path / "apk" / "base.apk").resolve() and "주석은 유지되지" not in capsys.readouterr().out
+    assert main(["pull", "--demo", "--update", "--out", str(tmp_path / "other")]) == 1 and not (tmp_path / "other").exists()
+
+
+def test_unknown_group_is_an_error_not_an_empty_list(capsys):
+    assert main(["items", "--group", "CRYPT"]) == 1
+    assert "없는 분류: CRYPT" in capsys.readouterr().err
+
+
 def test_pull_list_shows_third_party_packages(tmp_path, capsys):
     """pull --list: 설치된 서드파티 패키지(pm list packages -3 -f)와 versionName 을 보여 target.package 선택을 돕는다 (package 미설정도 가능)."""
     proj = _write_project(tmp_path, package=None)
@@ -298,7 +319,9 @@ def _fake_decompile_tools(bin_dir: Path) -> None:
     bin_dir.mkdir(parents=True, exist_ok=True)
     apktool = bin_dir / "apktool"
     apktool.write_text('#!/bin/sh\n# apktool d -f -o OUT APK\nout="$4"\nmkdir -p "$out/res/xml"\n'
-                       'name=$(basename "$5" .apk)\necho "<manifest split=\\"$name\\"/>" > "$out/AndroidManifest.xml"\n', encoding="utf-8")
+                       'name=$(basename "$5" .apk)\n'
+                       'if [ "$name" = base ]; then echo "<manifest package=\\"com.x\\"><application/></manifest>"\n'
+                       'else echo "<manifest split=\\"$name\\"/>"; fi > "$out/AndroidManifest.xml"\n', encoding="utf-8")
     jadx = bin_dir / "jadx"
     jadx.write_text('#!/bin/sh\n# jadx -d OUT APK\nout="$2"\nmkdir -p "$out/sources/com" "$out/resources"\n'
                     'echo "class A {}" > "$out/sources/com/A.java"\n', encoding="utf-8")
@@ -412,7 +435,7 @@ def test_serve_warns_when_bound_to_non_loopback(tmp_path, monkeypatch, capsys):
     captured = capsys.readouterr()
     assert f"대시보드: http://127.0.0.1:{port} (수신 주소 0.0.0.0:{port})" in captured.out
     err_lines = captured.err.strip().splitlines()
-    assert err_lines == [f"주의: 0.0.0.0:{port} 바인딩 → 인증 없는 대시보드가 네트워크에 노출됨, 신뢰할 수 있는 망에서만 사용"]
+    assert err_lines == [f"주의: 0.0.0.0:{port} 바인딩 → 인증 없는 대시보드와 증적 원문이 네트워크에 노출됨, 신뢰할 수 있는 망에서만 사용", RAW_VALUES_WARNING]
 
     loopbacks = ["127.0.0.1", "localhost"]
     if _ipv6_available():
@@ -421,7 +444,7 @@ def test_serve_warns_when_bound_to_non_loopback(tmp_path, monkeypatch, capsys):
         assert main(["serve", "-p", str(proj), "--host", host, "--port", str(port)]) == 0
         captured = capsys.readouterr()
         assert "대시보드: http://" in captured.out and "수신 주소" not in captured.out
-        assert captured.err == "", host
+        assert captured.err.strip() == RAW_VALUES_WARNING, host
     from xraygun.server import is_loopback_host
     assert all(is_loopback_host(h) for h in ("127.0.0.1", "localhost", "::1", "[::1]")) and not is_loopback_host("0.0.0.0")
 
@@ -446,9 +469,9 @@ def test_start_warns_when_bound_to_non_loopback(tmp_path, monkeypatch, capsys):
     assert main(["start", "-p", str(proj), "--host", "0.0.0.0", "--port", str(port)]) == 0
     captured = capsys.readouterr()
     assert captured.err.strip().splitlines() == [
-        f"주의: 0.0.0.0:{port} 바인딩 → 인증 없는 대시보드가 네트워크에 노출됨, 신뢰할 수 있는 망에서만 사용"]
+        f"주의: 0.0.0.0:{port} 바인딩 → 인증 없는 대시보드와 증적 원문이 네트워크에 노출됨, 신뢰할 수 있는 망에서만 사용", RAW_VALUES_WARNING]
     assert main(["start", "-p", str(proj), "--host", "127.0.0.1", "--port", str(port)]) == 0
-    assert capsys.readouterr().err == ""
+    assert capsys.readouterr().err.strip() == RAW_VALUES_WARNING
 
 
 @pytest.mark.parametrize("spelling", ["[::1]", "::1"])
@@ -475,7 +498,7 @@ def test_serve_binds_the_ipv6_loopback_written_with_or_without_brackets(spelling
     assert main(["serve", "-p", str(proj), "--host", spelling, "--port", str(port)]) == 0
     captured = capsys.readouterr()
     assert seen["check"] == ("::1", port) and seen["uvicorn"] == ("::1", port)
-    assert f"대시보드: http://[::1]:{port}" in captured.out and "수신 주소" not in captured.out and captured.err == ""
+    assert f"대시보드: http://[::1]:{port}" in captured.out and "수신 주소" not in captured.out and captured.err.strip() == RAW_VALUES_WARNING
     assert seen["marker"] == f"http://[::1]:{port}" and seen["probed"] == [f"http://[::1]:{port}"]
     assert not (tmp_path / ".xraygun" / ".server.json").exists()                 # 종료 시 표식 삭제
 
@@ -567,12 +590,12 @@ def test_serve_banner_brackets_ipv6_listen_addresses_and_warns_for_the_ipv6_wild
     assert main(["serve", "-p", str(proj), "--host", "::", "--port", str(port)]) == 0
     captured = capsys.readouterr()
     assert f"대시보드: http://[::1]:{port} (수신 주소 [::]:{port})" in captured.out
-    assert captured.err.strip().splitlines() == [f"주의: [::]:{port} 바인딩 → 인증 없는 대시보드가 네트워크에 노출됨, 신뢰할 수 있는 망에서만 사용"]
+    assert captured.err.strip().splitlines() == [f"주의: [::]:{port} 바인딩 → 인증 없는 대시보드와 증적 원문이 네트워크에 노출됨, 신뢰할 수 있는 망에서만 사용", RAW_VALUES_WARNING]
     assert main(["serve", "-p", str(proj), "--host", "[2001:db8::5]", "--port", str(port)]) == 0
     captured = capsys.readouterr()
     assert f"대시보드: http://[2001:db8::5]:{port}\n" in captured.out and "수신 주소" not in captured.out
     assert captured.err.strip().splitlines() == [
-        f"주의: [2001:db8::5]:{port} 바인딩 → 인증 없는 대시보드가 네트워크에 노출됨, 신뢰할 수 있는 망에서만 사용"]
+        f"주의: [2001:db8::5]:{port} 바인딩 → 인증 없는 대시보드와 증적 원문이 네트워크에 노출됨, 신뢰할 수 있는 망에서만 사용", RAW_VALUES_WARNING]
     assert probed == [f"http://[::1]:{port}", f"http://[2001:db8::5]:{port}"]
     assert not any(url.startswith("http://::") or url.startswith("http://2001") for url in probed)
 
@@ -606,7 +629,7 @@ def test_doctor_labels_unconnected_device_as_unconnected(tmp_path):
 
 
 def test_run_409_prints_detail_with_include_locked_hint(monkeypatch, capsys):
-    """run ITEM: 잠금 항목의 409 거부는 서버 detail 과 --include-locked 안내를 출력하고 종료 코드 1. --include-locked 는 unlock=true 전달."""
+    """run ITEM: 잠금 항목의 409 거부는 --include-locked 안내를 출력하고 종료 코드 1. --include-locked 는 unlock=true 전달."""
     from xraygun import cli
 
     calls: list[tuple[str, str, dict | None]] = []
@@ -623,8 +646,7 @@ def test_run_409_prints_detail_with_include_locked_hint(monkeypatch, capsys):
     assert main(["run", "LOCKED-01", "MISSING-01", "OK-01"]) == 1
     captured = capsys.readouterr()
     locked_line = next(line for line in captured.err.splitlines() if "LOCKED-01" in line)
-    assert locked_line == ("오류: LOCKED-01: 수동 판정 고정 항목 → 잠금 유지 (자동 결과로 교체하려면 unlock=true 지정) "
-                           "→ --include-locked 지정 시 잠금 해제 후 실행")
+    assert locked_line == "오류: LOCKED-01: 직접 정한 판정이 고정되어 있어 실행하지 않음 → 고정을 풀고 다시 점검하려면 --include-locked 추가"
     missing_line = next(line for line in captured.err.splitlines() if "MISSING-01" in line)
     assert "서버 응답 오류 404" in missing_line and "--include-locked" not in missing_line
     assert "OK-01: 자동 점검 실행 요청 완료" in captured.out and "잠금 해제" not in captured.out
@@ -850,12 +872,21 @@ def _item(url: str, item_id: str) -> dict:
 def test_status_table_and_json(server_url, capsys):
     assert main(["status", "--server", server_url]) == 0
     out = capsys.readouterr().out
+    assert "취약 0건" in out and "8개 항목 중 7개 적용" in out and "해당없음" in out       # RESILIENCE-03 (iOS 전용)
+    assert "xraygun run --all" in out                                                  # 아직 점검하지 않은 서버의 다음 할 일
+
+    assert main(["status", "--server", server_url, "--wide"]) == 0                     # 항목 표
+    out = capsys.readouterr().out
     assert "진행률" in out and "STORAGE-01" in out and "RESILIENCE-02" in out and "비고" in out
-    assert "해당없음" in out  # RESILIENCE-03 (iOS 전용)
 
     assert main(["status", "--server", server_url, "--json"]) == 0
     snap = json.loads(capsys.readouterr().out)
     assert snap["type"] == "snapshot" and len(snap["items"]) == 8
+    assert main(["status", "--server", server_url, "--json", "--group", "privacy", "--status", "pending"]) == 0
+    assert {it["group"] for it in json.loads(capsys.readouterr().out)["items"]} == {"PRIVACY"}
+    for wrong in ("NOPE", ""):
+        assert main(["status", "--server", server_url, "--json", "--group", wrong]) == 1 and main(["status", "--server", server_url, "--group", wrong]) == 1
+        assert "없는 분류" in capsys.readouterr().err
 
     assert main(["status", "--server", server_url, "--group", "PRIVACY"]) == 0
     out = capsys.readouterr().out
@@ -917,7 +948,7 @@ def test_run_item_and_run_all(server_url, capsys):
         if state["status"] not in ("pending", "running"):
             break
         time.sleep(0.1)
-    assert state["status"] == "fail"  # DemoAdb: 루팅 흔적 + 앱 실행 중
+    assert state["status"] == "review"  # DemoAdb: 루팅 흔적 + 앱 실행 중 (대응 여부는 점검자가 확인)
     assert "adb.root_detection" in state["results"]
 
     assert main(["run", "STORAGE-03", "--server", server_url]) == 1  # 수동 항목
@@ -953,8 +984,8 @@ def test_run_locked_item_requires_include_locked(server_url, capsys):
 
     assert main(["run", "PLATFORM-01", "--server", server_url]) == 1
     err = capsys.readouterr().err
-    assert "PLATFORM-01: 수동 판정 고정 항목 → 잠금 유지" in err
-    assert "→ --include-locked 지정 시 잠금 해제 후 실행" in err and "서버 응답 오류 409" not in err
+    assert "PLATFORM-01: 직접 정한 판정이 고정되어 있어 실행하지 않음 → 고정을 풀고 다시 점검하려면 --include-locked 추가" in err
+    assert "unlock=true" not in err and "서버 응답 오류 409" not in err
     time.sleep(0.3)
     st = _item(server_url, "PLATFORM-01")["state"]
     # 거부: 판정·잠금·결과·갱신 시각 모두 그대로 (앞선 run --all 의 결과가 있을 수 있으므로 변화 없음만 확인)
@@ -999,7 +1030,7 @@ def test_report_markdown_and_json(server_url, tmp_path, capsys):
     assert main(["report", "-o", str(md_path), "--server", server_url]) == 0
     md = md_path.read_text(encoding="utf-8")
     assert md.startswith("# ") and "| MASVS | MASWE | MASTG | Top10 |" in md and "RESILIENCE-01" in md
-    assert "리포트 저장" in capsys.readouterr().out
+    assert "보고서 저장" in capsys.readouterr().out
 
     json_path = tmp_path / "report.json"
     assert main(["report", "--format", "json", "-o", str(json_path), "--server", server_url]) == 0
@@ -1175,6 +1206,89 @@ def test_serve_prints_config_warnings_and_service_lines(tmp_path, monkeypatch, c
     assert f"설정 경고: 후킹 스크립트 디렉터리 없음: {missing} → xraygun hooks init 으로 생성" in captured.err.splitlines()
     assert "후킹 서비스: 미부착 (" in captured.out and "트래픽 분석: 수신 대기 (POST /api/flows, 토큰 미설정, 세션 " in captured.out
     assert "후킹 서비스: 대기" not in captured.out                                # E2E-12/GAP F2: idle 은 서비스 라벨 미부착
+
+
+def _write_project_with_state(tmp_path: Path, content: str) -> tuple[Path, Path]:
+    proj = _write_project(tmp_path)
+    data = dict(yaml.safe_load(proj.read_text(encoding="utf-8")), state_file="saved.json")
+    proj.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    state = tmp_path / "saved.json"
+    state.write_text(content, encoding="utf-8")
+    return proj, state
+
+
+@pytest.mark.parametrize("command", ["serve", "start"])
+def test_unreadable_state_file_stops_the_start_with_one_line(tmp_path, monkeypatch, capsys, command):
+    """상태 파일을 읽지 못하면 서버와 TUI 를 띄우기 전에 한 줄 오류와 종료 코드 1 로 끝난다: 빈 상태로 시작하면 저장된 판정을 덮어쓴다."""
+    import uvicorn
+
+    launched: list[str] = []
+    monkeypatch.setattr(uvicorn.Server, "run", lambda self: launched.append("server"))
+    monkeypatch.setattr("xraygun.tui.app.XraygunApp.run", lambda self, *a, **kw: launched.append("tui"))
+    monkeypatch.setattr(savefile, "RETRY_DELAYS", (0,))
+    proj, state = _write_project_with_state(tmp_path, '{"items": {}}')
+    original = Path.read_bytes
+
+    def busy(self):
+        if self == state:
+            raise PermissionError(13, "Permission denied", str(self))
+        return original(self)
+
+    monkeypatch.setattr(Path, "read_bytes", busy)
+    assert main([command, "-p", str(proj), "--port", str(_free_port())]) == 1
+    captured = capsys.readouterr()
+    refused = [line for line in captured.err.splitlines() if "상태 파일" in line]
+    assert len(refused) == 1 and refused[0].startswith(f"오류: 상태 파일을 읽지 못함: {state} (") and "다시 시작" in refused[0]
+    assert "Traceback" not in captured.err and "대시보드" not in captured.out and launched == []
+    assert state.read_text(encoding="utf-8") == '{"items": {}}'
+
+
+@pytest.mark.parametrize("command", ["serve", "start"])
+def test_unreadable_session_list_stops_the_start_with_one_line(tmp_path, monkeypatch, capsys, command):
+    """캡처 세션 목록을 읽지 못한 채 시작하면 다음 저장이 목록을 지운다 → 상태 파일과 같이 시작을 중단한다."""
+    import builtins
+
+    import uvicorn
+
+    launched: list[str] = []
+    monkeypatch.setattr(uvicorn.Server, "run", lambda self: launched.append("server"))
+    monkeypatch.setattr("xraygun.tui.app.XraygunApp.run", lambda self, *a, **kw: launched.append("tui"))
+    monkeypatch.setattr(savefile, "RETRY_DELAYS", (0,))
+    proj = _write_project(tmp_path)
+    data = dict(yaml.safe_load(proj.read_text(encoding="utf-8")), traffic={"enabled": True})
+    data["target"] = dict(data["target"], evidence_dir="ev")
+    proj.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    saved = tmp_path / "ev" / "flows" / "sessions.json"
+    saved.parent.mkdir(parents=True)
+    saved.write_text('{"sessions": []}', encoding="utf-8")
+    original = builtins.open
+
+    def busy(path, *args, **kw):
+        if str(path) == str(saved):
+            raise PermissionError(13, "Permission denied", str(path))
+        return original(path, *args, **kw)
+
+    monkeypatch.setattr(builtins, "open", busy)
+    assert main([command, "-p", str(proj), "--port", str(_free_port())]) == 1
+    captured = capsys.readouterr()
+    refused = [line for line in captured.err.splitlines() if "sessions.json" in line]
+    assert len(refused) == 1 and refused[0].startswith(f"오류: 트래픽 기록 파일을 읽지 못함: {saved} (") and "다시 시작" in refused[0]
+    assert "Traceback" not in captured.err and "대시보드" not in captured.out and launched == []
+
+
+@pytest.mark.parametrize("command", ["serve", "start"])
+def test_damaged_state_file_is_announced_on_the_terminal(tmp_path, monkeypatch, capsys, command):
+    """손상된 상태 파일 안내는 로그뿐 아니라 시작 출력에도 나온다 (사본 경로 포함)."""
+    import uvicorn
+
+    monkeypatch.setattr(uvicorn.Server, "run", lambda self: None)
+    monkeypatch.setattr("xraygun.tui.app.XraygunApp.run", lambda self, *a, **kw: None)
+    proj, state = _write_project_with_state(tmp_path, "{not json")
+    assert main([command, "-p", str(proj), "--port", str(_free_port())]) == 0
+    noted = [line for line in capsys.readouterr().err.splitlines() if "해석 실패" in line]
+    copies = list(state.parent.glob(f"{state.name}.*.bak"))
+    assert len(copies) == 1 and copies[0].read_text(encoding="utf-8") == "{not json"
+    assert len(noted) == 1 and noted[0].startswith("경고: 상태 파일 해석 실패 (") and str(copies[0]) in noted[0]
 
 
 def test_init_creates_hooks_directory_next_to_project(tmp_path, capsys):

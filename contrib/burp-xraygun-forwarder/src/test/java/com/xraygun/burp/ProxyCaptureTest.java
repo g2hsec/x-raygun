@@ -74,6 +74,7 @@ class ProxyCaptureTest {
     @Test
     @SuppressWarnings("unchecked")
     void requestRecordIsJoinedByMessageIdIntoTheQueuedEvent() throws Exception {
+        settings = with(false, true, 262144);
         ProxyCapture capture = capture();
         HttpRequest inner = loginRequest(true);
         InterceptedRequest req = Fakes.intercepted(11, "192.168.0.10:8080", InetAddress.getByName("0:0:0:0:0:0:0:1"), inner,
@@ -109,6 +110,22 @@ class ProxyCaptureTest {
         assertEquals(Map.of("tool", "burp", "version", "Burp Suite Professional 2025.12"), evt.get("source"));
         String compact = Json.compact(evt);
         assertTrue(compact.contains("password=<masked:7>") && !compact.contains("hunter2") && !compact.contains("abcdef"), compact);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void defaultSettingsQueueRawValuesWithTheDerivedBlock() {
+        capture().handleResponseToBeSent(Fakes.response(12, "127.0.0.1:8080", 200, "OK", "HTTP/1.1",
+                Fakes.headers("Content-Type", "application/json", "Set-Cookie", "sid=abcdef; Secure"), "{\"token\":\"t-1\"}".getBytes(), loginRequest(true),
+                Fakes.annotations("")));
+        Map<String, Object> evt = (Map<String, Object>) Json.parse(Json.compact(EnvelopeBuilder.build(queued.get(0))));
+        Map<String, Object> request = (Map<String, Object>) evt.get("request");
+        Map<String, Object> response = (Map<String, Object>) evt.get("response");
+        assertEquals("/v1/login?access_token=abc", request.get("path"));
+        assertEquals("user=a&password=hunter2", ((Map<String, Object>) request.get("body")).get("text"));
+        assertTrue(((List<Object>) response.get("headers")).contains(List.of("Set-Cookie", "sid=abcdef; Secure")), response.toString());
+        assertEquals("{\"token\":\"t-1\"}", ((Map<String, Object>) response.get("body")).get("text"));
+        assertEquals(Map.of("mask_mode", "off", "jwt", List.of(), "token_params", List.of("access_token")), evt.get("derived"));
     }
 
     @Test

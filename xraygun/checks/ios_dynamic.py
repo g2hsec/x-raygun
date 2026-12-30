@@ -12,8 +12,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .adb import SENSITIVE_PATTERNS, mask_match, since_line  # 공통 민감 패턴·마스킹·집계 시각 재사용
-from .base import CheckContext, CheckResult, errored, evidence_relpath, failed, mask, passed, register, review, skipped
+# 공통 민감 패턴·증적 표기·집계 시각 재사용
+from .adb import _ALIKE_LOG, SQL_LABEL, _count_owned, _drop_removed, alike_lines, column_note, found_names, pair_label, pair_note, raw_pairs, searched_names, show_line, since_line, sql_fields, value_spans
+from .base import CheckContext, CheckResult, errored, evidence_relpath, failed, register, review, skipped, supported
 from .ios import DDI_MARKERS, IosError, filter_syslog
 from .ios_static import resolve_bundle
 
@@ -60,7 +61,7 @@ SIDELOAD_ID_TOKENS: tuple[str, ...] = ("trollstore",)
 
 _BACKEND_ERRORS = (IosError, OSError, RuntimeError, ValueError)
 
-# 결과 data 에 남기는 기기·앱 정보 (전화번호·IMEI·IMSI·ICCID·MEID 등 식별자는 제외, 아래 식별자는 마스킹 후 기록)
+# 결과 data 에 남기는 기기·앱 정보 (전화번호·IMEI·IMSI·ICCID·MEID 등 점검에 쓰지 않는 식별자는 제외)
 DEVICE_INFO_KEYS: tuple[str, ...] = ("ProductType", "ProductName", "ProductVersion", "BuildVersion", "DeviceName", "DeviceClass",
                                      "HardwareModel", "CPUArchitecture", "ModelNumber", "ActivationState", "PasswordProtected")
 DEVICE_ID_KEYS: tuple[str, ...] = ("UniqueDeviceID", "SerialNumber", "WiFiAddress", "BluetoothAddress")
@@ -248,10 +249,8 @@ def _plain(v: Any) -> str:
 
 
 def _device_data(info: dict[str, Any]) -> dict[str, str]:
-    """상태 파일·API 페이로드·리포트에 남길 기기 정보: 허용 목록 키와 마스킹한 식별자만."""
-    data = {k: _plain(info[k]) for k in DEVICE_INFO_KEYS if k in info}
-    data.update({k: mask(str(info[k])) for k in DEVICE_ID_KEYS if info.get(k)})
-    return data
+    """상태 파일·API 페이로드·리포트에 남길 기기 정보 (허용 목록 키만)."""
+    return {k: _plain(info[k]) for k in DEVICE_INFO_KEYS + DEVICE_ID_KEYS if k in info and (k in DEVICE_INFO_KEYS or info[k])}
 
 
 def _app_data(app: dict[str, Any] | None) -> dict[str, str] | None:
@@ -259,15 +258,6 @@ def _app_data(app: dict[str, Any] | None) -> dict[str, str] | None:
 
 
 # --- 민감정보 스캔 (unified logging 마스킹 토큰 인식) ---------------------------------
-
-def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    merged: list[tuple[int, int]] = []
-    for s, e in sorted(spans):
-        if merged and s <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
-        else:
-            merged.append((s, e))
-    return merged
 
 
 def _masked_only(line: str, start: int, end: int, tokens: list[tuple[int, int]]) -> bool:
@@ -291,38 +281,31 @@ def _masked_only(line: str, start: int, end: int, tokens: list[tuple[int, int]])
 
 def scan_syslog_sensitive(lines: list[str], patterns: list[dict[str, str]] | None = None,
                           max_hits: int = 30) -> tuple[list[str], int]:
-    """로그 줄의 민감 패턴 스캔. 증적 형식은 adb.scan_sensitive 와 같은 `[desc] <마스킹된 줄>`.
+    """로그 줄의 민감 패턴 스캔. 증적 형식은 adb.scan_sensitive 와 같은 `[desc] <줄 원문>`.
 
     값 부분이 unified logging 마스킹 토큰(<private>, <mask.hash: '...'>)뿐인 일치는 값이 노출되지 않았으므로 증적(hit)에서
-    제외하고 private_hits 로 센다. 반환: (증적 목록(최대 max_hits), private_hits).
+    제외하고 private_hits 로 센다. 기본 패턴이면 이름과 값, INSERT·REPLACE 문의 비밀 컬럼에 적힌 값도 adb.scan_sensitive 와 같은 규칙으로 본다.
+    반환: (증적 목록(최대 max_hits), private_hits).
     """
-    compiled = [(re.compile(p["regex"]), p["desc"]) for p in (patterns or SENSITIVE_PATTERNS)]
+    compiled = [(re.compile(p["regex"]), p["desc"]) for p in patterns or ()]
     hits: list[str] = []
     private = 0
-    for line in lines:
+    # 마스킹 토큰 안의 따옴표가 값의 끝으로 읽히지 않게 같은 길이의 표기로 바꾼다
+    plain = [MASK_TOKEN_RX.sub(lambda m: f"<{'_' * (len(m.group()) - 2)}>", line) for line in lines] if not patterns else lines
+    fields = sql_fields(plain) if not patterns else {}
+    for number, line in enumerate(lines):
         tokens = [(m.start(), m.end()) for m in MASK_TOKEN_RX.finditer(line)]
-        spans: list[tuple[int, int]] = []
-        label: str | None = None
-        for rx, desc in compiled:
-            for m in rx.finditer(line):
-                if m.end() <= m.start():
-                    continue
-                if tokens and _masked_only(line, m.start(), m.end(), tokens):
-                    private += 1
-                    continue
-                spans.append((m.start(), m.end()))
-                label = label or desc
-        if not spans:
-            continue
-        out: list[str] = []
-        pos = 0
-        for s, e in _merge_spans(spans):
-            out.append(line[pos:s])
-            out.append(mask_match(line[s:e]))
-            pos = e
-        out.append(line[pos:])
-        if len(hits) < max_hits:
-            hits.append(f"[{label}] {''.join(out).strip()[:200]}")
+        # (종류, 시작, 끝, 평문 비밀값인지). 암호문과 해시로 보이는 값은 alike_lines 가 따로 적는다
+        found = [(desc, m.start(), m.end(), True) for rx, desc in compiled for m in rx.finditer(line) if m.end() > m.start()]
+        if not patterns:
+            found += [(f"{SQL_LABEL}: {column}", start, end, column_note(column, value) == "") for column, value, start, end in fields.get(number, ())]
+            found += [(pair_label(noun), start, end, pair_note(noun, name, value, prose) == "") for noun, name, value, prose, start, end in raw_pairs(plain[number])]
+            found += [(desc, start, end, True) for desc, start, end in value_spans(line)]
+        masked = [bool(tokens) and _masked_only(line, start, end, tokens) for _, start, end, _ in found]
+        private += sum(masked)
+        shown = [(desc, start, end) for (desc, start, end, secret), hidden in zip(found, masked) if secret and not hidden]
+        if shown and len(hits) < max_hits:
+            hits.append(f"[{shown[0][0]}] {show_line(line, *min((start, end) for _, start, end in shown))}")
     return hits, private
 
 
@@ -347,7 +330,7 @@ def device_info(ctx: CheckContext, params: dict) -> Any:
             ev.append(f"{key}={_plain(info[key])}")
     for key in DEVICE_ID_KEYS:
         if info.get(key):
-            ev.append(f"{key}={mask(str(info[key]))}")
+            ev.append(f"{key}={_plain(info[key])}")
     if info.get("PasswordProtected") is False:
         ev.append("기기 패스코드 미설정 → 데이터 보호 클래스(Complete 등)의 보호 효과 제한")
     device = _device_data(info)
@@ -368,9 +351,15 @@ def device_info(ctx: CheckContext, params: dict) -> Any:
                   device=device, app=_app_data(app), installed=len(apps))
 
 
+def _judge_syslog(lines: list[str]) -> tuple[list[str], list[str]]:
+    hits = scan_syslog_sensitive(lines, max_hits=len(lines))[0]
+    return hits, alike_lines(lines, hits)
+
+
 @register("ios.syslog_sensitive", "idevicesyslog 표본에서 민감정보 노출 모니터링 (주기 실행 권장)", ("ios",))
 @_safe
 def syslog_sensitive(ctx: CheckContext, params: dict) -> Any:
+    """evidence_only: true 는 로그 노출 자체를 다른 항목에서 판정할 때 쓴다. 일치한 줄은 증적으로 두고 확인필요로 보고한다."""
     ios, r = _get_ios(ctx)
     if r:
         return r
@@ -383,12 +372,19 @@ def syslog_sensitive(ctx: CheckContext, params: dict) -> Any:
         return errored(f"로그 표본 수집 실패: {e}", [since])
     # 도구 상태 줄([connected] 등)·빈 줄은 스캔 라인에 세지 않는다 (백엔드가 제거하지 않았더라도)
     lines = filter_syslog(text).splitlines()
-    hits, private_new = scan_syslog_sensitive(lines, params.get("patterns") or SENSITIVE_PATTERNS)
+    patterns = params.get("patterns")
+    hits, private_new = scan_syslog_sensitive(lines, patterns)
+    _drop_removed(ctx.state, _judge_syslog)
+    recent, alike = list(ctx.state.get("recent", [])), list(ctx.state.get("alike", []))          # alike: 아는 값과 같지만 확정할 수 없는 줄
+    if not patterns:
+        more = alike_lines(lines, [*recent, *hits, *alike])
+        _count_owned(ctx.state, hits, more)
+        shown = {hit.partition("] ")[2] for hit in hits}
+        ctx.state["alike"] = alike = ([hit for hit in alike if hit.partition("] ")[2] not in shown] + more)[-int(params.get("keep", 30)):]
     total = int(ctx.state.get("total_hits", 0)) + len(hits)
     ctx.state["total_hits"] = total
     private_total = int(ctx.state.get("private_hits", 0)) + private_new
     ctx.state["private_hits"] = private_total
-    recent = list(ctx.state.get("recent", []))
     recent = (recent + hits)[-int(params.get("keep", 30)):]
     ctx.state["recent"] = recent
     scanned = int(ctx.state.get("scanned", 0)) + len(lines)
@@ -399,25 +395,32 @@ def syslog_sensitive(ctx: CheckContext, params: dict) -> Any:
     ev = [since, f"프로세스 {label}, 표본 {samples}회({seconds:g}초), 스캔 라인 {scanned}, 누적 탐지 {total}건"]
     if private_total:
         ev.append(f"비공개(<private>) 마스킹 {private_total}건 → 로깅 프로파일 미설치 시 값 확인 불가")
-    ev += recent
+    ev += recent + alike
     data = {"process": process, "private": private_total}
     if total:
-        return failed(f"시스템 로그에 민감정보 추정 문자열 {total}건 (신규 {len(hits)}건) → 로그를 통한 민감정보 노출", ev,
+        found = f"지정 패턴({found_names(recent) or searched_names(patterns)}) 일치" if patterns else "민감정보 추정 문자열"
+        if params.get("evidence_only"):
+            return review(f"시스템 로그에 {found} {total}건 (신규 {len(hits)}건) → 값의 용도와 전송 여부 확인", ev, new=len(hits), total=total, **data)
+        return failed(f"시스템 로그에 {found} {total}건 (신규 {len(hits)}건) → 로그를 통한 {'해당 내용' if patterns else '민감정보'} 노출", ev,
                       new=len(hits), total=total, **data)
+    if alike:
+        return review(f"{_ALIKE_LOG} {len(alike)}건 → 값의 뜻 수동 확인", ev, new=0, total=0, alike=len(alike), **data)
+    searched = f"지정 패턴({searched_names(patterns)})" if patterns else "민감정보 패턴"
     if private_total:
-        return review(f"민감정보 키 {private_total}건의 값이 unified logging 마스킹(<private>)으로 비공개 → 노출 여부 미확정, "
+        return review(f"{searched if patterns else '민감정보 키'} {private_total}건의 값이 unified logging 마스킹(<private>)으로 비공개 → 노출 여부 미확정, "
                       "로깅 프로파일(os_log 비공개 데이터 공개) 설치 후 재점검", ev, new=0, total=0, **data)
     if scanned == 0:
         ev.append("수집된 로그 줄 없음 (앱 미실행, 프로세스명 불일치 또는 idevicesyslog 연결 문제 가능성)")
         return review(f"로그 표본 {samples}회 모두 0라인 → 판정 보류, idevicesyslog 연결 상태와 프로세스명({label}) 확인 후 "
                       "앱 실행 상태에서 재점검", ev, new=0, total=0, scanned=0, **data)
-    return passed(f"표본 {samples}회(스캔 {scanned}라인)에서 민감정보 패턴 없음 → 현재까지 로그를 통한 민감정보 노출 미확인",
-                  ev, new=0, total=0, **data)
+    return supported(f"표본 {samples}회(스캔 {scanned}라인)에서 {searched} 없음 → 관측한 구간에서 {'해당 로그' if patterns else '노출'} 미발견, 민감 기능 수행 중의 로그로 확정",
+                     ev, new=0, total=0, **data)
 
 
-@register("ios.jailbreak_detection", "탈옥 흔적(탈옥 스토어 번들)과 앱 로그 활성 여부로 탈옥 탐지 동작 추정", ("ios",))
+@register("ios.jailbreak_detection", "탈옥 흔적(탈옥 스토어 번들)과 앱 로그 활성 여부 수집 (탈옥 탐지 동작의 확인 자료)", ("ios",))
 @_safe
 def jailbreak_detection(ctx: CheckContext, params: dict) -> Any:
+    """로그를 남기는 앱도 경고나 기능 제한을 할 수 있고, 재부팅으로 탈옥이 풀린 기기에도 탈옥 스토어는 남는다. 사실만 모으고 판정은 점검자가 한다."""
     ios, r = _get_ios(ctx)
     if r:
         return r
@@ -453,7 +456,7 @@ def jailbreak_detection(ctx: CheckContext, params: dict) -> Any:
         return review("탈옥 흔적이 있는 기기, 로그 표본 수집 실패 → idevicesyslog 연결 확인 후 재점검", ev,
                       jailbroken=True, active=False, **data)
     if active:
-        return failed("탈옥 흔적이 있는 기기에서 앱 로그 활성 → 종료·차단 없이 동작, 탈옥 탐지 미흡 추정", ev,
+        return review("탈옥 흔적이 있는 기기에서 앱 로그 활성 → 현재 탈옥 상태인지, 경고·차단·기능 제한이 있는지 화면에서 확인", ev,
                       jailbroken=True, active=True, **data)
     return review("탈옥 기기에서 앱 로그 미관측 → 탐지로 종료된 것인지 단순 미실행인지 앱을 실행해 확인", ev,
                   jailbroken=True, active=False, **data)

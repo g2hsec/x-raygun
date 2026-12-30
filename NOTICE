@@ -1,0 +1,37 @@
+x-raygun
+Copyright 2026 g2hsec
+
+The source code is licensed under the Apache License, Version 2.0. See LICENSE.
+The material and the third-party code listed below keep their own licences.
+
+This product includes material adapted from the OWASP Mobile Application Security (MAS) project.
+
+  OWASP MASVS v2.1.0    https://github.com/OWASP/masvs
+  OWASP MASWE v1.0.0    https://github.com/OWASP/maswe
+  OWASP MASTG v2.0.0    https://github.com/OWASP/mastg
+  OWASP Mobile Top 10 2024    https://owasp.org/www-project-mobile-top-10/
+
+  The index of weaknesses and tests was compared with the main branch of OWASP/maswe (2026-12-08) and the
+  master branch of OWASP/mastg (2026-12-21, commit eecafad).
+
+  Copyright (c) The OWASP Foundation.
+  Licensed under the Creative Commons Attribution-ShareAlike 4.0 International License (CC BY-SA 4.0).
+  https://creativecommons.org/licenses/by-sa/4.0/
+
+The files below contain identifiers, titles and excerpts of that material. They were selected, shortened,
+translated into Korean and extended with test procedures written for this project. They are distributed under
+the same licence, CC BY-SA 4.0. OWASP does not endorse this project.
+
+  xraygun/standards/
+  xraygun/checklists/
+  xraygun/knowledge/
+  docs/standards/
+  docs/CHECKLIST.md
+
+The Apache License does not apply to these files.
+
+Third-party code
+
+  xraygun/hooks/bridges/    Frida bridge bundles of frida-tools (LGPL-2.0-or-later WITH WxWindows-exception-3.1),
+                            with ieee754 (BSD-3-Clause) and buffer (MIT). See COPYING and THIRD_PARTY_NOTICES.txt there.
+  contrib/burp-xraygun-forwarder    The built jar includes the Brotli decoder (MIT). See META-INF/LICENSE-brotli.txt in the jar.

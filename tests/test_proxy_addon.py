@@ -90,10 +90,13 @@ class Sink:
             def log_message(self, *args) -> None:
                 return
 
+        class Server(http.server.ThreadingHTTPServer):
+            allow_reuse_address = sys.platform != "win32"       # Windows 의 SO_REUSEADDR 는 다른 프로세스가 쓰는 포트도 열어 병렬 실행 시 요청이 섞인다
+
         self.server = None
         for candidate in ([port] if port else PORTS):
             try:
-                self.server = http.server.ThreadingHTTPServer(("127.0.0.1", candidate), Handler)
+                self.server = Server(("127.0.0.1", candidate), Handler)
                 break
             except OSError:
                 continue
@@ -211,6 +214,9 @@ def test_text_masking_json_form_multipart_xml_and_jwt():
                  'Content-Disposition: form-data; name="email"\r\n\r\nalice@demo.test\r\n--b--\r\n')
     masked_mp = pa._mask_text(multipart, "full", "multipart/form-data; boundary=b")
     assert "hunter2" not in masked_mp and "<masked:7>" in masked_mp and "alice@demo.test" in masked_mp
+    parts = ('--b\r\nContent-Disposition: form-data; name="password"\r\nContent-Type: text/plain\r\nX-Note: a\r\n\r\nhunter2\r\n--b\r\n'
+             'content-disposition: form-data; filename="a.txt"; name="otp"; x=1\n\n123456\n--b--\n')
+    assert pa._mask_text(parts, "full", "multipart/form-data; boundary=b") == parts.replace("hunter2", "<masked:7>").replace("123456", "<masked:6>")
     xml = '<?xml version="1.0"?><login><user>alice</user><password type="plain">hunter2</password></login>'
     assert pa._mask_text(xml, "full", "application/xml") == \
         '<?xml version="1.0"?><login><user>alice</user><password type="plain"><masked:7></password></login>'
@@ -274,7 +280,7 @@ def test_load_registers_appendix_options_with_defaults_and_korean_help():
     assert set(by_name) == OPTIONS
     assert by_name["xraygun_url"][1:3] == (str, "http://127.0.0.1:8765/api/flows") and by_name["xraygun_session"][2] == "auto"
     assert by_name["xraygun_body_limit"][1:3] == (int, 262144) and by_name["xraygun_mask_headers"][1:3] == (bool, True)
-    assert by_name["xraygun_mask_mode"][2] == "full" and by_name["xraygun_mask_mode"][4] == ["full", "partial"]
+    assert by_name["xraygun_mask_mode"][2] == "off" and by_name["xraygun_mask_mode"][4] == ["off", "partial", "full"]
     assert [by_name[n][2] for n in ("xraygun_batch_size", "xraygun_batch_ms", "xraygun_queue")] == [20, 200, 10000]
     assert by_name["xraygun_events"][2].split(",")[-2:] == ["tcp_end", "tcp_error"] and by_name["xraygun_insecure_env_proxy"][2] is False
     assert by_name["xraygun_token"][2] == "" and "XRAYGUN_INGEST_TOKEN" in by_name["xraygun_token"][3]
@@ -303,8 +309,9 @@ def test_configure_validates_options_through_mitmproxy_context(monkeypatch):
 
 def test_settings_validation_messages():
     ok = settings_from_options(SimpleNamespace(xraygun_url="https://h.example:9443/api/flows", xraygun_events="response,tcp_end"))
-    assert ok.events == frozenset({"response", "tcp_end", "tcp_error"}) and ok.mask_mode == "full" and ok.batch_size == 20
-    bad = [(dict(xraygun_url="ftp://x/api"), "xraygun_url 은 http:// 또는 https:// 주소"), (dict(xraygun_mask_mode="off"), "full 또는 partial"),
+    assert ok.events == frozenset({"response", "tcp_end", "tcp_error"}) and ok.mask_mode == "off" and ok.batch_size == 20
+    assert [settings_from_options(SimpleNamespace(xraygun_mask_mode=m)).mask_mode for m in ("off", "Partial", "full")] == ["off", "partial", "full"]
+    bad = [(dict(xraygun_url="ftp://x/api"), "xraygun_url 은 http:// 또는 https:// 주소"), (dict(xraygun_mask_mode="none"), "off, partial 또는 full"),
            (dict(xraygun_batch_size=0), "xraygun_batch_size 은 1 이상 500 이하"), (dict(xraygun_batch_size=True), "xraygun_batch_size"),
            (dict(xraygun_queue=10), "xraygun_queue 은 100 이상"), (dict(xraygun_body_limit=5 * 1024 * 1024), "xraygun_body_limit"),
            (dict(xraygun_batch_ms=5), "xraygun_batch_ms"), (dict(xraygun_events="response,bogus"), "알 수 없는 이벤트: bogus"),
@@ -714,7 +721,7 @@ def test_decode_text_falls_back_to_utf8_for_codecs_rejecting_replace():
     flow = fake_flow(req_body=None)
     flow.response = FakeMessage([("Content-Type", "application/json; charset=idna")], b'{"password":"hunter2","k":"v"}', status_code=200,
                                 reason="OK", http_version="HTTP/1.1", timestamp_start=1, timestamp_end=2)
-    addon = XraygunForwarder(ForwarderSettings())
+    addon = XraygunForwarder(ForwarderSettings(mask_mode="full"))
     addon.response(flow)
     evt = drain(addon)[0]
     assert evt["response"]["body"]["encoding"] == "utf-8" and evt["response"]["body"]["text"] == '{"password":"<masked:7>","k":"v"}'
@@ -723,7 +730,7 @@ def test_decode_text_falls_back_to_utf8_for_codecs_rejecting_replace():
 
 def test_build_event_marks_public_api_key_query_values():
     """SEM-07: 토큰 키 자리의 공개 API 키 형식 값(AIza…, pk.…)은 마스킹하고 derived.public_key_params 로 키 이름만 알린다."""
-    addon = XraygunForwarder(ForwarderSettings())
+    addon = XraygunForwarder(ForwarderSettings(mask_mode="full"))
     addon.response(fake_flow(path="/identitytoolkit/v3/relyingparty/verifyPassword?key=AIzaSyD3m0k3yF0rTh3D3m0App1234567890123&lang=ko"))
     evt = drain(addon)[0]
     assert evt["derived"]["token_params"] == ["key"] and evt["derived"]["public_key_params"] == ["key"]
@@ -799,7 +806,8 @@ def test_mitmdump_replay_of_sample_mitm_reaches_the_sink_masked(sink, tmp_path):
     env = dict(os.environ, HOME=str(tmp_path), XRAYGUN_INGEST_TOKEN="replay-token-0123456789")
     res = subprocess.run([mitmdump_path(), "-q", "-nr", str(SAMPLE_MITM), "-s", str(ADDON), "--set", f"confdir={tmp_path / 'mitmconf'}",
                           "--set", f"xraygun_url={sink.url}", "--set", "xraygun_session=replay-test", "--set", "xraygun_batch_ms=20",
-                          "--set", "tls_version_client_min=TLS1"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+                          "--set", "tls_version_client_min=TLS1", "--set", "xraygun_mask_mode=full"],
+                         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
     assert res.returncode == 0, res.stdout + res.stderr
     assert "xraygun 전송 종료: 전송 7건, 실패 0건" in res.stderr
     assert sink.records and all(r["declared"] is not None and int(r["declared"]) == r["raw_len"] for r in sink.records)
@@ -822,6 +830,37 @@ def test_mitmdump_replay_of_sample_mitm_reaches_the_sink_masked(sink, tmp_path):
 
 
 # ---------------------------------------------------------------------------- 검토 지적 회귀 (FIX-flows)
+
+def test_off_mode_sends_original_values_with_the_derived_block_of_full_mode():
+    """mask_mode off(기본): 헤더·URL·쿼리·본문·WebSocket 텍스트는 원문, derived(JWT·토큰 키·공개 키)는 full 과 같다. 서버 판정도 두 전송이 같다."""
+    from xraygun.flows import masking, parsers
+
+    path = f"/v1/login/{TOKEN}?access_token=abcdef&key=AIzaSyD3m0k3yF0rTh3D3m0App1234567890123&q=a%20b&flag"
+    ws = SimpleNamespace(messages=[SimpleNamespace(from_client=True, type=SimpleNamespace(name="TEXT"), timestamp=4.0,
+                                                   content=json.dumps({"token": "ws-secret"}).encode(), injected=False, dropped=False)],
+                         closed_by_client=None, close_code=None, close_reason=None, timestamp_end=None)
+    events = {}
+    for settings in (ForwarderSettings(), ForwarderSettings(mask_headers=False), ForwarderSettings(mask_mode="full")):
+        addon = XraygunForwarder(settings)
+        addon.response(fake_flow(path=path))
+        addon.websocket_message(fake_flow(path=path, websocket=ws))
+        events[(settings.mask_mode, settings.mask_headers)] = drain(addon)
+    (evt, wsm), (full, _full_ws) = events[("off", True)], events[("full", True)]
+    assert events[("off", False)][0]["request"] == evt["request"]                                     # xraygun_mask_headers 는 full·partial 에만 적용
+    req, resp = evt["request"], evt["response"]
+    assert (req["path"], req["url"], req["pretty_url"]) == (path, f"https://api.example.test{path}", f"https://api.example.test{path}")
+    assert req["query"] == [["access_token", "abcdef"], ["key", "AIzaSyD3m0k3yF0rTh3D3m0App1234567890123"], ["q", "a b"], ["flag", ""]]
+    assert ["Authorization", f"Bearer {TOKEN}"] in req["headers"] and req["body"]["text"] == "user=alice&password=hunter2"
+    assert ["Set-Cookie", "sid=0123456789abcdef; Path=/; HttpOnly"] in resp["headers"] and '"refresh_token": "rt-secret-value"' in resp["body"]["text"]
+    assert wsm["websocket_message"]["text"] == '{"token": "ws-secret"}' and "<masked:" not in json.dumps([evt, wsm])
+    assert evt["derived"] == {**full["derived"], "mask_mode": "off"} and evt["derived"]["jwt"]
+    assert evt["derived"]["token_params"] == ["access_token", "key"] and evt["derived"]["public_key_params"] == ["key"]
+    assert "hunter2" not in json.dumps(full) and TOKEN not in json.dumps(full)
+    off_flow, full_flow = (masking.derive_and_mask(parsers.normalize_event(e), mode=e["derived"]["mask_mode"]) for e in (evt, full))
+    assert {"jwt", "token_in_url", "decrypted"} <= set(off_flow.tags) and len(off_flow.jwt) == len(full_flow.jwt)
+    assert set(full_flow.tags) <= set(off_flow.tags) and off_flow.extra == full_flow.extra
+    assert off_flow.request["path"] == path and off_flow.request["headers"] == req["headers"]
+
 
 def test_non_credential_headers_mask_jwts_and_url_tokens():
     """FL-14·FL-03: 자격증명 이름이 아닌 헤더(X-JWT, X-Firebase-AppCheck 등)의 JWT 와 URL 헤더의 토큰 쿼리·프래그먼트를 전송 전에 가린다."""
@@ -846,7 +885,7 @@ def test_non_credential_headers_mask_jwts_and_url_tokens():
     evt = build_event({"kind": "http", "event": "response", "flow_id": "h1", "client": {"tls": True}, "server": {"address": ["api.example.test", 443]},
                        "request": {"method": "GET", "scheme": "https", "host": "api.example.test", "port": 443, "path": "/", "url": "https://api.example.test/",
                                    "headers": [["X-JWT", TOKEN]], "body": None},
-                       "response": None}, ForwarderSettings())
+                       "response": None}, ForwarderSettings(mask_mode="full"))
     assert SIG not in json.dumps(evt) and any(j["where"] == "header:x-jwt" for j in evt["derived"]["jwt"])
 
 

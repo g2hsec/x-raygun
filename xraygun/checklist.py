@@ -4,6 +4,9 @@ checks 원소는 플러그인 이름 문자열 또는 `{name|check, params, inte
 - interval: 초 단위 주기(없으면 1회성).
 - timeout: 플러그인 1회 실행 시간 상한(초, 정수 5 이상, 기본 120 = models.DEFAULT_CHECK_TIMEOUT). 엔진이 초과 시 error 결과로
   대체하고 실행 슬롯을 해제한다. 상한(3600)은 저작 시 scripts/validate_checklist.py 가 검사한다.
+
+항목의 manual_list: true 는 도구가 확정할 수 없으므로 취약이나 오류가 아닌 동안 결과가 아니라 수동 점검표에 두라는 표시이다 (findings.lane). 의심 근거가 나와도
+옮기지 않고 점검표에 그 수를 적는다. 없으면 모두 결과에 둔다.
 """
 from __future__ import annotations
 
@@ -160,6 +163,10 @@ def load_checklist(name_or_path: str) -> Checklist:
         if isinstance(platform, str):
             platform = [platform]
 
+        manual_list = raw.get("manual_list", False)
+        if not isinstance(manual_list, bool):
+            raise ChecklistError(f"{iid}: manual_list 는 true 또는 false (현재 값: {manual_list!r})")
+
         def _ids(key: str) -> list[str]:
             v = raw.get(key) or []
             if isinstance(v, str):
@@ -176,6 +183,7 @@ def load_checklist(name_or_path: str) -> Checklist:
             maswe=_ids("maswe"), mastg=_ids("mastg"), mtop10=_ids("mtop10"),
             tags=[str(t) for t in (raw.get("tags") or [])]
                  + [f"covers:{str(c).strip().upper()}" for c in (raw.get("covers") or [])],
+            manual_list=manual_list,
         ))
 
     return Checklist(name=str(data.get("name", path.stem)), version=str(data.get("version", "1")),

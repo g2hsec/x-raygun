@@ -22,6 +22,12 @@
   (traffic.allow_remote_ingest 가 아니면), Bearer 토큰(traffic.ingest_token), Content-Length 필수(411), 선언·실제 본문 8 MiB 상한(413),
   gzip/deflate 해제 32 MiB 상한(413), 배치 500건 상한(413), 대기열 포화(429).
 
+덤프(/api/dumps*)는 목록(manifest.json)만 돌려준다. 덤프 파일 자체는 어떤 라우트로도 제공하지 않는다.
+저장소(/api/stores*)는 기기나 덤프 폴더의 파일에서 읽은 값을 표와 CSV 로 보여 준다. 앱의 원본 값이 가리지 않고 그대로 나가므로 결과 증적이 나가는
+/api/items 와 같은 경계(Host 검사, 상태 변경은 동일 출처)를 적용하고, CSV 는 첨부로만 제공한다.
+
+SSH 계정(/api/ssh*)은 비밀번호를 받기만 하고 응답·오류·로그에 싣지 않는다 (ssh_api). 계정은 프로젝트가 아니라 사용자 홈 폴더에 저장한다.
+
 후킹(/api/hooks*)·트래픽(/api/flows*) 라우트는 엔진의 서비스(engine.hooks / engine.traffic)가 없으면 404 를 돌려준다. 라우트와
 InProcessClient 가 같은 동작을 공유하도록 서비스 호출은 모듈 함수(hook_command, flow_session_action 등)로 두고, 거부는 ApiError
 (status_code, detail, 추가 필드)로 일으킨다.
@@ -31,12 +37,14 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import hmac
+import inspect
 import ipaddress
 import json
 import os
 import re
 import socket
 import stat
+import time
 import zlib
 from contextlib import asynccontextmanager
 from importlib import resources
@@ -48,14 +56,15 @@ from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSock
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, SecretStr
 
+from . import devices, knowledge, known, ssh_api
 from .checks import list_checks
 from .config import bind_host, is_wildcard_host, url_host
 from .engine import Engine, resolve_evidence_path
 from .hooks.protocol import is_session_id      # 후킹 세션 id 형식(hk-YYYYmmdd-HHMMSS-pid[-n])의 단일 정의 (frida 미사용 모듈)
 from .models import PINNED_KINDS, Status
-from .report import enrich_snapshot, parse_iso, render_markdown
+from .report import enrich_snapshot, parse_iso, render_markdown, section_ids
 
 WEB_DIR = Path(str(resources.files("xraygun") / "web"))
 DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
@@ -69,6 +78,7 @@ SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
 )
 LOCKED_DETAIL = "수동 판정 고정 항목 → 잠금 유지 (자동 결과로 교체하려면 unlock=true 지정)"
 MANUAL_DETAIL = "수동 점검 항목 (자동 점검 없음)"
+DEVICES_TTL = 4.0          # GET /api/devices 의 답을 다시 쓰는 시간(초)
 CROSS_ORIGIN_DETAIL = "교차 출처 요청 거부 (Origin 헤더가 서버 주소와 불일치)"
 HOST_REJECTED_DETAIL = ("허용되지 않은 Host 헤더 → DNS 재바인딩 차단, IP 주소·localhost·서버 바인드 이름으로 접속 "
                         "(그 밖의 이름은 create_app(allowed_hosts) 등록)")
@@ -77,6 +87,8 @@ EVIDENCE_NOT_FOUND_DETAIL = "증적 파일 없음 (evidence_dir 아래의 기존
 # ---- 후킹·트래픽 (DESIGN §6.6 / §8.2 고정 detail 문구)
 HOOKS_DISABLED_DETAIL = "후킹 서비스 비활성 (hooks.enabled: false)"
 TRAFFIC_DISABLED_DETAIL = "트래픽 분석 비활성 (traffic.enabled: false)"
+DUMPS_DISABLED_DETAIL = "덤프 서비스 없음 → xraygun serve 로 실행한 서버에서 사용"
+STORES_DISABLED_DETAIL = "저장소 서비스 없음 → xraygun serve 로 실행한 서버에서 사용"
 INGEST_REMOTE_DETAIL = "루프백 외 피어의 플로우 수신 거부 (traffic.allow_remote_ingest)"
 INGEST_TOKEN_DETAIL = "플로우 수신 토큰 불일치 (traffic.ingest_token)"
 INGEST_LENGTH_DETAIL = "Content-Length 필요 (청크 전송 미지원)"
@@ -131,6 +143,20 @@ class ScriptPostBody(BaseModel):
     message: dict[str, Any]
 
 
+class DumpStartBody(BaseModel):
+    kind: str                        # files | memory | dex | module | keychain
+    process: str | None = None       # 대상 앱의 프로세스 이름 또는 pid (Android)
+    max_mb: int | None = None
+    everything: bool = False
+    external: bool = False
+    search: list[str] = []
+    patterns: list[str] = []
+    markers: bool = False
+    save: bool = False
+    deep: bool = False
+    names: list[str] = []
+
+
 class HookImportBody(BaseModel):
     session: str
 
@@ -166,6 +192,60 @@ class FlowImportBody(BaseModel):
     session: str | None = None
     responses: str | None = None
     force: bool | None = None             # 같은 내용(sha256 일치)을 이미 가져온 파일도 다시 가져오기 (D9 건너뜀 해제, CLI --force)
+
+
+class StoreWatchBody(BaseModel):
+    on: bool
+
+
+class ManualBody(BaseModel):
+    result: str | None               # fail | review | pass | null(결과 지우기). 빠뜨린 요청이 저장한 결과를 지우지 않게 필수로 받는다
+    note: str = ""
+
+
+class ValueBody(BaseModel):
+    value: str                      # 앱에 입력한 값 (원문)
+    label: str = ""                  # 종류(비밀번호, 이메일 등). 비우면 모양으로 추정
+    marked: bool = False             # 저장된 자리마다 취약으로 볼 값 (민감 표시)
+
+
+class NameMarkBody(BaseModel):
+    path: str                       # 저장소 화면에 표시되는 파일 경로 (databases/app.db)
+    name: str                       # 키, 표.열, JSON 경로 (users.note)
+    label: str = ""
+
+
+class StoreMarkBody(BaseModel):
+    table: str                      # 표 id
+    row: int                        # 1부터
+    col: int                        # 0부터
+    scope: str                      # value(같은 값이 저장된 모든 자리) | name(이 파일의 이 이름)
+    label: str = ""
+    rev: int | None = None          # 화면이 그 행을 볼 때의 rev. 그 뒤 표가 바뀌었으면 같은 행을 다시 찾는다
+
+
+class SshAccountBody(BaseModel):
+    name: str
+    way: str = "usb"                 # usb | network
+    host: str = ""
+    port: int = 22                   # usb 는 기기 안의 포트
+    udid: str = ""
+    user: str = ""
+    auth: str = "password"           # key | agent | password
+    key: str = ""
+    password: SecretStr | None = None          # 응답·로그·오류에 나오지 않는 형식
+    remember: bool = True
+    confirm: bool = False            # 첫 응답의 지문을 사용자가 확인했는지
+    fingerprint: str = ""
+
+
+class SshTestBody(BaseModel):
+    password: SecretStr | None = None          # 새로 입력한 비밀번호 (맞으면 계정의 보관 방법대로 두고 틀리면 버림)
+
+
+class SshTrustBody(BaseModel):
+    confirm: bool = False
+    fingerprint: str = ""
 
 
 class PinBody(BaseModel):
@@ -372,6 +452,20 @@ class SecurityHeadersMiddleware:
         await self.app(scope, receive, send_with_headers)
 
 
+class WebFiles(StaticFiles):
+    """화면 파일(js, css). 형식은 이름으로 정한다: Windows 레지스트리가 .js 를 text/plain 으로 정해 둔 PC 에서는 브라우저가 화면 모듈을 실행하지 않는다.
+    업데이트 뒤 이전 모듈과 새 모듈이 섞이지 않게 브라우저가 열 때마다 바뀌었는지 확인하게 한다 (no-cache: 그대로면 304)."""
+
+    TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
+
+    def file_response(self, full_path: Any, *args: Any, **kwargs: Any) -> Response:
+        response = super().file_response(full_path, *args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        if kind := self.TYPES.get(Path(full_path).suffix.lower()):
+            response.headers["Content-Type"] = kind
+        return response
+
+
 def is_loopback_host(host: str) -> bool:
     h = (host or "").strip().strip("[]").lower()
     if h in ("localhost", ""):
@@ -525,6 +619,73 @@ def traffic_service(engine: Engine) -> Any:
     if svc is None or getattr(svc, "enabled", True) is False:
         raise ApiError(404, TRAFFIC_DISABLED_DETAIL)
     return svc
+
+
+def dump_service(engine: Engine) -> Any:
+    svc = getattr(engine, "dumps", None)
+    if svc is None:
+        raise ApiError(404, DUMPS_DISABLED_DETAIL)
+    return svc
+
+
+async def dumps_status(engine: Engine) -> dict[str, Any]:
+    """GET /api/dumps: 실행 상태와 지난 덤프 목록 (목록 파일 읽기는 작업 스레드)."""
+    svc = dump_service(engine)
+    return {**svc.status(), "dumps": await asyncio.to_thread(svc.dumps)}
+
+
+async def dump_command(engine: Engine, action: str, body: dict[str, Any] | None = None, name: str = "") -> dict[str, Any]:
+    """덤프 시작·중단·상세 (start|cancel|show). 거부는 ApiError (400/404/409)."""
+    from .dump.runner import DumpOptions
+
+    svc = dump_service(engine)
+    try:
+        if action == "start":
+            return await svc.start(DumpOptions(**(body or {})))
+        if action == "cancel":
+            return await svc.cancel()
+        return await asyncio.to_thread(svc.dump, name)
+    except Exception as e:  # noqa: BLE001 - 서비스 거부 사유를 상태 코드로 변환
+        raise service_error(e) from e
+
+
+async def store_call(engine: Engine, method: str, *args: Any, **kwargs: Any) -> Any:
+    """저장소 서비스의 메서드 하나를 부른다 (overview, table, cell, search, export_csv, refresh, cancel, watch, manual, save_manual).
+    서비스는 엔진 루프에서만 다룬다. 거부는 ApiError (400/404/409/500)."""
+    svc = getattr(engine, "stores", None)
+    if svc is None:
+        raise ApiError(404, STORES_DISABLED_DETAIL)
+    try:
+        result = getattr(svc, method)(*args, **kwargs)
+        return await result if inspect.isawaitable(result) else result
+    except Exception as e:  # noqa: BLE001 - 서비스 거부 사유를 상태 코드로 변환
+        raise service_error(e) from e
+
+
+async def ssh_call(engine: Engine, action: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+    """SSH 계정 요청 하나 (ssh_api 의 overview, add, trust, test, use, remove). 거부는 ApiError 이며 원인 종류(kind)를 함께 싣는다."""
+    try:
+        return await getattr(ssh_api, action)(engine, *args, **kwargs)
+    except ssh_api.SshRefused as e:
+        raise ApiError(e.status_code, e.detail, **e.extra) from None
+
+
+async def report_markdown(engine: Engine, sections: str | None = None) -> str:
+    """GET /api/report.md: 스냅샷에 트래픽 세션·호스트·가져오기 기록·우회 구간, 직접 확인한 저장소, 덤프 목록을 더해 만든 보고서 (§8.6).
+    sections 는 넣을 절의 id 를 쉼표로 이은 글 (report.SECTIONS, None 이면 전체). 모르는 id 나 빈 선택은 ApiError(400)."""
+    try:
+        chosen = section_ids(sections)
+    except ValueError as e:
+        raise ApiError(400, str(e)) from e
+    services = {name: getattr(engine, name, None) for name in ("traffic", "hooks", "stores")}
+    dumps = getattr(engine, "dumps", None)
+    listed = await asyncio.to_thread(dumps.dumps) if dumps is not None else None          # 덤프마다 목록 파일을 읽는다
+    return render_markdown(enrich_snapshot(engine.snapshot(), dumps=listed, **services), chosen)
+
+
+def knowledge_view(engine: Engine) -> dict[str, Any]:
+    """GET /api/knowledge: 대상 플랫폼 기준의 항목별 설명과 직접 확인할 때 쓰는 도구."""
+    return {"items": knowledge.all_items(engine.target.platform), "tools": knowledge.manual_tools()}
 
 
 def hooks_status(engine: Engine) -> dict[str, Any]:
@@ -1050,7 +1211,7 @@ def create_app(engine: Engine, *, manage_lifecycle: bool = True, allowed_origins
     app.state.allowed_hosts = host_names
     app.add_middleware(HostGuardMiddleware, allowed=host_names)       # 안쪽: Host 거부 응답에도 보안 헤더가 붙는다
     app.add_middleware(SecurityHeadersMiddleware)
-    app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+    app.mount("/static", WebFiles(directory=str(WEB_DIR)), name="static")
 
     @app.exception_handler(ApiError)
     async def api_error_handler(request: Request, exc: ApiError):
@@ -1090,7 +1251,7 @@ def create_app(engine: Engine, *, manage_lifecycle: bool = True, allowed_origins
 
     @app.get("/")
     async def index():
-        return FileResponse(str(WEB_DIR / "index.html"))
+        return FileResponse(str(WEB_DIR / "index.html"), headers={"Cache-Control": "no-cache"})
 
     @app.get("/api/snapshot")
     async def snapshot() -> dict[str, Any]:
@@ -1108,7 +1269,7 @@ def create_app(engine: Engine, *, manage_lifecycle: bool = True, allowed_origins
     async def item(item_id: str) -> dict[str, Any]:
         if item_id not in engine.items:
             raise HTTPException(404, f"알 수 없는 항목: {item_id}")
-        return engine.item_payload(item_id)
+        return engine.item_detail(item_id)
 
     @app.post("/api/items/{item_id}/status", dependencies=guarded)
     async def set_status(item_id: str, body: StatusBody) -> dict[str, Any]:
@@ -1153,6 +1314,19 @@ def create_app(engine: Engine, *, manage_lifecycle: bool = True, allowed_origins
         snap_device = dict(engine._device)
         return {"device": snap_device, "environment": engine._environment, "artifact": engine._artifact,
                 "engine": engine.engine_info()}
+
+    devices_seen: dict[str, Any] = {"at": float("-inf"), "found": None}
+    devices_lock = asyncio.Lock()
+
+    @app.get("/api/devices")
+    async def devices_get(refresh: bool = False) -> dict[str, Any]:
+        """연결된 기기 전체와 점검 준비 상태 (devices.scan). 답은 DEVICES_TTL 초 동안 다시 쓰고 refresh=1 이면 새로 확인한다. 확인하는 중에 온 요청은 그 결과를 같이 받는다."""
+        asked = time.monotonic()
+        async with devices_lock:
+            if devices_seen["at"] < (asked if refresh else asked - DEVICES_TTL):
+                devices_seen["found"] = await asyncio.to_thread(devices.scan, engine.target)
+                devices_seen["at"] = time.monotonic()
+        return devices_seen["found"]
 
     # ------------------------------------------------------------------ 후킹
     @app.get("/api/hooks")
@@ -1206,6 +1380,143 @@ def create_app(engine: Engine, *, manage_lifecycle: bool = True, allowed_origins
     @app.post("/api/hooks/scripts/{name:path}/post", dependencies=guarded)
     async def hooks_script_post(name: str, body: ScriptPostBody) -> dict[str, Any]:
         return await hook_command(engine, "post", name, body.model_dump())
+
+    # ------------------------------------------------------------------ 덤프
+    @app.get("/api/dumps")
+    async def dumps_get() -> dict[str, Any]:
+        return await dumps_status(engine)
+
+    @app.post("/api/dumps", dependencies=guarded)
+    async def dumps_start(body: DumpStartBody) -> dict[str, Any]:
+        return await dump_command(engine, "start", body.model_dump())
+
+    @app.post("/api/dumps/cancel", dependencies=guarded)
+    async def dumps_cancel() -> dict[str, Any]:
+        return await dump_command(engine, "cancel")
+
+    @app.get("/api/dumps/{name}")
+    async def dumps_show(name: str) -> dict[str, Any]:
+        """덤프 하나의 목록. 덤프 파일의 내용은 제공하지 않는다."""
+        return await dump_command(engine, "show", name=name)
+
+    # ------------------------------------------------------------------ 저장소와 수동 확인
+    @app.get("/api/stores")
+    async def stores_get() -> dict[str, Any]:
+        return await store_call(engine, "overview")
+
+    @app.get("/api/stores/table")
+    async def stores_table(id: str, offset: int = 0, limit: int = 200, q: str = "", exposed: bool = False, sort: str = "",
+                           desc: bool = False) -> dict[str, Any]:
+        return await store_call(engine, "table", id, offset=offset, limit=limit, q=q, exposed=exposed, sort=sort, desc=desc)
+
+    @app.get("/api/stores/values")
+    async def stores_values(offset: int = 0, limit: int = 200, q: str = "", store: str = "", marked: bool = False) -> dict[str, Any]:
+        """모든 저장소의 값을 이은 목록 (원문)."""
+        return await store_call(engine, "values", offset=offset, limit=limit, q=q, store=store, marked=marked)
+
+    @app.get("/api/stores/cell")
+    async def stores_cell(id: str, row: int, col: int) -> dict[str, Any]:
+        return await store_call(engine, "cell", id, row, col)
+
+    @app.get("/api/stores/search")
+    async def stores_search(q: str) -> dict[str, Any]:
+        return await store_call(engine, "search", q)
+
+    @app.get("/api/stores/export")
+    async def stores_export(id: str):
+        filename, data = await store_call(engine, "export_csv", id)
+        return Response(data, media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": attachment_disposition(filename), "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
+
+    @app.post("/api/stores/refresh", dependencies=guarded)
+    async def stores_refresh() -> dict[str, Any]:
+        return await store_call(engine, "refresh")
+
+    @app.post("/api/stores/cancel", dependencies=guarded)
+    async def stores_cancel() -> dict[str, Any]:
+        return await store_call(engine, "cancel")
+
+    @app.post("/api/stores/watch", dependencies=guarded)
+    async def stores_watch(body: StoreWatchBody) -> dict[str, Any]:
+        return await store_call(engine, "watch", body.on)
+
+    @app.post("/api/stores/mark", dependencies=guarded)
+    async def stores_mark(body: StoreMarkBody) -> dict[str, Any]:
+        """저장소의 값이나 이름을 민감하다고 표시. 값은 서버가 표에서 직접 읽는다."""
+        if engine.stores is None:
+            raise ApiError(404, STORES_DISABLED_DETAIL)
+        try:
+            return await engine.mark_stored(body.table, body.row, body.col, body.scope, body.label, body.rev)
+        except Exception as e:  # noqa: BLE001 - 서비스 거부 사유를 상태 코드로 변환
+            raise service_error(e) from e
+
+    @app.get("/api/manual")
+    async def manual_get() -> dict[str, Any]:
+        return await store_call(engine, "manual")
+
+    @app.post("/api/manual/{manual_id}", dependencies=guarded)
+    async def manual_save(manual_id: str, body: ManualBody) -> dict[str, Any]:
+        """직접 확인한 결과 저장. 항목의 판정은 바꾸지 않는다."""
+        return await store_call(engine, "save_manual", manual_id, body.result, body.note)
+
+    # ------------------------------------------------------------------ 이미 아는 값
+    @app.get("/api/values")
+    async def values_get() -> dict[str, Any]:
+        """등록한 시험 값과 통신·후킹에서 본 값 (원문), 지금 근거에서 찾은 자리."""
+        return await engine.values_payload()
+
+    @app.post("/api/values", dependencies=guarded)
+    async def values_add(body: ValueBody) -> dict[str, Any]:
+        try:
+            return await engine.add_value(body.value, body.label, body.marked)
+        except known.KnownError as e:
+            raise service_error(e) from None
+
+    @app.post("/api/values/marks", dependencies=guarded)
+    async def values_mark(body: NameMarkBody) -> dict[str, Any]:
+        """이름으로 표시: 이 파일의 이 키나 열은 내용과 관계없이 민감."""
+        try:
+            return await engine.mark_name(body.path, body.name, body.label)
+        except known.KnownError as e:
+            raise service_error(e) from None
+
+    @app.delete("/api/values/{value_id}", dependencies=guarded)
+    async def values_remove(value_id: str) -> dict[str, Any]:
+        try:
+            return await engine.remove_value(value_id)
+        except known.KnownError as e:
+            raise service_error(e) from None
+
+    # ------------------------------------------------------------------ iPhone SSH 계정
+    @app.get("/api/ssh")
+    async def ssh_get() -> dict[str, Any]:
+        """등록한 계정(비밀번호 제외), 이 프로젝트가 쓰는 계정, 접속 상태. 기기에 접속하지 않는다."""
+        return await ssh_call(engine, "overview")
+
+    @app.post("/api/ssh", dependencies=guarded)
+    async def ssh_add(body: SshAccountBody) -> dict[str, Any]:
+        """계정 등록. 첫 요청은 호스트 키 지문만 돌려주고, 같은 지문과 confirm: true 를 보내면 저장한다."""
+        return await ssh_call(engine, "add", body.model_dump(exclude={"password"}), body.password.get_secret_value() if body.password else None)
+
+    @app.post("/api/ssh/{name}/test", dependencies=guarded)
+    async def ssh_test(name: str, body: SshTestBody | None = None) -> dict[str, Any]:
+        return await ssh_call(engine, "test", name, body.password.get_secret_value() if body and body.password else None)
+
+    @app.post("/api/ssh/{name}/trust", dependencies=guarded)
+    async def ssh_trust(name: str, body: SshTrustBody) -> dict[str, Any]:
+        return await ssh_call(engine, "trust", name, body.confirm, body.fingerprint)
+
+    @app.post("/api/ssh/{name}/use", dependencies=guarded)
+    async def ssh_use(name: str) -> dict[str, Any]:
+        return await ssh_call(engine, "use", name)
+
+    @app.delete("/api/ssh/{name}", dependencies=guarded)
+    async def ssh_remove(name: str) -> dict[str, Any]:
+        return await ssh_call(engine, "remove", name)
+
+    @app.get("/api/knowledge")
+    async def knowledge_get() -> dict[str, Any]:
+        return await asyncio.to_thread(knowledge_view, engine)          # 도구를 PATH 에서 찾는 데 0.1초쯤 걸린다
 
     # ------------------------------------------------------------------ 트래픽
     @app.post("/api/flows", dependencies=[Depends(require_ingest_auth)])
@@ -1277,10 +1588,8 @@ def create_app(engine: Engine, *, manage_lifecycle: bool = True, allowed_origins
         return BoundedFileResponse(fileobj, size, media_type=media_type, headers=headers)
 
     @app.get("/api/report.md")
-    async def report_md():
-        """Markdown 리포트: 스냅샷에 트래픽 세션 목록·호스트 인벤토리·가져오기 기록·우회 구간을 보강해 렌더링한다 (§8.6)."""
-        snap = enrich_snapshot(engine.snapshot(), traffic=getattr(engine, "traffic", None), hooks=getattr(engine, "hooks", None))
-        return PlainTextResponse(render_markdown(snap), media_type="text/markdown; charset=utf-8")
+    async def report_md(sections: str | None = None):
+        return PlainTextResponse(await report_markdown(engine, sections), media_type="text/markdown; charset=utf-8")
 
     @app.websocket("/ws")
     async def ws(websocket: WebSocket):
@@ -1354,7 +1663,7 @@ def make_uvicorn_server(app: FastAPI, host: str, port: int, log_level: str = "wa
         hosts.update(bind_host_names(host))           # --host 로 지정한 이름·LAN 노출 시 장비 호스트명으로 접속 허용
     if engine is not None and (not is_loopback_host(host) or is_wildcard_host(host)):
         engine.add_startup_note(
-            f"서버가 {url_host(host)}:{port} 에 바인드됨 → 인증 없는 API·대시보드가 네트워크에 노출, 격리된 진단망에서만 사용", "warn")
+            f"서버가 {url_host(host)}:{port} 에 바인드됨 → 인증 없는 API·대시보드와 증적 원문이 네트워크에 노출, 격리된 진단망에서만 사용", "warn")
     # ws="auto": uvicorn 이 지원하는 최신 websockets 구현(websockets-sansio)을 선택한다. 레거시 "websockets" 구현은
     # uvicorn 0.54 에서 폐기 예정 경고를 출력한다.
     config = uvicorn.Config(app, host=host, port=port, log_level=log_level, ws="auto")

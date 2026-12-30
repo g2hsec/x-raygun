@@ -106,7 +106,9 @@
     }), SNAPSHOT_MS);
   }
 
-  if (!inspectable && hooked <= 1) xr.progress("unsupported", { detail: "iOS 16.4 미만 → WKWebView inspectable API 없음 (Web Inspector 는 개발 서명 빌드만 허용)" });
+  if (inspectable) xr.require(["WKWebView - setInspectable:"]);
+  xr.watchClasses(["WKWebView", "JSContext"]);
+  if (ObjC.classes.WKWebView && !inspectable && hooked <= 1) xr.progress("unsupported", { detail: "iOS 16.4 미만 → WKWebView inspectable API 없음 (Web Inspector 는 개발 서명 빌드만 허용)" });
   else if (hooked === 0) xr.progress("unsupported", { detail: "WebKit·JavaScriptCore 미로드" });
   else xr.progress("hooked", { hooked: hooked, failed: failed });
 })();

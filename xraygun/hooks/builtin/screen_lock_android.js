@@ -41,8 +41,16 @@
     const key = String(ret);
     return (RESULTS[key] || "code") + " (" + key + ")";
   }
-  function check(api, args, ret) {
-    xr.evidence(api, args, { ret: ret, tags: ["screen-lock-check"], test: "MASTG-TEST-0249", items: ["CRYPTO-13"], backtrace: xr.bt(undefined, BT) });
+  function authenticators(args) { return args.length ? args[args.length - 1] : null; }      // 플랫폼 내부 오버로드는 (userId, authenticators)
+  function biometricOnly(mask) { return mask === null || (Number(mask) & 32768) === 0; }       // DEVICE_CREDENTIAL 이 없으면 생체 등록 여부만 묻는다
+  function check(api, args, ret, general) {
+    // general: 잠금이 '설정되어 있는지' 가 아니라 화면이 지금 잠겨 있는지·생체 인증을 쓸 수 있는지를 묻는 호출 → 잠금 검사의 근거로 세지 않는다
+    // (undetermined). androidx.biometric 이 생체 인증 가능 여부를 정하려고 안에서 부르는 잠금 조회도 앱의 검사가 아니다
+    const stack = xr.bt(undefined, BT);
+    if (/KeyguardManager/.test(api) && stack.some(function (f) { return /^at\s+androidx\.biometric\./.test(String(f)); })) general = true;
+    const tags = ["screen-lock-check"];
+    if (general || xr.generalCaller(stack)) tags.push("undetermined");
+    xr.evidence(api, args, { ret: ret, tags: tags, test: "MASTG-TEST-0249", items: ["CRYPTO-13"], backtrace: stack });
   }
 
   Java.perform(function () {
@@ -50,13 +58,13 @@
     if (!KeyguardManager) { xr.progress("unsupported", { detail: "android.app.KeyguardManager 클래스 미발견" }); return; }
     ["isDeviceSecure", "isKeyguardSecure", "isKeyguardLocked", "isDeviceLocked", "inKeyguardRestrictedInputMode"].forEach(function (m) {
       if (typeof KeyguardManager[m] === "undefined") return;
-      javaHook(KeyguardManager, m, function (args, ret) { check("android.app.KeyguardManager." + m, args.map(xr.str), String(ret)); });
+      javaHook(KeyguardManager, m, function (args, ret) { check("android.app.KeyguardManager." + m, args.map(xr.str), String(ret), !/Secure$/.test(m)); });
     });
     const AxBiometricManager = xr.javaUse("androidx.biometric.BiometricManager");
     if (AxBiometricManager) {
       javaHook(AxBiometricManager, "canAuthenticate", function (args, ret) {
         androidxAt[Process.getCurrentThreadId()] = Date.now();
-        check("androidx.biometric.BiometricManager.canAuthenticate", [maskName(args.length ? args[0] : null)], resultName(ret));
+        check("androidx.biometric.BiometricManager.canAuthenticate", [maskName(authenticators(args))], resultName(ret), biometricOnly(authenticators(args)));
       });
     } else {
       xr.log("info", "androidx.biometric.BiometricManager 미발견 → 플랫폼 BiometricManager 만 관측");
@@ -66,13 +74,13 @@
       javaHook(BiometricManager, "canAuthenticate", function (args, ret) {
         const t = androidxAt[Process.getCurrentThreadId()];
         if (t !== undefined && Date.now() - t < 50) return;
-        check("android.hardware.biometrics.BiometricManager.canAuthenticate", [maskName(args.length ? args[0] : null)], resultName(ret));
+        check("android.hardware.biometrics.BiometricManager.canAuthenticate", [maskName(authenticators(args))], resultName(ret), biometricOnly(authenticators(args)));
       });
     }
     const FingerprintManager = xr.javaUse("android.hardware.fingerprint.FingerprintManager");
     if (FingerprintManager) {
       ["isHardwareDetected", "hasEnrolledFingerprints"].forEach(function (m) {
-        javaHook(FingerprintManager, m, function (args, ret) { check("android.hardware.fingerprint.FingerprintManager." + m, [], String(ret)); });
+        javaHook(FingerprintManager, m, function (args, ret) { check("android.hardware.fingerprint.FingerprintManager." + m, [], String(ret), true); });      // 지문 등록 여부
       });
     }
     xr.progress("hooked", { hooked: hooked, failed: failed });

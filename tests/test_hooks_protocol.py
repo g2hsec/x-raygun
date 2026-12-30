@@ -104,6 +104,9 @@ def test_parse_schema_mismatch_legacy_bridge_rpc_error_and_log():
     assert len(long_payload.event.args[0]) == P.LEGACY_LEN
     bridge = P.parse_message("s", {"type": "send", "payload": {"type": LOAD_BRIDGE_TYPE, "name": "Java"}})
     assert bridge.kind == "bridge" and bridge.bridge == "Java" and bridge.event is None
+    assert P.parse_message("s", {"type": "send", "payload": {"type": "xraygun:hooks-started"}}).kind == "hooking"
+    released = P.parse_message("s", {"type": "send", "payload": {"type": "xraygun:hooks-released", "count": 2}})
+    assert released.kind == "released" and released.payload["count"] == 2 and released.event is None
     rpc = P.parse_message("s", {"type": "send", "payload": ["frida:rpc", 1, "ok", None]})
     assert rpc.kind == "ignored"
     error = P.parse_message("s", {"type": "error", "description": "ReferenceError: 'Java' is not defined", "stack": "st", "fileName": "/xraygun/s.js",
@@ -152,6 +155,49 @@ def test_mask_event_truncates_and_masks_every_string_field():
     assert ev.summary == "s <masked:14>" and ev.msg == "m <masked:13>"
     assert len(ev.extra["note"]) == P.NOTE_LEN and ev.extra["nested"]["deep"]["deeper"] == "mail <marker:1>"
     assert len(ev.extra["evidence"]) == P.EVIDENCE_LIST_MAX and ev.extra["evidence"][0] == "e <marker:1>"
+
+
+def test_mode_off_keeps_the_original_text_but_not_the_size_limits(tmp_path):
+    """mode="off": 원문 유지(자리표시자·마커 치환 없음), 제어 문자 표기·길이 절단·개수 상한은 full 과 같다. partial 은 full 과 같은 결과."""
+    text = "Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123 user alice@demo.test rrn 900101-1234567 password=hunter2!!"
+    assert P.mask_text(text, ["alice@demo.test"], "off") == text and P.mask_text(text, ["alice@demo.test"], mode="partial") == P.mask_text(text, ["alice@demo.test"])
+    assert P.mask_text("a\x1b[31mb\u202ec\udce9 \x01", None, "off") == "a\\x1b[31mb\\u202ec\\udce9 \\x01" and P.mask_text(None, None, "off") == ""
+    assert P.mask_text("token=<masked:9>", None, "off") == "token=<masked:9>"          # 마스킹 모드로 저장한 이전 기록은 그대로
+
+    def sample() -> P.HookEvent:
+        return P.HookEvent(seq=0, ts=1, script="s", kind="evidence", api="A" * 400, args=["auth_token", "Zx9TfQ2pL7mN4vB8kQ"] + ["x" * 600] * 38, ret="r" * 700,
+                           backtrace=["f" * 300] * 30, summary="s 900101-1234567", msg="m 010-1234-5678", tags=["prefs-write", "plaintext-sensitive"], items=["STORAGE-01"],
+                           extra={"note": "n" * 400, "nested": {"mail": "alice@demo.test"}, "card": 1234567890123456, "evidence": ["e alice@demo.test"] * 45})
+
+    off, full = P.mask_event(sample(), ["alice@demo.test"], "off"), P.mask_event(sample(), ["alice@demo.test"])
+    assert off.args[:2] == ["auth_token", "Zx9TfQ2pL7mN4vB8kQ"] and full.args[:2] == ["auth_token", "<masked:18>"]
+    assert (off.summary, off.msg, off.extra["nested"]["mail"], off.extra["card"]) == ("s 900101-1234567", "m 010-1234-5678", "alice@demo.test", 1234567890123456)
+    assert (off.tags, off.items, off.kind) == (full.tags, full.items, full.kind)
+    for ev in (off, full):
+        assert len(ev.args) == P.ARGS_MAX and len(ev.args[2]) == P.ARG_LEN and len(ev.ret) == P.RET_LEN and len(ev.api) == P.API_LEN
+        assert len(ev.backtrace) == P.BACKTRACE_MAX and len(ev.extra["note"]) == P.NOTE_LEN and len(ev.extra["evidence"]) == P.EVIDENCE_LIST_MAX
+
+    writer = P.SessionWriter(tmp_path, "hk-1-1")
+    page = P.HookEvent(seq=5, ts=1, script="web", kind="file", name="page.html", mime="text/html")
+    rel = writer.save_file(page, text.encode("utf-8"), max_bytes=1024, markers=["alice@demo.test"], mode="off")
+    assert rel.endswith("000005_page.html.txt") and (tmp_path / rel).read_text(encoding="utf-8") == text
+    assert writer.save_file(page, b"x" * 2000, max_bytes=1024, mode="off") is None
+    crash = writer.save_crash("near token=Zx9TfQ2pL7mN4vB8kQ", text, ts=1_700_000_000, markers=["alice@demo.test"], mode="off")
+    saved = (tmp_path / crash).read_text(encoding="utf-8")
+    assert "summary: near token=Zx9TfQ2pL7mN4vB8kQ" in saved and text in saved and "<masked:" not in saved
+
+
+@pytest.mark.parametrize("mode,expected", [("off", "Zx9TfQ2pL7mN4vB8kQ"), ("partial", "<masked:18>"), ("full", "<masked:18>")])
+def test_replay_applies_the_current_mode_to_stored_raw_events(tmp_path, mode, expected):
+    """off 로 저장한 세션을 복원하면 현재 모드로 처리한다: off 는 원문 유지, 그 밖은 마스킹. 태그·건수는 모드와 무관."""
+    directory = tmp_path / "hooks" / "hk-20260101-000000-1"
+    directory.mkdir(parents=True)
+    ev = P.HookEvent(seq=1, ts=1, script="s", kind="evidence", api="putString", args=["auth_token", "Zx9TfQ2pL7mN4vB8kQ"], tags=["prefs-write", "plaintext-sensitive"], count=3)
+    (directory / "s.jsonl").write_text(json.dumps(ev.to_dict()) + "\n", encoding="utf-8")
+    buffers = P.BufferSet(100)
+    P.replay_session(directory, buffers, mode=mode)
+    (stored,) = buffers.events(["s"])
+    assert stored.args == ["auth_token", expected] and stored.tags == ev.tags and stored.count == 3 and stored.restored
 
 
 # ---------------------------------------------------------------------------- 버퍼
@@ -282,6 +328,19 @@ def test_session_writer_save_file_and_crash(tmp_path):
     assert writer.files == [rel, rel_png, rel_weird]
     assert P.to_posix_rel(tmp_path, tmp_path / "hooks" / "x" / "y.jsonl") == "hooks/x/y.jsonl"
     assert P.to_posix_rel(None, Path("/elsewhere/dir/file.txt")) == "dir/file.txt"
+
+
+def test_evidence_files_keep_line_feeds_on_every_platform(tmp_path):
+    """실기기 회귀(Windows): 텍스트 모드 기록이 \\n 을 \\r\\n 으로 바꿔 상한 계산과 파일 크기가 어긋나고 앱이 만든 본문의 \\r\\n 은 \\r\\r\\n 이 됐다."""
+    writer = P.SessionWriter(tmp_path, "hk-1-1")
+    writer.append(make_event(1, args=["a"]))
+    writer.flush(force=True)
+    writer.log_line("s", "warn", "something", ts=1_700_000_000_000)
+    assert (writer.root / "s.jsonl").read_bytes().endswith(b"}\n") and b"\r" not in (writer.root / "s.jsonl").read_bytes()
+    assert (writer.root / "s.log").read_bytes().endswith(b"something\n") and b"\r" not in (writer.root / "s.log").read_bytes()
+    page = P.HookEvent(seq=5, ts=1, script="web", kind="file", name="page.html", mime="text/html")
+    rel = writer.save_file(page, b"<p>a</p>\r\n<p>b</p>\n", max_bytes=1024)
+    assert (tmp_path / rel).read_bytes() == b"<p>a</p>\r\n<p>b</p>\n"
 
 
 def _write_session(root: Path, sid: str, *, package: str = "com.example.app", started: str = "2026-01-01T00:00:00+00:00", events: int = 3) -> Path:

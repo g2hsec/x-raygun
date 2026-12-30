@@ -1,6 +1,6 @@
 """패키지 데이터 회귀 테스트 (DESIGN §9.2 test_packaging, D1·D2).
 
-importlib.resources 로 설치 패키지 기준 경로를 열거해 후킹 내장 스크립트(§5.6, D1: 우회 스크립트 미포함), 벤더링한 브리지 번들
+importlib.resources 로 설치 패키지 기준 경로를 열거해 후킹 내장 스크립트(§5.6), 벤더링한 브리지 번들
 (D2: frida-tools 14.13.1 의 java/objc/swift + COPYING + MANIFEST.json, sha256 고정), hooks new 템플릿, DemoFrida·DemoTraffic 고정 파일이
 들어 있는지, pyproject.toml 의 package-data 글롭이 그 파일들을 모두 포함하는지 확인한다. 휠 빌드는 하지 않는다.
 """
@@ -10,6 +10,8 @@ import glob
 import hashlib
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 from importlib import resources
@@ -31,7 +33,7 @@ except ModuleNotFoundError:  # Python 3.10 (requires-python >= 3.10): tomli 가 
 
 PKG = resources.files("xraygun")
 PYPROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-# DESIGN §5.6 내장 스크립트 목록 (D1: technique 7개 제외 → Android 30 + iOS 29 = 59)
+# DESIGN §5.6 내장 스크립트 목록 (Android 31 + iOS 28 = 59)
 BUILTIN_SCRIPTS = frozenset({
     "accessibility_android", "biometric_android", "clipboard_android", "crypto_params_android", "debugger_detection_android",
     "deeplink_android", "emulator_detection_android", "enforced_update_android", "external_storage_android", "hook_detection_probe_android",
@@ -52,6 +54,8 @@ BRIDGE_SHA256 = {
     "objc.js": "298b2dd83ffe4646d5e23850ad27bfe4461c9d07fd9ac245057cd03ef654c20a",
     "swift.js": "61bef509c8cc33b28667c116ac6d9faca7ca1f1e368b42de26e47c20a0377414",
 }
+# 화면 파일이 다른 화면 파일을 가리키는 자리: HTML 의 src·href, 모듈의 import, 스타일의 @import
+WEB_REFERENCE = re.compile(r"""(?:\b(?:src|href)=|\bfrom\s*|\bimport\s*\(?\s*|@import\s+(?:url\()?)["']((?:/static/|\.{1,2}/)[\w./-]+\.(?:js|css))["']""")
 TEMPLATE_FILES = {f"{t}.js" for t in S.TEMPLATES}
 
 
@@ -90,7 +94,6 @@ def test_builtin_directory_ships_every_design_script_and_the_prelude_only():
     assert scripts == BUILTIN_SCRIPTS and len(scripts) == 59
     assert "_prelude.js" in found and found["_prelude.js"].is_file()
     assert set(found) - {f"{s}.js" for s in scripts} - {"_prelude.js"} == set()
-    assert not any(name.startswith("bypass_") for name in found)                      # D1: 내장 technique 스크립트 없음
     assert {m.name for m in S.builtin_catalog()} == BUILTIN_SCRIPTS == S.builtin_names()
     assert sum(1 for s in scripts if s.endswith("_android")) == 31 and sum(1 for s in scripts if s.endswith("_ios")) == 28
 
@@ -100,14 +103,16 @@ def test_builtin_scripts_declare_header_name_and_known_modes():
     for name, meta in by_name.items():
         text = entries("hooks", "builtin")[f"{name}.js"].read_text(encoding="utf-8")
         assert f"// @xraygun name: {name}" in text.splitlines()[0], name
-        assert meta.origin == "builtin" and meta.mode in ("observe", "probe"), (name, meta.mode)
+        assert meta.origin == "builtin" and meta.mode in ("observe", "probe", "technique"), (name, meta.mode)
+        assert meta.autorun == (meta.mode == "observe"), (name, "probe·technique 는 수동 적용")
+        assert name.startswith("bypass_") == (meta.mode == "technique"), (name, meta.mode)      # 판정 보류(suspend_on) 글롭과 이름 일치
         assert meta.platforms == [name.rsplit("_", 1)[1]], (name, meta.platforms)
     assert {n for n, m in by_name.items() if m.mode == "probe"} == {"hook_detection_probe_android", "hook_detection_probe_ios"}
 
 
 def test_bridges_directory_ships_the_three_bundles_with_licence_and_manifest():
     found = entries("hooks", "bridges")
-    assert set(found) == set(BRIDGE_SHA256) | {"COPYING", "MANIFEST.json"}
+    assert set(found) == set(BRIDGE_SHA256) | {"COPYING", "MANIFEST.json", "THIRD_PARTY_NOTICES.txt"}
     for name, digest in BRIDGE_SHA256.items():
         assert hashlib.sha256(found[name].read_bytes()).hexdigest() == digest, name
     manifest = json.loads(found["MANIFEST.json"].read_text(encoding="utf-8"))
@@ -116,6 +121,8 @@ def test_bridges_directory_ships_the_three_bundles_with_licence_and_manifest():
     assert {k: v["sha256"] for k, v in manifest["files"].items()} == BRIDGE_SHA256
     licence = found["COPYING"].read_text(encoding="utf-8")
     assert "wxWindows Library Licence" in licence and "GNU Library General Public Licence" in licence
+    notices = found["THIRD_PARTY_NOTICES.txt"].read_text(encoding="utf-8")          # java.js 에 함께 묶인 두 라이브러리의 고지
+    assert "Copyright 2008 Fair Oaks Labs, Inc." in notices and "Copyright (c) Feross Aboukhadijeh" in notices
 
 
 def test_templates_directory_ships_every_hooks_new_template():
@@ -164,9 +171,35 @@ def test_pyproject_package_data_globs_cover_the_runtime_files(parts):
 
 def test_pyproject_package_data_also_covers_checklist_standards_and_web():
     covered = package_data_files()
-    assert "checklists/mobile_masvs_ko.yaml" in covered and "web/index.html" in covered and "web/app.js" in covered
+    assert "checklists/mobile_masvs_ko.yaml" in covered and {"web/index.html", "web/js/main.js", "web/js/tabs/stores.js", "web/css/base.css"} <= covered
     assert any(f.startswith("standards/") and f.endswith(".json") for f in covered)
     assert not any(f.startswith("checklists/parts/") for f in covered)                # 조각은 원본 저장소 전용 (병합본만 배포)
+
+
+@pytest.mark.parametrize("folder", ["knowledge", "web"])
+def test_pyproject_package_data_covers_every_data_file_below(folder):
+    """하위 폴더의 자료(항목 설명 YAML, 화면 모듈·스타일)가 빠지면 설치한 xraygun 의 화면이 비거나 서버가 시작하지 않는다."""
+    files = {f for f in package_files(folder) if not f.endswith(".py")}
+    assert files and not files - package_data_files(), sorted(files - package_data_files())
+
+
+def test_installed_layout_opens_the_dashboard_and_the_knowledge(tmp_path):
+    """package-data 에 든 파일과 .py 만 둔 사본에서 화면의 모듈·스타일 참조가 모두 파일로 이어지고, 항목 설명을 읽을 수 있어야 한다."""
+    base = ROOT / "xraygun"
+    for name in {*package_data_files(), *(f for f in package_files() if f.endswith(".py"))}:
+        target = tmp_path / "xraygun" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(base / name, target)
+    web = tmp_path / "xraygun" / "web"
+    pages = [web / "index.html", *web.rglob("*.js"), *web.rglob("*.css")]
+    found = [(page, ref) for page in pages for ref in WEB_REFERENCE.findall(page.read_text(encoding="utf-8"))]
+    root = "/static/"
+    missing = [f"{page.relative_to(web)}: {ref}" for page, ref in found
+               if not (web / ref.removeprefix(root) if ref.startswith(root) else page.parent / ref).is_file()]
+    assert found and not missing, missing
+    code = "from xraygun import knowledge; assert all(knowledge.all_items(p) and knowledge.manual_stores(p) for p in ('android', 'ios')) and knowledge.manual_tools()"
+    res = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=dict(os.environ, PYTHONPATH=str(tmp_path)), capture_output=True, timeout=120)
+    assert res.returncode == 0, res.stderr.decode("utf-8", "replace")
 
 
 def test_contrib_forwarders_stay_outside_the_python_distribution():
@@ -196,7 +229,7 @@ def test_pyproject_dependencies_keep_frida_and_mitmproxy_optional():
 
 def test_traffic_extra_is_limited_to_python_3_12_and_dev_extra_declares_the_test_client_floor():
     """GAP PK-02/PK-05: mitmproxy 11 이상은 Requires-Python >=3.12 이므로 [traffic] 은 3.12 이상에서만 설치 대상이다 (3.10/3.11 의
-    pip install 'xraygun[traffic]' 이 해석 실패로 멈추지 않고, .mitm 직접 가져오기 대신 별도 환경의 mitmdump 재생을 쓴다). 테스트가
+    pip install -e '.[traffic]' 이 해석 실패로 멈추지 않고, .mitm 직접 가져오기 대신 별도 환경의 mitmdump 재생을 쓴다). 테스트가
     쓰는 TestClient 는 client= 인자(starlette 0.45)와 IPv6 Host 해석(starlette 1.7)이 필요하므로 [dev] 가 starlette>=1.7 을 선언하고
     (fastapi 0.133 이상이 허용), pyyaml 하한은 CPython 3.13 휠이 있는 6.0.2 다."""
     from packaging.requirements import Requirement
@@ -215,6 +248,21 @@ def test_traffic_extra_is_limited_to_python_3_12_and_dev_extra_declares_the_test
     assert dev["starlette"].specifier.contains("1.7.0") and not dev["starlette"].specifier.contains("1.6.0")
     deps = {Requirement(d).name: Requirement(d) for d in project["dependencies"]}
     assert deps["pyyaml"].specifier.contains("6.0.2") and not deps["pyyaml"].specifier.contains("6.0.1")
+
+
+def test_license_files_are_declared_and_the_documents_name_the_same_license():
+    """코드는 Apache-2.0. OWASP 를 바탕으로 만든 자료와 Frida 브리지는 원래 조건을 유지하므로 표현에 함께 적고, 전문과 고지는 휠에도 넣는다."""
+    project = PYPROJECT["project"]
+    assert project["license"].split(" AND ") == ["Apache-2.0", "CC-BY-SA-4.0", "LGPL-2.0-or-later WITH WxWindows-exception-3.1", "BSD-3-Clause", "MIT"]
+    assert {"LICENSE", "NOTICE"} < set(project["license-files"]) and all((ROOT / name).is_file() for name in project["license-files"])
+    text = (ROOT / "LICENSE").read_text(encoding="utf-8")
+    assert "Apache License" in text[:120] and "END OF TERMS AND CONDITIONS" in text
+    notice = (ROOT / "NOTICE").read_text(encoding="utf-8")
+    assert "Apache License, Version 2.0" in notice and "CC BY-SA 4.0" in notice
+    listed = [line.strip() for line in notice.splitlines() if line.startswith("  ") and line.strip().startswith(("xraygun/", "docs/", "contrib/"))]
+    assert listed and all((ROOT / line.split()[0]).exists() for line in listed)
+    for name in ("README.md", "README.en.md", "docs/guide/ko/security.md", "docs/guide/en/security.md", "CONTRIBUTING.md"):
+        assert "Apache License 2.0" in (ROOT / name).read_text(encoding="utf-8"), name
 
 
 def test_python_m_xraygun_runs_the_cli(tmp_path):

@@ -21,9 +21,16 @@ node_modules/
 /reports/
 /xraygun.yaml
 /hooks/
+/claudedocs/
+evidence/
+!tests/fixtures/**/evidence/
+xraygun.yaml
 *.apk
 *.ipa
 *.mitm
+*.har
+!tests/fixtures/**/*.har
+!xraygun/demo/**/*.har
 !tests/fixtures/**/*.apk
 !tests/fixtures/**/*.ipa
 !tests/fixtures/**/*.mitm
@@ -31,6 +38,8 @@ node_modules/
 # 키·비밀값
 .env
 *.key
+*.pem
+!tests/fixtures/**/*.pem
 *.p12
 *.keystore
 *.jks

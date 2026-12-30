@@ -3,6 +3,7 @@
 Burp Proxy 를 지난 요청·응답 한 쌍을 xraygun 이벤트 스키마 `xraygun.flow/1` 의 `response` 이벤트로 바꿔 `xraygun serve` 의
 `POST /api/flows` 로 배치 전송하는 Burp 확장. mitmproxy 애드온(`xraygun/proxy_addon.py`)과 같은 봉투·마스킹·본문 처리·전송 규칙을
 Java 21 로 옮긴 구현이며, 같은 캡처를 두 구현에 넣으면 같은 이벤트가 나오는지 `tests/test_contrib_burp.py` 가 골든 사례 21건으로 확인.
+기본 마스킹 수준은 `off`: 비밀번호·토큰·쿠키·개인정보가 원문 그대로 전송되므로 수집 주소는 루프백(또는 ssh -L 터널) 사용 권장 (8절).
 
 적용 범위: 운영자 소유 앱과 운영자 소유 시험 기기(루팅·탈옥 기기 포함)를 대상으로 한 승인된 점검 전용. 확장은 관찰 전용이며
 Proxy 처리기는 받은 메시지를 단일 인자 `continueWith` 로 그대로 돌려줌 (메시지·Burp 주석 변경, 차단, 가로채기 규칙 변경 없음).
@@ -43,7 +44,7 @@ gradle test jar
 
 1. Burp → Extensions → Installed → Add
 2. Extension type `Java`, Extension file `build/libs/xraygun-burp-forwarder-0.1.0.jar` 선택 → Next
-3. Output 탭에서 두 줄 확인: `xraygun 전송 시작 → http://127.0.0.1:8765/api/flows (세션 auto, 배치 20건·200ms, 마스킹 full, 토큰 …)`,
+3. Output 탭에서 두 줄 확인: `xraygun 전송 시작 → http://127.0.0.1:8765/api/flows (세션 auto, 배치 20건·200ms, 마스킹 off, 토큰 …)`,
    `xraygun Burp 전송 확장 0.1.0 → 설정 출처: …, 대상: Proxy 트래픽`
 4. 상단 `xraygun` 탭에서 설정 확인 후 `연결 시험`
 
@@ -59,8 +60,8 @@ gradle test jar
 | `xraygun_token` | 비움 | 문자열 | Bearer 토큰. 비우면 환경 변수 `XRAYGUN_INGEST_TOKEN`. 줄바꿈·제어 문자·Latin-1 밖 문자(HTTP 머리 값으로 보낼 수 없는 문자)는 설정 오류 `xraygun_token 은 줄바꿈·제어 문자 없는 Latin-1 문자열 (현재 값: N자, M번째 문자 U+XXXX)` (토큰 값은 기록하지 않음). 환경 변수 값이 같은 문제면 전송 시 배치를 실패로 집계하고 Errors 탭에 `환경 변수 XRAYGUN_INGEST_TOKEN 은 … → 토큰 값 확인` (전송 스레드는 계속 동작, 값을 고치면 다음 배치부터 전송) |
 | `xraygun_session` | `auto` | 문자열 | 캡처 세션 id (`auto`: 서버의 활성 세션) |
 | `xraygun_body_limit` | 262144 | 0 이상 4194304 이하 | 메시지별 전송 본문 상한 바이트 (전체 본문의 크기·SHA-256 은 항상 전송) |
-| `xraygun_mask_headers` | `true` | true·false | 자격증명 헤더 마스킹 (false 면 원문 헤더 전송, 서버 수집 단계에서 마스킹) |
-| `xraygun_mask_mode` | `full` | full·partial | full: 비밀값 전체, partial: JWT 헤더·클레임 유지 후 서명만 |
+| `xraygun_mask_headers` | `true` | true·false | 자격증명 헤더 마스킹: `xraygun_mask_mode` 가 partial·full 일 때만 적용, false 면 헤더 원문 전송 |
+| `xraygun_mask_mode` | `off` | off·partial·full | off: 원문 그대로 전송, partial: 비밀값을 가리되 JWT 는 헤더·클레임 유지 후 서명만, full: 비밀값 전체 |
 | `xraygun_batch_size` | 20 | 1 이상 500 이하 | 배치당 이벤트 수 |
 | `xraygun_batch_ms` | 200 | 10 이상 60000 이하 | 배치 최대 대기 ms |
 | `xraygun_queue` | 10000 | 100 이상 1000000 이하 | 전송 대기열·연결 실패 보존 상한 (초과 이벤트 폐기) |
@@ -71,12 +72,13 @@ gradle test jar
 `xraygun.burp.config` → 환경 변수 `XRAYGUN_BURP_CONFIG` → `$HOME/.xraygun/burp-forwarder.properties`
 (Windows: `%USERPROFILE%\.xraygun\burp-forwarder.properties`), UTF-8 properties 형식. 알 수 없는 키는 무시하고 Errors 탭에 기록,
 값 오류는 설정 파일을 빼고 다시 해석한 뒤 그래도 오류면 기본값 사용 (같은 문구로 기록).
+이전 버전에서 `적용` 으로 저장한 `xraygun_mask_mode=full` 은 새 기본값보다 우선 → 원문 전송은 설정 탭에서 `off` 선택 후 `적용`.
 
 ```
 # $HOME/.xraygun/burp-forwarder.properties
 xraygun_url=http://127.0.0.1:8765/api/flows
 xraygun_session=auto
-xraygun_mask_mode=full
+xraygun_mask_mode=off
 xraygun_scope_only=false
 ```
 
@@ -100,7 +102,8 @@ xraygun_scope_only=false
    출력 문자 집합은 콘솔 인코딩이 한글을 표현하면 그대로(예: 한국어 Windows cp949), 표현하지 못하면(POSIX·C 로캘 등) UTF-8 →
    영문 Windows 콘솔은 `chcp 65001` 후 실행
 3. Burp 등록 후 `xraygun` 탭의 `연결 시험` 단추: 같은 빈 배치 시험을 입력란 값으로 실행
-4. 기기에서 앱을 조작한 뒤 `xraygun flows list` 또는 대시보드 트래픽 패널에서 출처 `burp` 플로우 확인
+4. 기기에서 앱을 조작한 뒤 `xraygun flows stats` 의 출처에 `Burp` 건수가 늘고 `xraygun flows list` 와 대시보드 `트래픽` 탭에 요청이 나오는지 확인.
+   트래픽 탭에서 요청을 고르면 `받은 곳` 에 `burp` 로 표시
 5. 확장 언로드 시 Output 탭 요약 줄: `xraygun 전송 종료: 전송 N건, 실패 N건, 폐기 N건, 서버 거부 N건`
 
 Burp 와 xraygun 이 다른 호스트면 Burp 호스트에서 `ssh -L 8765:127.0.0.1:8765 <xraygun 호스트>` 터널 후 기본 주소 사용 권장.
@@ -123,28 +126,30 @@ Burp 와 xraygun 이 다른 호스트면 Burp 호스트에서 `ssh -L 8765:127.0
 | `http_version` | Burp `httpVersion` 그대로 (`HTTP/2` 는 서버가 같은 값으로 정규화) |
 | 시각 (epoch 초) | 요청 수신 `handleRequestReceived` = `timestamp_created`·`request.timestamp_start`, 서버 전송 `handleRequestToBeSent` = `request.timestamp_end`, 응답 수신 `handleResponseReceived` = `response.timestamp_start`, 기기 반환 = `response.timestamp_end`. 확장 로드 전에 시작된 요청은 기기 반환 시각만 |
 | `comment`·`metadata` | Burp 주석(notes) 앞 200자, `{"burp_message_id", "burp_listener"}` |
-| `derived` | 애드온과 같은 JWT 파생 정보(서명값 제외)·토큰 쿼리 키·공개 API 키 형식 키 |
+| `derived` | 애드온과 같은 JWT 파생 정보(서명값 제외)·토큰 쿼리 키·공개 API 키 형식 키, 적용한 마스킹 수준(`mask_mode`). 내용은 마스킹 수준과 무관하게 같음 |
 
 ## 8. 마스킹과 본문 (애드온과 같은 규칙)
 
+- `off` (기본값): 헤더·URL·쿼리·본문을 가리지 않고 원문 그대로 전송, `derived` 블록은 `full` 과 같게 작성. 저장 형태는 서버의 `traffic.mask_mode`
+  가 결정. 아래 헤더·URL·본문 마스킹 규칙은 `partial`·`full` 에만 적용
 - 헤더: Authorization 류는 스킴 유지 후 비밀값 `<masked:N>`, Cookie 는 값만, Set-Cookie 는 속성 유지 후 값만, 이름이 자격증명을 뜻하는
   헤더는 값 전체, 그 밖의 헤더는 값 안의 JWT 와 URL(토큰 쿼리 키·프래그먼트 토큰·userinfo)
 - URL: 토큰 쿼리 키(token·access_token·code·password 등) 값, 20자 이상 base64url 경로 구간, userinfo
 - 본문: 자격증명 키(password·token·secret·otp·card 등)의 JSON·폼·multipart·XML 값, JWT (full 은 전체, partial 은 서명만,
   서명 없는 토큰은 그대로 = 서버의 alg=none 판정 근거). N 은 원문 길이 (코드 포인트 수)
-- 개인정보 패턴·입력 마커는 서버가 수집 단계에서 다시 판정·마스킹
+- 개인정보 패턴·입력 마커는 서버가 수집 단계에서 다시 판정 (저장값은 서버의 `traffic.mask_mode` 적용)
 - 본문 처리: Transfer-Encoding: chunked 원문 해제 (xraygun 가져오기와 같은 규칙) → Content-Encoding gzip·x-gzip·deflate(zlib 래퍼 다음
   raw)·br 해제를 출력 상한(본문 상한 + 4 KiB) 안에서만 수행 (압축 폭탄 차단, 상한 도달 시 truncated·size 미상·sha256 은 전송 바이트
-  해시) → 바이너리 판정(Content-Type, NUL 바이트, 텍스트 형식, 출력 가능 비율) → 텍스트는 charset(없으면 BOM, UTF-8) 해석 후 마스킹,
+  해시) → 바이너리 판정(Content-Type, NUL 바이트, 텍스트 형식, 출력 가능 비율) → 텍스트는 charset(없으면 BOM, UTF-8) 해석 후 마스킹 수준 적용,
   바이너리는 base64. 4 MiB 를 넘는 본문은 전체 SHA-256 후 앞부분만 보관 (대기열 메모리 상한)
 - charset 해석 (`core/PyCodecs`, JDK 문자 집합 미사용): 애드온의 `codecs.lookup` 과 같은 이름 해석(대소문자·구두점 정규화, Python 별칭:
   `utf-16-le`·`latin-1`·`utf-8-sig`, `ks_c_5601-1987`·`ksc5601` → euc_kr, `uhc`·`ms949` → cp949 등)과 같은 해석 규칙(잘못된 바이트의 대체 문자 개수 포함,
   UTF-8 은 최대 부분열마다 U+FFFD 1자)으로 UTF-8·UTF-8-SIG·UTF-16·UTF-32 계열, Python 의 1바이트 표 코덱 73종, euc_kr(KS X 1001:1998 부속서 3 조합
-  순서열 포함)·cp949 를 해석 → 한국어 키(계좌번호·비밀번호·주민)와 utf-16 본문의 값도 애드온처럼 마스킹. URL 퍼센트 해석(`Py.unquote`)도 같은 UTF-8 규칙.
+  순서열 포함)·cp949 를 해석 → 한국어 키(계좌번호·비밀번호·주민)와 utf-16 본문의 값도 애드온과 같은 규칙 적용. URL 퍼센트 해석(`Py.unquote`)도 같은 UTF-8 규칙.
   이름은 있지만 해석 예외를 내는 코덱(base64·idna 등)은 애드온처럼 UTF-8, 알 수 없는 이름은 BOM 판정 후 UTF-8. 이식하지 않은 Python 코덱(일본어·중국어
   다중 바이트, ISO-2022, HZ, UTF-7, johab, unicode_escape 계열, Windows 전용 mbcs·oem)은 본문이 그 코덱에서도 원문 그대로 해석되는 ASCII 일 때만 같은
-  텍스트, 아니면 본문 창 전체를 자리표시자 하나(`<masked:N>`, N = 본문 상한 이내 바이트 수, 자리표시자가 상한보다 길면 빈 문자열)로 전송 → 애드온이
-  가릴 값이 원문으로 나가지 않음 (이 경우 본문 JWT 파생 정보 없음)
+  텍스트, 아니면 본문 창 전체를 자리표시자 하나(`<masked:N>`, N = 본문 상한 이내 바이트 수, 자리표시자가 상한보다 길면 빈 문자열)로 전송. 해석 결과를
+  보장할 수 없으므로 `off` 에서도 같음 (이 경우 본문 JWT 파생 정보 없음)
 - Java 정규식의 반복 그룹 재귀를 피하려고 JSON 스칼라·폼 쌍·multipart 부분 일치는 손으로 구현 (긴 이스케이프 문자열에서도 스택 초과 없음)
 
 ## 9. 전송과 보존
@@ -153,7 +158,7 @@ Burp 와 xraygun 이 다른 호스트면 Burp 호스트에서 `ssh -L 8765:127.0
   `xraygun-burp-forwarder/0.1.0`, 토큰이 있으면 `Authorization: Bearer`
 - 배치 분할: 서버 상한(500건·8 MiB) 이전에 전송 바이트 7 MiB·압축 전 30 MiB(서버 해제 상한 32 MiB) 기준으로 미리 분할, 413·429 응답은
   절반 분할, 단일 이벤트가 상한을 넘으면 본문 텍스트를 비우고 truncated 표시 (크기·해시 유지)
-- 재시도: 408·425·429·5xx 는 배치당 3회 (0.25·0.5·1초 대기), 그 밖의 4xx 는 실패로 계수하고 사유를 Errors 탭에 기록 (401 토큰,
+- 재시도: 408·425·429·500·502·503·504 는 배치당 3회 시도 (0.25·0.5초 대기), 그 밖의 4xx·5xx 는 실패로 계수하고 사유를 Errors 탭에 기록 (401 토큰,
   403 원격 피어, 404 경로). 요청 작성 단계 오류(JDK 의 머리 값 검사 등)는 연결 실패로 보존하지 않고 실패로 계수
   (`전송 요청 작성 실패(…) → 수집 주소·토큰 형식 확인`), 전송 경로의 예기치 않은 예외도 해당 배치만 실패로 계수하고 전송 스레드는 계속 동작
 - 수집 서버 연결 실패: 이벤트를 폐기하지 않고 보존 대기열(`xraygun_queue` 건·128 MiB, 전송 대기열과 합산)에 두었다가
@@ -174,7 +179,7 @@ Burp 와 xraygun 이 다른 호스트면 Burp 호스트에서 `ssh -L 8765:127.0
 - TLS 버전·암호군·SNI·인증서 정보 없음 → flow.tls 판정은 mitmproxy 경로
 - WebSocket 메시지·비HTTP TCP 미전송 (WebSocket 핸드셰이크의 101 응답만 HTTP 플로우)
 - Content-Encoding zstd 미해제 (JDK 해제기 없음, `decoded=false` 원문 base64; mitmproxy 애드온은 해제)
-- 이식하지 않은 Python 코덱(일본어·중국어 다중 바이트 등, 8절)의 비ASCII 본문은 본문 전체를 자리표시자로 전송 (원문 증적이 필요하면 mitmproxy 애드온
+- 이식하지 않은 Python 코덱(일본어·중국어 다중 바이트 등, 8절)의 비ASCII 본문은 `off` 에서도 본문 전체를 자리표시자로 전송 (원문 증적이 필요하면 mitmproxy 애드온
   또는 Burp 저장 항목 XML 가져오기)
 - 끝에 다른 바이트가 붙은 br 스트림: JDK 용 Brotli 해제기(`org.brotli:dec`)는 스트림 끝 뒤의 바이트를 확인하지 않아 해제 성공으로 처리, mitmproxy 의
   brotli 는 해제 실패(원문 유지) → 손상된 br 본문에서만 두 경로의 본문 서술자가 다름
@@ -184,7 +189,7 @@ Burp 와 xraygun 이 다른 호스트면 Burp 호스트에서 `ssh -L 8765:127.0
 
 ## 11. 시험
 
-- Java: `gradle test` (골든 봉투, 마스킹·JWT, Python 표준 동작 이식, Python 코덱 charset 해석(`PyCodecsTest`), 본문 캡처, 전송기(토큰 형식 오류·전송
+- Java: `gradle test` (골든 봉투, 수준 off 의 원문 전송과 `derived` 동일성, 마스킹·JWT, Python 표준 동작 이식, Python 코덱 charset 해석(`PyCodecsTest`), 본문 캡처, 전송기(토큰 형식 오류·전송
   예외 뒤 작업 스레드 유지 포함), 설정, jar 연결 시험, Montoya 가짜 객체로 처리기·확장 초기화·설정 탭, 실서버 전송은
   `-Pxraygun.sinkUrl=… -Pxraygun.sinkToken=…` 지정 시)
 - Python (저장소 루트): `python -m pytest tests/test_contrib_burp.py tests/test_contrib_pycodecs.py` → 수집 계약·애드온 동일성·연결 키 집합·상수 동기화·
@@ -193,7 +198,7 @@ Burp 와 xraygun 이 다른 호스트면 Burp 호스트에서 `ssh -L 8765:127.0
 
 ## 12. 라이선스와 출처
 
-- 확장 코드: xraygun 과 같은 조건 (저장소 README 15절)
+- 확장 코드: xraygun 과 같은 Apache License 2.0 (저장소의 `LICENSE`)
 - Brotli 해제기 `org.brotli:dec` 0.1.2: MIT License, Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors → jar 안
   `META-INF/LICENSE-brotli.txt`
 - Montoya API: PortSwigger 의 Burp Suite 라이선스 (컴파일 전용, jar 미포함)

@@ -8,7 +8,8 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 캡처 → xraygun.flow/1 'response' 이벤트 (proxy_addon.py build_event 와 같은 키 순서·마스킹·파생 정보).
+ * 캡처 → xraygun.flow/1 'response' 이벤트 (proxy_addon.py build_event 와 같은 키 순서·마스킹·파생 정보). 마스킹 수준 off 는 헤더·URL·쿼리·본문을
+ * 원문 그대로 담고 derived 블록만 full 과 같게 채움.
  *
  * <p>Burp 가 노출하지 않는 값(TLS 버전·암호군·SNI·ALPN·인증서, 기기 포트)은 null. 시각은 확장이 기록한 Proxy 처리 시점(epoch 초):
  * 요청 수신 = timestamp_created·request.timestamp_start, 서버 전송 = request.timestamp_end, 응답 수신 = response.timestamp_start,
@@ -22,7 +23,7 @@ public final class EnvelopeBuilder {
     public static final String TOOL = "burp";
     private static final Pattern AUTHORITY_RX = Pattern.compile("^(?<host>[^:]+|\\[.+\\])(?::(?<port>\\p{Nd}+))?$");
 
-    /** 이벤트 사전 작성 (마스킹 포함, 원본 캡처는 바꾸지 않음). */
+    /** 이벤트 사전 작성 (마스킹 수준 적용, 원본 캡처는 바꾸지 않음). */
     public static Map<String, Object> build(CapturedExchange x) {
         CapturedExchange.CaptureConfig cfg = x.cfg();
         String mode = cfg.maskMode();
@@ -253,9 +254,12 @@ public final class EnvelopeBuilder {
         return "https".equals(scheme) ? 443 : "http".equals(scheme) ? 80 : 443;
     }
 
-    /** mitmproxy url.unparse (IPv6 주소는 괄호로 감쌈). */
+    /**
+     * mitmproxy url.unparse (IPv6 주소만 괄호로 감쌈). 형식이 어긋난 Host 값("호스트:99999", "계정@호스트:포트" 등)은 원문 그대로 (감싸면 서버가
+     * 해석하지 못하는 URL).
+     */
     static String unparse(String scheme, String host, int port, String path) {
-        String h = host.contains(":") && !host.startsWith("[") ? "[" + host + "]" : host;
+        String h = Py.isIPv6(host) ? "[" + host + "]" : host;
         String authority = defaultPort(scheme) == port && ("http".equals(scheme) || "https".equals(scheme)) ? h : h + ":" + port;
         return scheme + "://" + authority + path;
     }

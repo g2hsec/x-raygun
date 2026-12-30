@@ -58,7 +58,7 @@ public final class ForwarderSettings {
     }
 
     public static ForwarderSettings defaults() {
-        return new ForwarderSettings(DEFAULT_URL, "", "auto", 262144, true, Masking.FULL, 20, 200, 10000, false, true);
+        return new ForwarderSettings(DEFAULT_URL, "", "auto", 262144, true, Masking.OFF, 20, 200, 10000, false, true);
     }
 
     /** 설정 값 사전(키 → 문자열) 검증 → 설정. 없는 키는 기본값. 오류는 SettingsException (애드온과 같은 한국어 문구). */
@@ -70,10 +70,10 @@ public final class ForwarderSettings {
         }
         String mode = Py.lower(Py.strip(value(values, "xraygun_mask_mode", d.maskMode)));
         if (mode.isEmpty()) {
-            mode = Masking.FULL;
+            mode = d.maskMode;
         }
-        if (!mode.equals(Masking.FULL) && !mode.equals(Masking.PARTIAL)) {
-            throw new SettingsException("xraygun_mask_mode 는 full 또는 partial (현재 값: " + Py.strRepr(mode) + ")");
+        if (!Masking.MODES.contains(mode)) {
+            throw new SettingsException("xraygun_mask_mode 는 off, partial 또는 full (현재 값: " + Py.strRepr(mode) + ")");
         }
         int bodyLimit = integer(values, "xraygun_body_limit", d.bodyLimit);
         int batchSize = integer(values, "xraygun_batch_size", d.batchSize);

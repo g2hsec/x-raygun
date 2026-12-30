@@ -25,7 +25,9 @@ class SettingsTest {
         assertEquals(20, d.batchSize);
         assertEquals(200, d.batchMs);
         assertEquals(10000, d.queue);
-        assertEquals("full", d.maskMode);
+        assertEquals("off", d.maskMode);
+        assertEquals("off", ForwarderSettings.fromMap(Map.of("xraygun_mask_mode", " ")).maskMode);
+        assertEquals("full", ForwarderSettings.fromMap(Map.of("xraygun_mask_mode", "FULL")).maskMode);
         assertEquals("auto", d.session);
         assertTrue(d.maskHeaders && d.enabled && !d.scopeOnly);
     }
@@ -35,7 +37,7 @@ class SettingsTest {
         assertEquals("xraygun_url 은 http:// 또는 https:// 주소 (현재 값: 'ftp://x')", error(Map.of("xraygun_url", "ftp://x")));
         assertEquals("xraygun_url 은 http:// 또는 https:// 주소 (현재 값: 'http://')", error(Map.of("xraygun_url", "http://")));
         assertEquals("xraygun_url 은 http:// 또는 https:// 주소 (현재 값: 'http://[::1/api')", error(Map.of("xraygun_url", "http://[::1/api")));
-        assertEquals("xraygun_mask_mode 는 full 또는 partial (현재 값: 'half')", error(Map.of("xraygun_mask_mode", "half")));
+        assertEquals("xraygun_mask_mode 는 off, partial 또는 full (현재 값: 'half')", error(Map.of("xraygun_mask_mode", "half")));
         assertEquals("xraygun_batch_size 은 1 이상 500 이하 정수 (현재 값: 501)", error(Map.of("xraygun_batch_size", "501")));
         assertEquals("xraygun_body_limit 은 0 이상 4194304 이하 정수 (현재 값: 'abc')", error(Map.of("xraygun_body_limit", "abc")));
         assertEquals("xraygun_batch_ms 은 10 이상 60000 이하 정수 (현재 값: 9)", error(Map.of("xraygun_batch_ms", "9")));

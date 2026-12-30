@@ -19,14 +19,18 @@ import java.util.regex.Pattern;
  *   <li>URL: 토큰 쿼리 키 값, 20자 이상 base64url 경로 구간, userinfo</li>
  *   <li>본문: 자격증명 키의 JSON·폼·multipart·XML 값, JWT (full 은 전체, partial 은 서명만)</li>
  * </ul>
- * N 은 원문 길이(코드 포인트 수, Python len). 개인정보 패턴·입력 마커는 서버가 수집 단계에서 다시 판정·마스킹.
+ * N 은 원문 길이(코드 포인트 수, Python len). 개인정보 패턴·입력 마커는 서버가 수집 단계에서 다시 판정 (저장 수준은 서버의 traffic.mask_mode).
+ *
+ * <p>수준 off(기본값): maskHeaderPairs · maskPath · maskUrl · maskText 가 원문을 그대로 반환 (URL 의 토큰 쿼리 키는 full 과 같게 수집).
  */
 public final class Masking {
     private Masking() {
     }
 
-    public static final String FULL = "full";
+    public static final String OFF = "off";
     public static final String PARTIAL = "partial";
+    public static final String FULL = "full";
+    public static final List<String> MODES = List.of(OFF, PARTIAL, FULL);
 
     private static final int CI = Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE;
     private static final String WS = Py.WS_CLASS;
@@ -372,7 +376,7 @@ public final class Masking {
         return value;
     }
 
-    /** _mask_header_pairs(headers, mode, enabled): 순서·중복 유지, enabled=false 면 원문 사본. */
+    /** _mask_header_pairs(headers, mode, enabled): 순서·중복 유지, off 이거나 enabled=false 면 원문 사본. */
     public static List<List<String>> maskHeaderPairs(List<String[]> headers, String mode, boolean enabled) {
         return maskHeaderPairs(headers, mode, enabled, new ArrayList<>());
     }
@@ -383,7 +387,7 @@ public final class Masking {
         for (String[] pair : headers) {
             String name = pair[0];
             String value = pair[1];
-            if (enabled) {
+            if (enabled && !OFF.equals(mode)) {
                 if (headerNeedsMask(name)) {
                     value = maskHeaderValue(name, value, mode);
                 } else {
@@ -452,17 +456,18 @@ public final class Masking {
         String[] h = Py.partition(text, "#");
         String[] q = Py.partition(h[0], "?");
         String masked = maskPathSegments(q[0], mode) + (!q[1].isEmpty() ? q[1] + maskQuery(q[2], mode, tokenParams) : "");
-        return masked + (!h[1].isEmpty() ? h[1] + maskFragment(h[2], mode, tokenParams) : "");
+        masked += !h[1].isEmpty() ? h[1] + maskFragment(h[2], mode, tokenParams) : "";
+        return OFF.equals(mode) ? text : masked;
     }
 
-    /** _mask_url(url, mode, token_params): urlsplit 실패(ValueError)는 전체 &lt;masked:N&gt;. */
+    /** _mask_url(url, mode, token_params): urlsplit 실패(ValueError)는 전체 &lt;masked:N&gt; (off 는 원문). */
     public static String maskUrl(String url, String mode, List<String> tokenParams) {
         String text = url == null ? "" : url;
         Py.SplitResult parts;
         try {
             parts = Py.urlsplit(text);
         } catch (IllegalArgumentException e) {
-            return masked(Py.len(text));
+            return OFF.equals(mode) ? text : masked(Py.len(text));
         }
         String netloc = parts.netloc();
         if (netloc.contains("@")) {
@@ -476,7 +481,7 @@ public final class Masking {
         String path = maskPathSegments(parts.path(), mode);
         String query = maskQuery(parts.query(), mode, tokenParams);
         String fragment = maskFragment(parts.fragment(), mode, tokenParams);
-        return Py.urlunsplit(parts.scheme(), netloc, path, query, fragment);
+        return OFF.equals(mode) ? text : Py.urlunsplit(parts.scheme(), netloc, path, query, fragment);
     }
 
     // ------------------------------------------------------------------ 본문 텍스트
@@ -489,9 +494,9 @@ public final class Masking {
         return sample.contains("=") && !sample.contains("{") && !sample.contains("<") && !sample.contains(" ") && !sample.contains("\n");
     }
 
-    /** _mask_text(text, mode, content_type): JWT → JSON → 폼 → multipart → XML 순서. */
+    /** _mask_text(text, mode, content_type): JWT → JSON → 폼 → multipart → XML 순서 (off 는 원문). */
     public static String maskText(String text, String mode, String contentType) {
-        if (text == null || text.isEmpty()) {
+        if (text == null || text.isEmpty() || OFF.equals(mode)) {
             return text;
         }
         String ct = contentType == null ? "" : contentType;

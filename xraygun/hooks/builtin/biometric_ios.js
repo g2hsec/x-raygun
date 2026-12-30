@@ -16,8 +16,8 @@
 // row but downgrades it through fail_tags_unless. Flags: UserPresence or a DevicePasscode that is not AND-combined allows a passcode
 // fallback; UserPresence and BiometryAny survive new enrolments (biometry-any), BiometryCurrentSet does not. An evaluatedPolicyDomainState
 // read followed by an NSData comparison involving that object on the same thread is domain-state-compared; a read without such a
-// comparison within domain_state_window_ms is reported as a plain read (Swift Data comparisons are not visible). Reasons are masked and
-// truncated; reply blocks are never replaced, so authentication outcomes stay untouched.
+// comparison within domain_state_window_ms is reported as a plain read (Swift Data comparisons are not visible). Reasons are
+// truncated (and masked unless mask_mode is off); reply blocks are never replaced, so authentication outcomes stay untouched.
 (function () {
   const P = xr.params || {};
   const RATE = Number(P.rate || 10);
@@ -61,19 +61,20 @@
     try {
       const imp = method.implementation;
       const key = imp.toString() + "|" + sel;
-      if (attachedImps[key]) return true;
+      if (attachedImps[key]) { xr.applied(cls, sel); return true; }
       const out = {};
       if (callbacks.onEnter) out.onEnter = guard(cls + " " + sel, callbacks.onEnter);
       if (callbacks.onLeave) out.onLeave = guard(cls + " " + sel, callbacks.onLeave);
-      Interceptor.attach(imp, out);
+      xr.attach(imp, out);
       attachedImps[key] = true;
       hooked++;
+      xr.applied(cls, sel);
       return true;
     } catch (e) { failed++; xr.log("warn", cls + " " + sel + " 후킹 실패: " + e); return false; }
   }
   function count(line) { stats[line] = (stats[line] || 0) + 1; dirty = true; }
   function objText(p) {
-    // 객체 인자 → 문자열 (xr.str 로 자르고 가린다)
+    // 객체 인자 → 문자열 (xr.str 로 절단, 마스킹 사용 시 치환)
     if (!p || p.isNull()) return "null";
     try { return xr.str(new ObjC.Object(p).toString()); } catch (e) { return xr.str(p); }
   }
@@ -230,6 +231,9 @@
   }
   if (SUMMARY_MS > 0) setInterval(guard("summary", sendSummary), SUMMARY_MS);
 
+  xr.require(["SecAccessControlCreateWithFlags", "SecItemAdd", "SecItemCopyMatching"]);
+  if (hasLA) xr.require(["LAContext - evaluatePolicy:localizedReason:reply:"]);
+  xr.watchClasses(["LAContext"]);
   if (hooked === 0) xr.progress("unsupported", { detail: "LocalAuthentication·Security API 미발견" });
   else xr.progress("hooked", { hooked: hooked, failed: failed });
 })();

@@ -7,7 +7,7 @@
 // @xraygun priority: 50
 // @xraygun bridges: java
 // @xraygun params: {"intercept_rate": 5, "backtrace_frames": 6}
-// @xraygun description: WebView.setWebViewClient 로 등록된 클라이언트의 shouldOverrideUrlLoading/shouldInterceptRequest 구현을 후킹해 URL(쿼리 마스킹)·반환값과 핸들러 내부 Uri/URL 검사 호출(validated) 여부 관측
+// @xraygun description: WebView.setWebViewClient 로 등록된 클라이언트의 shouldOverrideUrlLoading/shouldInterceptRequest 구현을 후킹해 URL·반환값과 핸들러 내부 Uri/URL 검사 호출(validated) 여부 관측
 // @xraygun version: 1
 //
 // MASTG-TEST-0400 (runtime use of WebViewClient URL loading handlers, MASTG-DEMO-0158 approach). The concrete client class is hooked
@@ -38,6 +38,7 @@
     return names;
   }
   function maskUrl(url) {
+    if (xr.mask === "off") return xr.trunc(String(url || ""), 160);
     return xr.maskLike(xr.trunc(String(url || "").replace(/([?&][^=&#]*=)[^&#]*/g, "$1<masked>"), 160));
   }
   function urlOf(arg) {
@@ -147,6 +148,7 @@
       if (!URLUtil || typeof URLUtil[m] === "undefined") return;
       javaHook(URLUtil, m, function () { markInspected(); });
     });
+    xr.require(["android.webkit.WebView.setWebViewClient"]);
     xr.progress("hooked", { hooked: hooked, failed: failed });
   });
 })();

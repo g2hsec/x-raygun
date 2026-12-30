@@ -216,19 +216,26 @@ def test_scan_hostname_mismatch_is_review_with_interception_hint(certs, trust_lo
         srv.stop()
 
 
-def test_scan_fails_on_legacy_acceptance_or_expiring_cert(monkeypatch):
+def test_scan_fails_on_legacy_acceptance_and_only_notes_an_expiring_cert(monkeypatch):
+    """만료가 가까운 인증서는 취약 근거가 아니다. 서버가 직접 수락한 이전 버전은 취약이고 프록시를 거친 수락은 확인필요이다."""
+    info = {"via": None}
     monkeypatch.setattr(net, "cert_info", lambda host, port, timeout=5.0: {
         "version": "TLSv1.2", "cipher": "ECDHE-RSA-AES128-GCM-SHA256", "subject": host, "issuer": "Example CA",
-        "san": [host], "not_after": "Dec  1 00:00:00 2030 GMT", "days_left": 12, "via": None})
+        "san": [host], "not_after": "Dec  1 00:00:00 2030 GMT", "days_left": 12, **info})
+    monkeypatch.setattr(net, "proxy_for", lambda host: None)
     monkeypatch.setattr(net, "probe_version", lambda host, port, ver, timeout=5.0: (net.REJECTED, "서버 거부 (TLSV1_ALERT_PROTOCOL_VERSION)"))
     res = get_check("net.tls_scan").fn(make_ctx(["api.example.com"]), {})
-    assert res.status == "fail" and res.data["bad"] == 1
+    assert res.status == "pass" and res.data["bad"] == 0, res.summary
     assert_wording(res)
-    assert any("인증서 만료 임박" in e and "→" in e for e in res.evidence)
+    assert any("인증서 만료 12일 전" in e and "→" in e for e in res.evidence)
     monkeypatch.setattr(net, "probe_version", lambda host, port, ver, timeout=5.0: (net.ACCEPTED, "협상 성공 TLSv1"))
     res = get_check("net.tls_scan").fn(make_ctx(["https://api.example.com:8443/v1"]), {})
-    assert res.status == "fail" and res.data["bad"] == 3 and "다운그레이드" in res.summary
+    assert res.status == "fail" and res.data["bad"] == 2 and "다운그레이드" in res.summary
     assert res.evidence[0].startswith("api.example.com:8443 ")
+    info["via"] = "127.0.0.1:8080"
+    res = get_check("net.tls_scan").fn(make_ctx(["api.example.com"]), {})
+    assert res.status == "review" and res.data["bad"] == 0 and res.data["relayed"] == 2 and "프록시" in res.summary, res.summary
+    assert_wording(res)
 
 
 def test_split_host_variants():

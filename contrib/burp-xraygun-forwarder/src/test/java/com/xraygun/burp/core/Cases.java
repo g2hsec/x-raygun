@@ -68,10 +68,16 @@ public final class Cases {
 
     @SuppressWarnings("unchecked")
     public static CapturedExchange exchange(Map<String, Object> c) {
+        return exchange(c, (String) ((Map<String, Object>) c.get("settings")).get("mask_mode"));
+    }
+
+    /** 같은 캡처를 다른 마스킹 수준으로 해석 (off 원문 전송 시험). */
+    @SuppressWarnings("unchecked")
+    public static CapturedExchange exchange(Map<String, Object> c, String maskMode) {
         Map<String, Object> s = (Map<String, Object>) c.get("settings");
         Map<String, Object> cap = (Map<String, Object>) c.get("capture");
         int limit = ((Number) s.get("body_limit")).intValue();
-        CapturedExchange.CaptureConfig cfg = new CapturedExchange.CaptureConfig((String) s.get("mask_mode"), limit,
+        CapturedExchange.CaptureConfig cfg = new CapturedExchange.CaptureConfig(maskMode, limit,
                 (Boolean) s.get("mask_headers"), (String) s.get("session"));
         Map<String, Object> req = (Map<String, Object>) cap.get("request");
         Map<String, Object> resp = (Map<String, Object>) cap.get("response");

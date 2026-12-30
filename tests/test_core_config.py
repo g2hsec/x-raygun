@@ -312,7 +312,8 @@ def test_hooks_and_traffic_defaults_match_the_fixed_names_contract(tmp_path):
     assert list(h.to_dict()) == HOOKS_KEYS and list(t.to_dict()) == TRAFFIC_KEYS
     assert (h.enabled, h.scripts_dir, h.mode, h.autostart, h.autobind, h.builtin, h.bridges, h.runtime) == (False, "hooks", "attach", True, True, "auto", "lazy", "default")
     assert (h.version_policy, h.wait_for_app, h.load_budget, h.restore_hours, h.reconnect_max, h.max_events, h.keep_sessions) == ("warn", True, 120, 24, 10, 5000, 20)
-    assert (t.enabled, t.proxy_tool, t.proxy_listen, t.transport, t.mask_mode, t.min_attribution) == (False, "mitmproxy", "127.0.0.1:8080", "usb", "full", 0.6)
+    assert h.resume_grace == 7    # 실기기 회귀: 10초였을 때 Android 의 앱 시작 제한(10초)과 겹쳐 spawn 한 앱이 "start timeout" 으로 강제 종료됐다
+    assert (t.enabled, t.proxy_tool, t.proxy_listen, t.transport, t.mask_mode, t.min_attribution) == (False, "mitmproxy", "127.0.0.1:8080", "usb", "off", 0.6)
     assert (t.foreground_sampler, t.auto_session, t.import_max_mb, t.bodies_max_mb, t.scan_binary, t.body_limit) == (False, True, 64, 1024, True, 262144)
     assert (t.uid_lookup, t.wireguard_apps, t.wireguard_peer) == (True, [], "10.0.0.1")
     assert (t.listen_host, t.listen_port, t.listen_is_loopback) == ("127.0.0.1", 8080, True)
@@ -417,7 +418,8 @@ def test_hooks_mapping_validation_errors_are_noun_form(tmp_path, block, expected
     ({"min_attribution": 1.5}, "traffic.min_attribution 은 0.0 이상 1.0 이하의 실수 (현재 값: 1.5)"),
     ({"min_attribution": "0.5"}, "traffic.min_attribution 은 0.0 이상 1.0 이하의 실수 (현재 값: '0.5')"),
     ({"min_attribution": True}, "traffic.min_attribution 은 0.0 이상 1.0 이하의 실수 (현재 값: True)"),
-    ({"mask_mode": "off"}, "traffic.mask_mode 는 full 또는 partial (현재 값: 'off')"),
+    ({"mask_mode": "none"}, "traffic.mask_mode 는 off, partial 또는 full (현재 값: 'none')"),
+    ({"mask_mode": True}, "traffic.mask_mode 는 off, partial 또는 full (현재 값: True)"),
     ({"pii_markers": ["abc"]}, "traffic.pii_markers 원소는 4자 이상"),
     ({"pii_markers": {"m": 1}}, "traffic.pii_markers 는 문자열 목록이어야 함"),
     ({"ca_file": ["x"]}, "traffic.ca_file 는 문자열"),
@@ -430,6 +432,16 @@ def test_traffic_mapping_validation_errors_are_noun_form(tmp_path, block, expect
         load_project(proj)
     msg = str(ei.value)
     assert expected in msg and not POLITE.search(msg) and "!" not in msg, msg
+
+
+@pytest.mark.parametrize("line,expected", [("", "off"), ("  mask_mode: off\n", "off"), ('  mask_mode: "off"\n', "off"), ("  mask_mode: Partial\n", "partial"),
+                                           ("  mask_mode: full\n", "full")])
+def test_mask_mode_defaults_to_off_and_accepts_the_unquoted_yaml_word(tmp_path, line, expected):
+    """YAML 1.1 은 따옴표 없는 off 를 false 로 읽는다: 설정 파일에 off 를 그대로 적어도 원문 저장으로 해석한다."""
+    proj = tmp_path / "xraygun.yaml"
+    proj.write_text("target:\n  platform: android\ntraffic:\n  enabled: false\n" + line, encoding="utf-8")
+    cfg = load_project(proj)
+    assert cfg.traffic.mask_mode == expected and cfg.traffic.to_dict()["mask_mode"] == expected and cfg.warnings == []
 
 
 def test_float_option_accepts_numbers_and_rejects_bool_and_range():
@@ -487,6 +499,27 @@ def test_hooks_builtin_list_is_checked_against_the_catalogue_when_present(monkey
         HooksConfig.from_dict({"builtin": ["crypto_params_android", "nope_android"]})
     assert str(ei.value) == "hooks.builtin 에 알 수 없는 내장 스크립트: nope_android → xraygun hooks list --builtin"
     assert config_mod._builtin_script_names() is None or isinstance(config_mod._builtin_script_names(), set)
+
+
+def test_extra_paths_are_resolved_relative_to_the_project_file(tmp_path, monkeypatch):
+    project = tmp_path / "work" / "xraygun.yaml"
+    project.parent.mkdir()
+    project.write_text("target:\n  platform: ios\n  package: com.example.app\n  extra:\n    entitlements: app/ent.plist\n    res_dir: res\n    sca_files: [Podfile.lock]\n",
+                       encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    extra = load_project(str(project)).target.extra
+    base = project.parent.resolve()
+    assert [Path(extra["entitlements"]), Path(extra["res_dir"]), Path(extra["sca_files"][0])] == [base / "app" / "ent.plist", base / "res", base / "Podfile.lock"]
+
+
+def test_a_jadx_sources_folder_is_read_together_with_its_resources(tmp_path):
+    project = tmp_path / "xraygun.yaml"
+    project.write_text("target:\n  platform: android\n  package: com.example.app\n  source_dir: jadx/sources\n", encoding="utf-8")
+    (tmp_path / "jadx" / "sources").mkdir(parents=True)
+    assert Path(load_project(str(project)).target.source_dir) == (tmp_path / "jadx" / "sources").resolve()
+    (tmp_path / "jadx" / "resources").mkdir()
+    (tmp_path / "jadx" / "resources" / "AndroidManifest.xml").write_text("<manifest/>", encoding="utf-8")
+    assert Path(load_project(str(project)).target.source_dir) == (tmp_path / "jadx").resolve()
 
 
 def test_service_paths_are_resolved_relative_to_the_project_file(tmp_path):
@@ -592,7 +625,7 @@ def test_init_template_documents_hooks_and_traffic_blocks_and_round_trips(tmp_pa
     assert not POLITE.search(block) and "!" not in block and "~" not in block and "→" in block
     for key, hint in (("enabled", "frida-server"), ("scripts_dir", "autorun"), ("mode", "spawn"), ("builtin", "hooks list --builtin"),
                       ("keep_sessions", "(1–1000)"), ("ingest_token", "XRAYGUN_INGEST_TOKEN"), ("transport", "adb reverse"),
-                      ("pii_markers", "마스킹")):
+                      ("pii_markers", "마커 이름"), ("mask_mode", "원문 저장")):
         line = next(l for l in block.splitlines() if l.strip().startswith(f"{key}:"))
         assert "#" in line and hint in line.split("#", 1)[1], line
     assert HooksConfig.from_dict(data["hooks"]).to_dict() == HooksConfig().to_dict()      # 템플릿 값 = 기본값
@@ -830,3 +863,78 @@ def test_ipv6_server_host_is_normalised_at_every_load_path(tmp_path):
     for empty in (None, "", " "):
         nulled = write_yaml(tmp_path / "null.yaml", {"server": {"host": empty}, "target": {"platform": "android"}})
         assert load_project(nulled).host == "127.0.0.1"                       # 빈 값·null → 기본 주소 (경고 없는 전체 인터페이스 바인드 방지)
+
+
+# ---------------------------------------------------------------------------- target.sensitive_names
+
+def test_sensitive_names_are_read_and_documented(tmp_path):
+    """난독화한 저장 키처럼 이름만으로 알 수 없는 자리를 프로젝트가 지정한다."""
+    path = write_yaml(tmp_path / "xraygun.yaml", {"target": {"name": "a", "platform": "android", "package": "com.example.app", "sensitive_names": ["k7", " usr_*_cd ", "k7", "비번"]}})
+    assert load_project(str(path)).target.extra["sensitive_names"] == ["k7", "usr_*_cd", "비번"]
+    assert "sensitive_names: []" in render_project_template("테스트")
+    single = write_yaml(tmp_path / "one.yaml", {"target": {"name": "a", "platform": "android", "package": "com.example.app", "sensitive_names": "k7"}})
+    assert load_project(str(single)).target.extra["sensitive_names"] == ["k7"]
+
+
+@pytest.mark.parametrize("value", [{"k7": 1}, True, ["*"], ["**"], [["k7"]], ["x" * 300]])
+def test_sensitive_names_that_match_everything_or_nothing_are_refused(tmp_path, value):
+    path = write_yaml(tmp_path / "xraygun.yaml", {"target": {"name": "a", "platform": "android", "package": "com.example.app", "sensitive_names": value}})
+    with pytest.raises(ValueError, match="sensitive_names"):
+        load_project(str(path))
+
+
+# ---------------------------------------------------------------------------- target.ssh
+
+def test_ssh_account_name_is_read_and_checked(tmp_path):
+    """값은 등록한 계정의 이름이고, false 는 SSH 를 쓰지 않는다는 뜻이다. 계정의 내용은 설정 파일에 적지 않는다."""
+    load = lambda value: load_project(str(write_yaml(tmp_path / "xraygun.yaml", {"target": {"platform": "ios", "package": "com.example.app", "ssh": value}}))).target.extra.get("ssh")
+    assert load("iphone") == "iphone" and load(False) is False and not load("") and not load(None)
+    assert "ssh:" in render_project_template("테스트")
+    for wrong in ({"name": "iphone", "password": "hunter2"}, ["iphone"], True):
+        with pytest.raises(ValueError, match="target.ssh") as e:
+            load(wrong)
+        assert "hunter2" not in str(e.value)
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_saving_the_ssh_account_keeps_the_rest_of_the_file(tmp_path, newline):
+    from xraygun.config import save_target_ssh
+
+    path = tmp_path / "xraygun.yaml"
+    text = newline.join(["# 머리말", "name: 시험", "target:   # 대상", "    platform: ios", "    device: null   # 기기", "    package: com.example.app", "", "server: {port: 8877}", ""])
+    path.write_bytes(text.encode("utf-8"))
+    save_target_ssh(path, "iphone")
+    saved = path.read_bytes().decode("utf-8")
+    assert [x for x in saved.split(newline) if "ssh:" not in x] == text.split(newline) and load_project(str(path)).target.extra["ssh"] == "iphone"
+    save_target_ssh(path, "second")
+    assert path.read_bytes().decode("utf-8") == saved.replace("iphone", "second")
+    save_target_ssh(path, "")
+    assert not load_project(str(path)).target.extra.get("ssh") and [p.name for p in tmp_path.iterdir()] == ["xraygun.yaml"]
+    template = tmp_path / "template.yaml"
+    template.write_text(render_project_template("시험"), encoding="utf-8")
+    save_target_ssh(template, "iphone")
+    changed = [(a, b) for a, b in zip(render_project_template("시험").splitlines(), template.read_text(encoding="utf-8").splitlines(), strict=True) if a != b]
+    assert len(changed) == 1 and "ssh:" in changed[0][1]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="파일 권한은 POSIX 에만 있음")
+def test_saving_the_ssh_account_keeps_the_file_mode(tmp_path):
+    """수집 토큰이 든 설정 파일을 본인만 읽게 해 두었으면 그대로 둔다."""
+    from xraygun.config import save_target_ssh
+
+    path = tmp_path / "xraygun.yaml"
+    path.write_text("target:\n  platform: ios\n", encoding="utf-8")
+    path.chmod(0o600)
+    save_target_ssh(path, "iphone")
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("text", ["target: {platform: ios, package: com.example.app}\n", "name: 시험\n"])
+def test_a_layout_that_cannot_be_edited_safely_is_left_alone(tmp_path, text):
+    from xraygun.config import save_target_ssh
+
+    path = tmp_path / "xraygun.yaml"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match="직접 입력"):
+        save_target_ssh(path, "iphone")
+    assert path.read_text(encoding="utf-8") == text

@@ -14,7 +14,7 @@ export const USER_AGENT_PREFIX = "xraygun-caido-forwarder";
 export const SOURCE_TOOL = "caido";
 export const DEFAULT_URL = "http://127.0.0.1:8765/api/flows";
 export const TOKEN_ENV = "XRAYGUN_INGEST_TOKEN";
-export const MASK_MODES = ["full", "partial"];
+export const MASK_MODES = ["off", "partial", "full"];
 
 export const SERVER_MAX_EVENTS = 500;                  // 서버 배치당 이벤트 상한 (xraygun.server.INGEST_MAX_EVENTS)
 export const SERVER_MAX_BODY = 8 * 1024 * 1024;        // 서버 본문 상한 (xraygun.server.INGEST_MAX_BODY)
@@ -56,7 +56,7 @@ export const ENV_NAMES = {
 };
 
 export const DEFAULTS = Object.freeze({
-  url: DEFAULT_URL, token: "", session: "auto", body_limit: 262144, mask_headers: true, mask_mode: "full",
+  url: DEFAULT_URL, token: "", session: "auto", body_limit: 262144, mask_headers: true, mask_mode: "off",
   batch_size: 20, batch_ms: 200, queue: 10000, listener: "", in_scope_only: false,
 });
 
@@ -1167,7 +1167,7 @@ const PLACEHOLDER_FULL = /^<masked:\p{Nd}+>$/u;
 const PARTIAL_JWT_FULL = /^eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.<masked:\p{Nd}+>$/u;
 const LONG_SEGMENT_RX = /^[A-Za-z0-9_-]{20,}\n?$/;
 const URL_HEADERS = new Set(["referer", "location", "content-location", "link", "refresh", "origin"]);
-// 토큰 키 자리의 공개 API 키 형식 (Google AIza…, Mapbox pk.…, Stripe pk_live_/pk_test_): 값은 마스킹, 키 이름만 derived 로 전달
+// 토큰 키 자리의 공개 API 키 형식 (Google AIza…, Mapbox pk.…, Stripe pk_live_/pk_test_): 값은 다른 토큰과 같이 다루고 키 이름만 derived 로 전달
 const PUBLIC_KEY_RX = /^(?:AIza[0-9A-Za-z_-]{35}|pk\.[A-Za-z0-9._-]{20,}|pk_(?:live|test)_[A-Za-z0-9]{10,})\n?$/;
 const URL_IN_TEXT_RX = new RegExp(String.raw`(?<![A-Za-z0-9+.-])[a-z][a-z0-9+.-]{0,30}://[^${WS}<>"'${"`"}]+`, "giu");
 const JSON_SCALAR_RX = new RegExp(
@@ -1523,6 +1523,7 @@ export function urlunsplit([scheme, netloc, path, query, fragment]) {
 }
 
 // ---------------------------------------------------------------------------- 헤더·URL·본문 마스킹
+// 수준 off(기본값): maskHeaderPairs·maskPath·maskUrl·maskText 가 원문을 그대로 반환 (URL 의 토큰 쿼리 키는 full 과 같게 수집)
 
 export function maskHeaderValue(name, value, mode) {
   const low = pyStrip(name).toLowerCase();
@@ -1613,16 +1614,16 @@ export function maskPath(path, mode, tokenParams) {
   let out = maskPathSegments(base, mode);
   if (q >= 0) out += "?" + maskQuery(text.slice(q + 1), mode, tokenParams);
   if (fragment !== null) out += "#" + maskFragment(fragment, mode, tokenParams);
-  return out;
+  return mode === "off" ? String(path || "") : out;
 }
 
-// 절대 URL 마스킹: userinfo, 경로 구간, 쿼리, 프래그먼트
+// 절대 URL 마스킹: userinfo, 경로 구간, 쿼리, 프래그먼트. 해석할 수 없는 URL 은 전체 <masked:N> (off 는 원문)
 export function maskUrl(url, mode, tokenParams) {
   let parts;
   try {
     parts = urlsplit(String(url || ""));
   } catch (e) {
-    if (e instanceof UrlValueError) return masked(pyLen(String(url || "")));
+    if (e instanceof UrlValueError) return mode === "off" ? String(url || "") : masked(pyLen(String(url || "")));
     throw e;
   }
   let [scheme, netloc, path, query, fragment] = parts;
@@ -1637,7 +1638,7 @@ export function maskUrl(url, mode, tokenParams) {
   path = maskPathSegments(path, mode);
   query = maskQuery(query, mode, tokenParams);
   fragment = maskFragment(fragment, mode, tokenParams);
-  return urlunsplit([scheme, netloc, path, query, fragment]);
+  return mode === "off" ? String(url || "") : urlunsplit([scheme, netloc, path, query, fragment]);
 }
 
 // 헤더 값 안의 URL 마스킹: 절대 URL(scheme://…)마다 maskUrl, URL 헤더(Referer·Location 등)의 상대 참조는 maskPath
@@ -1654,11 +1655,11 @@ function maskHeaderUrls(name, value, mode, tokenParams) {
 }
 
 // [이름, 값] 목록 (순서·중복 유지). 자격증명 헤더는 maskHeaderValue, 그 밖의 헤더는 값 안의 JWT 와 URL 을 가린다.
-// enabled=false 면 원문 사본 (XRAYGUN_MASK_HEADERS=false, 서버 수집 단계에서 마스킹)
+// off 이거나 enabled=false(XRAYGUN_MASK_HEADERS=false)면 원문 사본 (저장 수준은 서버의 traffic.mask_mode)
 export function maskHeaderPairs(headers, mode, enabled = true, tokenParams = null) {
   const params = tokenParams !== null ? tokenParams : [];
   return headers.map(([name, value]) => {
-    if (!enabled) return [name, value];
+    if (!enabled || mode === "off") return [name, value];
     if (headerNeedsMask(name)) return [name, maskHeaderValue(name, value, mode)];
     return [name, maskHeaderUrls(name, maskJwtsInText(value, mode), mode, params)];
   });
@@ -1670,9 +1671,9 @@ function looksLikeForm(text, contentType) {
   return sample.includes("=") && !sample.includes("{") && !sample.includes("<") && !sample.includes(" ") && !sample.includes("\n");
 }
 
-// 본문 텍스트: JWT → 자격증명 키의 JSON·폼·multipart·XML 값 순서로 가린다 (개인정보 패턴·마커는 서버 몫)
+// 본문 텍스트: JWT → 자격증명 키의 JSON·폼·multipart·XML 값 순서로 가린다 (off 는 원문, 개인정보 패턴·마커는 서버 몫)
 export function maskText(text, mode, contentType = "") {
-  if (!text) return text;
+  if (!text || mode === "off") return text;
   text = maskJwtsInText(text, mode);
   const lowCt = String(contentType).toLowerCase();
   if (text.includes("{") || text.includes("[")) {
@@ -1779,7 +1780,7 @@ export function bodyDescriptor(snap, limit, mode, where, jwtOut) {
 
 // ---------------------------------------------------------------------------- 이벤트 (xraygun.flow/1)
 
-// 스냅숏 → xraygun.flow/1 이벤트 (애드온 build_event 와 같은 필드·순서: 파생 정보 추출 후 마스킹)
+// 스냅숏 → xraygun.flow/1 이벤트 (애드온 build_event 와 같은 필드·순서: 파생 정보 추출 후 마스킹, off 는 원문 유지와 같은 derived 블록)
 //   settings: {mask_mode, body_limit, mask_headers, session}, source: {tool, version}
 export function buildEvent(snap, settings, source) {
   const cfg = snap.cfg || {};
@@ -2017,8 +2018,9 @@ function defaultPort(scheme) {
   return scheme === "http" ? 80 : scheme === "https" ? 443 : null;
 }
 
+// IPv6 주소만 괄호로 감쌈. 형식이 어긋난 Host 값("호스트:99999", "계정@호스트:포트" 등)은 원문 그대로 (감싸면 서버가 해석하지 못하는 URL)
 function hostport(scheme, host, port) {
-  const shown = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  const shown = isIPv6(host) ? `[${host}]` : host;
   return defaultPort(scheme) === port ? shown : `${shown}:${port}`;
 }
 
@@ -2215,7 +2217,7 @@ export function parseSettings(get) {
   raw = read("mask_mode");
   if (raw !== null) {
     const value = pyStrip(raw).toLowerCase();
-    if (!MASK_MODES.includes(value)) fail("mask_mode", raw, "full 또는 partial 필요");
+    if (!MASK_MODES.includes(value)) fail("mask_mode", raw, "off, partial 또는 full 필요");
     else settings.mask_mode = value;
   }
   for (const key of ["body_limit", "batch_size", "batch_ms", "queue"]) {

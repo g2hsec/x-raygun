@@ -3,7 +3,8 @@
 - 정적 (언제나): JUnit 골든 이벤트(src/test/resources/golden/expected/*.json)가 xraygun 수집 계약을 통과
   (parsers.envelope_error · normalize_event · server.parse_ingest_body · masking.derive_and_mask), 같은 캡처를 proxy_addon.build_event 에
   넣은 결과와 일치 (프로젝트 venv 는 Brotli 해제 대신 평문, XRAYGUN_MITM_PYTHON 인터프리터는 mitmproxy 의 brotli 로 실제 해제), 사례별
-  비밀값 미노출, Java 상수·규칙 집합과 애드온 상수 일치, 표현 규칙 (README·Java 한국어 문자열·사례 설명).
+  비밀값 미노출 (골든 사례의 마스킹 수준은 full·partial), 기본 수준 off 는 원문 전송에 derived 블록 동일, Java 상수·규칙 집합과 애드온 상수
+  일치, 표현 규칙 (README·Java 한국어 문자열·사례 설명).
 - Gradle·Java 가 있을 때: 원본 트리를 더럽히지 않는 빌드 디렉터리(-Pxraygun.buildDir)로 gradle test jar 실행 (--offline 우선, 의존성
   해석 실패만 건너뜀). 실행 동안 실제 xraygun 수집 서버(create_app + 실제 FlowService, uvicorn 127.0.0.1:8927–8929, Bearer 토큰)를 띄워
   LiveSinkTest 가 골든 사례 전부를 JDK HttpClient 로 보내고, 서버 저장소에서 플로우·태그·마스킹을 확인한다. jar 구성(Main-Class,
@@ -73,7 +74,7 @@ JAVA_STRING = re.compile(r'"(?:[^"\\\n]|\\.)*"')
 
 # 같은 캡처 → proxy_addon.build_event 입력 스냅숏. 프로젝트 venv 에서 exec 하고, XRAYGUN_MITM_PYTHON 인터프리터에서도 그대로 실행한다.
 PARITY_SCRIPT = r'''
-import base64, json, re, sys
+import base64, ipaddress, json, re, sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -147,7 +148,11 @@ def default_port(scheme):
 
 
 def unparse(scheme, host, port, path):
-    h = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    try:
+        ipaddress.IPv6Address(host)
+        h = f"[{host}]"
+    except ValueError:
+        h = host                                                               # IPv6 주소가 아닌 Host 값은 원문 그대로
     return f"{scheme}://{h if default_port(scheme) == port else f'{h}:{port}'}{path}"
 
 
@@ -349,6 +354,27 @@ def test_golden_events_equal_proxy_addon_build_event_for_the_same_capture():
         assert ns["python_event"](c) == golden(c["name"]), c["name"]
 
 
+def with_mode(c: dict, mode: str) -> dict:
+    return {**c, "settings": {**c["settings"], "mask_mode": mode}}
+
+
+def test_off_mode_events_keep_raw_values_and_the_golden_derived_block():
+    """수준 off 의 기준값(애드온 build_event): 원문 헤더·경로·본문, derived 블록·본문 크기·해시는 골든(full·partial)과 동일, 서버 분석 태그는 서버
+    저장 수준과 무관. Java 출력과의 동일성은 test_java_off_mode_events_equal_the_addon_for_every_case (Gradle 필요)."""
+    ns = parity_namespace()
+    for c in CASES:
+        evt, kept = ns["python_event"](with_mode(c, "off")), golden(c["name"])
+        assert "<masked:" not in json.dumps(evt) and evt["derived"] == {**kept["derived"], "mask_mode": "off"}, c["name"]
+        for side in ("request", "response"):
+            assert evt[side]["headers"] == [list(h) for h in c["capture"][side]["headers"]], c["name"]
+            assert {k: v for k, v in evt[side]["body"].items() if k != "text"} == {k: v for k, v in kept[side]["body"].items() if k != "text"}, c["name"]
+        assert evt["request"]["path"] == ns["origin_form"](c["capture"]["request"]["path"]), c["name"]
+        stored, judged = (masking.derive_and_mask(parsers.normalize_event(evt), mode=mode) for mode in ("off", "full"))
+        assert stored.tags == judged.tags and set(masking.derive_and_mask(parsers.normalize_event(kept)).tags) <= set(stored.tags), c["name"]
+        if c["name"] != "gzip_truncated":                              # 비밀값이 본문 상한(64바이트) 밖에 있는 사례
+            assert all(secret in json.dumps(evt, ensure_ascii=False) for secret in c["secrets"]), c["name"]
+
+
 def test_parity_holds_with_real_brotli_decoding_in_the_mitmproxy_interpreter():
     """XRAYGUN_MITM_PYTHON(mitmproxy 설치 인터프리터)에서는 애드온이 brotli 를 직접 해제: 평문 대체 없이도 Java 출력과 같다."""
     python = os.environ.get("XRAYGUN_MITM_PYTHON")
@@ -431,8 +457,12 @@ def test_java_settings_names_defaults_and_limits_match_the_addon_options():
         assert values == [lo, hi], name
     defaults = pa.ForwarderSettings()
     assert re.search(r'DEFAULT_URL = "([^"]+)"', src).group(1) == pa.DEFAULT_URL
-    assert f'new ForwarderSettings(DEFAULT_URL, "", "auto", {defaults.body_limit}, true, Masking.FULL, {defaults.batch_size}, ' \
+    assert defaults.mask_mode == "off" and defaults.mask_headers is True
+    assert f'new ForwarderSettings(DEFAULT_URL, "", "auto", {defaults.body_limit}, true, Masking.OFF, {defaults.batch_size}, ' \
            f'{defaults.batch_ms}, {defaults.queue}, false, true)' in src
+    names = dict(re.findall(r'String (OFF|PARTIAL|FULL) = "([a-z]+)";', java_source("Masking.java")))
+    modes = re.search(r"MODES = List\.of\(([A-Z, ]+)\);", java_source("Masking.java")).group(1).split(", ")
+    assert tuple(names[m] for m in modes) == pa._MASK_MODES
 
 
 def test_java_masking_rule_sets_match_the_addon():
@@ -504,8 +534,8 @@ def test_case_descriptions_follow_the_writing_rules():
 
 
 def test_docs_state_the_golden_case_count_of_the_tree():
-    """P13 verify-r1 check 11: README·docs/SPEC.md·확장 README 의 '골든 사례 N건' 이 cases.json 의 사례 수와 같다 (17건 표기 잔존 재발 방지)."""
-    for path in (ROOT / "README.md", ROOT / "docs" / "SPEC.md", PROJECT / "README.md"):
+    """P13 verify-r1 check 11: docs/SPEC.md·확장 README 의 '골든 사례 N건' 이 cases.json 의 사례 수와 같다 (17건 표기 잔존 재발 방지)."""
+    for path in (ROOT / "docs" / "SPEC.md", PROJECT / "README.md"):
         counts = set(re.findall(r"골든 사례 (\d+)건", path.read_text(encoding="utf-8")))
         assert counts == {str(len(CASES))}, (path.name, counts)
     assert len(list((GOLDEN / "expected").glob("*.json"))) == len(CASES)
@@ -540,7 +570,7 @@ class Collector:
         if self.port is None:
             pytest.skip("수집 서버 포트 8927–8929 사용 중 → 실서버 전송 시험 생략")
         target = Target(platform="android", package="com.example.demoapp", device="demo", evidence_dir=str(tmp / "evidence"))
-        config = TrafficConfig(enabled=True, ingest_token=SINK_TOKEN, first_party_hosts=["*.example.test"])
+        config = TrafficConfig(enabled=True, ingest_token=SINK_TOKEN, first_party_hosts=["*.example.test"], mask_mode="full")
         self.svc = FlowService(target, config, evidence_dir=str(tmp / "evidence"), project_dir=str(tmp))
         engine = Engine(load_checklist(str(FIXTURE)), target, run_on_start=False, device_poll=0, watch_inputs=False, traffic=self.svc)
         self.server = make_uvicorn_server(create_app(engine), "127.0.0.1", self.port)
@@ -783,6 +813,14 @@ def _b64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 
 
+def test_java_off_mode_events_equal_the_addon_for_every_case(built):
+    """수준 off: 같은 캡처에 대한 Java 이벤트가 애드온 이벤트(원문 값 + full 과 같은 derived 블록)와 같다."""
+    ns = parity_namespace()
+    got = parity_harness(built, [{"fn": "event", "args": [c, "off"]} for c in CASES])
+    for c, evt in zip(CASES, got):
+        assert evt == ns["python_event"](with_mode(c, "off")), c["name"]
+
+
 @NEEDS_DATA_PYTHON
 def test_java_charset_decoders_match_python_codecs_exhaustively(built):
     """R-02·R-08: PyCodecs(Java) 의 이식 코덱 전부가 bytes.decode(이름, "replace") 와 같다 (한국어 코덱은 모든 2바이트 쌍, UTF 계열은 오류 경계)."""
@@ -843,3 +881,5 @@ def test_java_unported_charset_bodies_are_masked_whole_unless_plain_ascii(built)
     assert texts[0] == f"<masked:{len(gbk)}>" and texts[2] == f"<masked:{len(cases[2][0])}>" and texts[3].startswith("<masked:")
     assert texts[1] == '{"password":"<masked:13>","n":1}'
     assert not any(s in json.dumps(got, ensure_ascii=False) for s in ("hunter2", "pw-sjis", "pw-2022"))
+    raw = parity_harness(built, [{"fn": "descriptor", "args": [_b64(data), [["Content-Type", ct]], 4096, "off"]} for data, ct in cases])
+    assert [g["value"]["text"] for g in raw] == [texts[0], cases[1][0].decode("ascii"), texts[2], texts[3]]      # off 에서도 해석 불가 본문은 자리표시자

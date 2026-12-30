@@ -9,12 +9,12 @@
 // @xraygun bridges: java
 // @xraygun timeout: 120
 // @xraygun params: {"targets": ["android.accounts.AccountManager.getPassword", "android.accounts.AccountManager.getAuthToken", "android.accounts.AccountManager.peekAuthToken", "java.security.KeyStore.getKey", "java.security.KeyStore.getCertificate", "java.security.KeyStore.getEntry", "javax.crypto.Cipher.doFinal", "android.database.sqlite.SQLiteDatabase.rawQuery", "android.database.sqlite.SQLiteDatabase.query", "android.database.sqlite.SQLiteDatabase.execSQL", "android.database.sqlite.SQLiteDatabase.insert", "androidx.security.crypto.EncryptedSharedPreferences.getString", "androidx.security.crypto.EncryptedSharedPreferences$Editor.putString", "android.security.keystore.KeyGenParameterSpec$Builder.setUserAuthenticationRequired"], "rate": 20}
-// @xraygun description: 후킹 탐지 프로브: MASTG 민감 API 목록을 후킹해 콜백 수신 시 인자·반환 길이와 해시만 기록, API 별 1회 finding(fail) 송신 (세션 종료 반응은 서비스 신호로 판정)
+// @xraygun description: 후킹 탐지 프로브: MASTG 민감 API 목록을 후킹해 콜백 수신 시 인자·반환의 길이·해시 기록 (마스킹 미사용 시 원문 포함), API 별 1회 finding(fail) 송신 (세션 종료 반응은 서비스 신호로 판정)
 // @xraygun version: 1
 //
 // MASTG-TEST-0341 (runtime use of hook detection techniques, MASTG-DEMO-0106/0107). Loaded last and only on operator action or
-// hook.probe auto_load: an app with hook detection may terminate the whole session, which hook.probe reads as a pass. Argument and
-// return values are never sent, only their lengths and a sha256 prefix.
+// hook.probe auto_load: an app with hook detection may terminate the whole session, which hook.probe reads as a pass. The event
+// carries argument and return lengths and a sha256 prefix, plus the values themselves when mask_mode is off.
 (function () {
   const P = xr.params || {};
   const RATE = Number(P.rate || 20);
@@ -30,6 +30,15 @@
     try { if (typeof v.size === "function") return Number(v.size()); } catch (e) { /* not a collection */ }
     return -1;
   }
+  function textOf(v) {
+    // mask off 에서만: 문자열은 그대로, 바이트 배열은 16진, 그 밖은 문자열 표현
+    try {
+      if (v === null || v === undefined || typeof v !== "object" || typeof v.length !== "number") return xr.trunc(xr.str(v), 120);
+      const out = [];
+      for (let i = 0; i < Math.min(v.length, 48); i++) out.push(typeof v[i] === "number" ? ("0" + (v[i] & 0xff).toString(16)).slice(-2) : xr.str(v[i]) + " ");
+      return xr.trunc(out.join(""), 120);
+    } catch (e) { return "?"; }
+  }
   function hashOf(v) {
     try {
       if (v === null || v === undefined) return null;
@@ -44,8 +53,9 @@
   }
   function callback(api, args, ret) {
     if (!xr.ratelimit("probe", RATE)) return;
-    xr.evidence(api, [], { tags: ["probe-callback"], test: "MASTG-TEST-0341", items: ["RESILIENCE-10"],
-      extra: { arg_lens: Array.prototype.map.call(args, lenOf), ret_len: lenOf(ret), ret_sha256: hashOf(ret) } });
+    const info = { arg_lens: Array.prototype.map.call(args, lenOf), ret_len: lenOf(ret), ret_sha256: hashOf(ret) };
+    if (xr.mask === "off") { info.arg_text = Array.prototype.map.call(args, textOf); info.ret_text = textOf(ret); }
+    xr.evidence(api, [], { tags: ["probe-callback"], test: "MASTG-TEST-0341", items: ["RESILIENCE-10"], extra: info });
     if (xr.once("finding:" + api)) {
       xr.finding("fail", "민감 API " + api + " 후킹 성공, 콜백 데이터 수신 → 런타임 무결성 검증 부재",
         { test: "MASTG-TEST-0341", api: api, items: ["RESILIENCE-10"] });

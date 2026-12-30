@@ -1,11 +1,12 @@
-"""스크립트→도구 메시지 규약 xraygun.hook/1 (DESIGN §4.7): 메시지 해석·검증(kind 별 필수·선택 필드와 길이 상한), 저장 전 마스킹,
+"""스크립트→도구 메시지 규약 xraygun.hook/1 (DESIGN §4.7): 메시지 해석·검증(kind 별 필수·선택 필드와 길이 상한), 저장 전 정리(제어 문자 표기·절단·선택 마스킹),
 스크립트별 링 버퍼(중복 병합·폐기 카운트·스레드 잠금), 세션 증적 기록(jsonl 미러·로그·파일·크래시·session.json), 세션 복원,
 시각 차이 계산, 라우팅(판정 메시지 → 엔진 trigger_checks, 항목별 2초 디바운스).
 
-마스킹은 이 모듈이 최종 책임을 진다: 프로젝트의 SENSITIVE_PATTERNS(checks/adb.py) + 이메일·UUID/IDFA·ANDROID_ID·카드번호·비밀 키=값
+값 표시는 traffic.mask_mode 가 정한다. off(기본)는 원문을 그대로 저장·표시하고 제어 문자 표기와 절단만 한다. full(partial 도 같은 처리)은
+이 모듈이 마스킹의 최종 책임을 진다: 프로젝트의 SENSITIVE_PATTERNS(checks/adb.py) + 이메일·UUID/IDFA·ANDROID_ID·카드번호·비밀 키=값
 패턴을 `<masked:N>` (N = 가려진 길이) 으로 바꾸고, traffic.pii_markers 값은 패턴 마스킹 전에 `<marker:k>` 로 바꾼다. 이미 있는
 `<masked:N>`·`<marker:k>` 자리표시자는 다시 가리지 않으므로 마스킹은 멱등이다 (복원 재생·스크립트 측 1차 마스킹과 같은 결과).
-원문은 버퍼·jsonl·WS·UI 에 도달하지 않는다. 수집 상한(스크립트별 초당 건수, jsonl·파일 증적 용량)도 이 모듈이 정의한다.
+full 에서 원문은 버퍼·jsonl·WS·UI 에 도달하지 않는다. 수집 상한(스크립트별 초당 건수, jsonl·파일 증적 용량)도 이 모듈이 정의한다.
 """
 from __future__ import annotations
 
@@ -27,9 +28,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable
 from urllib.parse import unquote, unquote_plus
 
-from ..checks.adb import SENSITIVE_PATTERNS
+from ..checks.adb import AFTER_TOKEN_START, SENSITIVE_PATTERNS, mask_json_lists
 from ..models import TEXT_CONTROL_CHARS_RX, escape_controls, single_line
-from .bridges import LOAD_BRIDGE_TYPE
+from .bridges import HOOKS_RELEASED_TYPE, HOOKS_STARTED_TYPE, LOAD_BRIDGE_TYPE
 
 SCHEMA = "xraygun.hook/1"
 SESSION_SCHEMA = "xraygun.hooks/1"
@@ -47,6 +48,7 @@ UNSAFE_FILE_EXTENSIONS = (".html", ".htm", ".js", ".mjs", ".svg", ".xml", ".xhtm
 SKEW_WARN_MS = 2000
 HOOK_SESSIONS_KEEP = 20
 INIT_POST_TYPE = "xraygun:init"
+DROPPED_TYPE = "xraygun:dropped"          # 스크립트 → 호스트: {"type": ..., "dropped": 뒤이은 메시지가 없어 알리지 못한 폐기 수} (프리루드가 보냄)
 
 # 길이·개수 상한 (§4.7 kinds 표)
 API_LEN, ARGS_MAX, ARG_LEN, RET_LEN = 160, 32, 512, 512
@@ -66,6 +68,7 @@ COUNT_LINE_EVERY = 100
 CRASH_FILE_MAX = 1024 * 1024
 MARKER_MIN_LEN = 4
 MODULE_LEN = 200
+CALLERS_MAX = 5                           # 병합 이벤트에 남기는 다른 호출부 수 (extra.callers)
 JSONL_MAX_BYTES = 64 * 1024 * 1024        # <script>.jsonl·<script>.log 파일 1개 상한 (넘으면 파일 기록만 중단, 버퍼 축적은 계속)
 FILES_MAX_BYTES = 256 * 1024 * 1024       # 세션당 file 종류 증적 저장 합계 상한
 HOOK_EVENT_RATE = 500                     # 스크립트별 초당 수집 상한 (evidence·log·file·legacy·console), 순간 허용량은 2배
@@ -90,13 +93,14 @@ EXTRA_PATTERNS: list[dict[str, str]] = [
     {"regex": _SECRET_KEY_START + r"(?i:" + SECRET_KEY_WORDS + r")[\"']?\s*[:=]\s*[\"']?(?:(?i:bearer|basic|token)\s+)?[^\s\"',;&]+",
      "desc": "비밀 키=값"},
 ]
+_SECRET_KEY_NAME_RX = re.compile(_SECRET_KEY_START + r"(?i:" + SECRET_KEY_WORDS + r")$")      # JSON 배열 값의 키 이름
 # 패턴별 선행 조건 문자: 문자열에 없으면 그 패턴은 건너뛴다 (긴 본문에서 불필요한 정규식 실행 방지)
 _PATTERN_NEEDLES: dict[str, str] = {"이메일": "@", "JWT": "eyJ", "Bearer 토큰": "Bearer"}
 # `eyJ…` 토큰 꼬리의 `[A-Za-z0-9_-]{n,}` 구간: 구분자 '.' 이 클래스 밖이라 탐욕 일치 뒤의 되돌림은 결과를 바꾸지 못한다. 적대적 입력
 # (`eyJ` 가 수만 번 반복된 긴 문자열)이 시작 위치마다 남은 구간을 다시 훑지 않도록 소유 한정자(3.11+)를 쓰고, 없으면 길이 상한으로 묶는다
 _JWT_SEG_MAX = 8192
-# 토큰은 영숫자 run 의 시작에서만 찾는다: run 안의 모든 `eyJ` 위치에서 남은 구간을 다시 훑지 않는다 (`eyJ` 가 수만 번 이어진 입력도 선형)
-_JWT_START = r"(?<![A-Za-z0-9_-])eyJ"
+# 토큰은 영숫자 run 의 시작(퍼센트·JSON 이스케이프 바로 뒤 포함)에서만 찾는다: run 안의 모든 `eyJ` 위치에서 남은 구간을 다시 훑지 않는다 (`eyJ` 가 수만 번 이어진 입력도 선형)
+_JWT_START = "eyJ" + AFTER_TOKEN_START
 
 
 def _run(min_len: int, chars: str = "A-Za-z0-9_-") -> str:
@@ -152,7 +156,7 @@ def _iso(ts: float | None = None) -> str:
 
 @dataclass
 class HookEvent:
-    """후킹 메시지 1건 (수집기가 정규화·마스킹한 형태). kind 별로 쓰이는 필드만 채워진다."""
+    """후킹 메시지 1건 (수집기가 정규화한 형태, 마스킹은 mask_mode 에 따름). kind 별로 쓰이는 필드만 채워진다."""
 
     seq: int
     ts: float                       # 기기 epoch ms (스크립트 Date.now())
@@ -243,6 +247,7 @@ class BufferSnapshot:
     script_states: dict[str, str]
     dropped: int
     evicted: int = 0                # 링 버퍼 밖으로 밀려난 건수 (jsonl 에는 보존, D6)
+    host_dropped: int = 0           # dropped 중 호스트 수집 상한(RateGate)이 버린 메시지 수 (로그 제외): 어떤 관측이었는지 알 수 없다
 
 
 # ---------------------------------------------------------------------------- 마스킹
@@ -422,7 +427,7 @@ def _b64url_json(segment: str) -> dict[str, Any] | None:
     try:
         raw = base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
         value = json.loads(raw.decode("utf-8"))
-    except (binascii.Error, ValueError, UnicodeDecodeError):
+    except (binascii.Error, ValueError, UnicodeDecodeError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
 
@@ -454,8 +459,9 @@ def _mask_jwts(s: str) -> str:
     return _JWS_RX.sub(jws, _JWE_RX.sub(jwe, s))
 
 
-def mask_text(text: Any, markers: Any = None) -> str:
-    """문자열 1개 마스킹: 제어 문자 표기 → 마커 치환 → JWT 전체 → 패턴 구간 `<masked:N>`. 비문자열은 str() 후 처리.
+def mask_text(text: Any, markers: Any = None, mode: str = "full") -> str:
+    """문자열 1개 마스킹: 제어 문자 표기 → 마커 치환 → JWT 전체 → 패턴 구간 `<masked:N>`. 비문자열은 str() 후 처리. mode 가 "off" 이면
+    제어 문자 표기만 하고 원문을 유지한다 (그 밖의 값은 full 과 같은 처리).
 
     멱등: mask_text(mask_text(x)) == mask_text(x). 이미 있는 `<masked:N>`·`<marker:k>` 는 패턴 일치 구간 안에 있어도 그대로 남고
     (N 유지), 그 밖의 구간만 새로 가린다. 순수 ObjC 메서드 식별자(-[Class sel:])는 패턴을 적용하지 않는다. 제어 문자(C0·DEL·C1, 줄바꿈·탭
@@ -465,6 +471,8 @@ def mask_text(text: Any, markers: Any = None) -> str:
         return ""
     s = text if isinstance(text, str) else str(text)
     s = escape_controls(s, TEXT_UNSAFE_RX)
+    if mode == "off":
+        return s
     s = _replace_markers(s, markers)
     if _OBJC_METHOD_RX.match(s):
         return s
@@ -472,6 +480,7 @@ def mask_text(text: Any, markers: Any = None) -> str:
     if "name=" in s:
         for rx in (_XML_PREF_TEXT_RX, _XML_PREF_ATTR_RX):
             s = rx.sub(lambda m: m.group("key") + _mask_segments(m.group("value")), s)
+    s = mask_json_lists(s, _SECRET_KEY_NAME_RX.search, _mask_segments)
     spans: list[tuple[int, int]] = []
     for rx, desc in MASK_PATTERNS:
         needle = _PATTERN_NEEDLES.get(desc)
@@ -496,8 +505,11 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
-def _mask_number(value: int | float, markers: Any) -> Any:
-    """숫자 스칼라: 문자열 형태가 마스킹 패턴(16자리 카드번호 등)이나 정수형 010 휴대폰 번호와 일치하면 마스킹 문자열, 아니면 그대로."""
+def _mask_number(value: int | float, markers: Any, mode: str = "full") -> Any:
+    """숫자 스칼라: 문자열 형태가 마스킹 패턴(16자리 카드번호 등)이나 정수형 010 휴대폰 번호와 일치하면 마스킹 문자열, 아니면 그대로
+    (mode "off" 는 항상 그대로)."""
+    if mode == "off":
+        return value
     text = str(value)
     masked = mask_text(text, markers)
     if masked != text:
@@ -507,19 +519,20 @@ def _mask_number(value: int | float, markers: Any) -> Any:
     return value
 
 
-def _mask_value(value: Any, markers: Any, depth: int, limit: int = ARG_LEN) -> Any:
+def _mask_value(value: Any, markers: Any, depth: int, limit: int = ARG_LEN, mode: str = "full") -> Any:
     if isinstance(value, str):
-        return _clip(mask_text(value, markers), limit)
+        return _clip(mask_text(value, markers, mode), limit)
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
-        return _mask_number(value, markers)
+        return _mask_number(value, markers, mode)
     if depth <= 0:
-        return _clip(mask_text(json.dumps(value, ensure_ascii=False, default=str), markers), limit)
+        return _clip(mask_text(json.dumps(value, ensure_ascii=False, default=str), markers, mode), limit)
     if isinstance(value, dict):
-        return {_clip(mask_text(str(k), markers), 80): _mask_value(v, markers, depth - 1, limit) for k, v in list(value.items())[:64]}
+        return {_clip(mask_text(str(k), markers, mode), 80): _mask_value(v, markers, depth - 1, limit, mode)
+                for k, v in list(value.items())[:64]}
     if isinstance(value, list):
-        return [_mask_value(v, markers, depth - 1, limit) for v in value[:64]]
+        return [_mask_value(v, markers, depth - 1, limit, mode) for v in value[:64]]
     return value
 
 
@@ -537,38 +550,47 @@ def _mask_secret_pairs(args: list[str]) -> list[str]:
     return out
 
 
-def mask_event(event: HookEvent, markers: Any = None) -> HookEvent:
-    """이벤트의 모든 문자열 필드를 마스킹·절단한다 (저장 직전, 루프 스레드; 복원 재생에도 같은 결과를 내도록 멱등).
+def _frames(raw: Iterable[Any], limit: int) -> list[str]:
+    """백트레이스 줄 정리: 코드 위치라 마스킹하지 않고 제어 문자 표기·절단만 한다."""
+    return [_clip(escape_controls(str(b), TEXT_UNSAFE_RX), BACKTRACE_LEN) for b in list(raw)[:limit]]
 
-    대상: args, ret, api, summary, msg, module, mime, name, extra(키·문자열·숫자, 깊이 3), note, evidence. backtrace 는 코드 위치라
-    절단만 한다. legacy 이벤트(스키마 없는 send)의 인자는 1 KiB, 그 밖은 512자 상한.
+
+def mask_event(event: HookEvent, markers: Any = None, mode: str = "full") -> HookEvent:
+    """이벤트의 모든 문자열 필드를 마스킹·절단한다 (저장 직전, 루프 스레드; 복원 재생에도 같은 결과를 내도록 멱등). mode "off" 는
+    원문을 유지하고 제어 문자 표기·절단만 한다.
+
+    대상: args, ret, api, summary, msg, module, mime, name, extra(키·문자열·숫자, 깊이 3), note, evidence. backtrace 와 extra.callers 는
+    코드 위치라 절단만 한다. legacy 이벤트(스키마 없는 send)의 인자는 1 KiB, 그 밖은 512자 상한.
     """
     ev = event
     arg_limit = LEGACY_LEN if _is_legacy(ev) else ARG_LEN
-    args = [mask_text(a, markers) for a in ev.args[:ARGS_MAX]]
-    if ev.kind == "evidence" and "plaintext-sensitive" in ev.tags:
+    args = [mask_text(a, markers, mode) for a in ev.args[:ARGS_MAX]]
+    if mode != "off" and ev.kind == "evidence" and "plaintext-sensitive" in ev.tags:
         args = _mask_secret_pairs(args)
     ev.args = [_clip(a, arg_limit) for a in args]
     if ev.ret is not None:
-        ev.ret = _clip(mask_text(ev.ret, markers), RET_LEN)
+        ev.ret = _clip(mask_text(ev.ret, markers, mode), RET_LEN)
     if ev.api is not None:
-        ev.api = _clip(mask_text(ev.api, markers), API_LEN)
+        ev.api = _clip(mask_text(ev.api, markers, mode), API_LEN)
     if ev.summary is not None:
-        ev.summary = _clip(mask_text(ev.summary, markers), SUMMARY_LEN)
+        ev.summary = _clip(mask_text(ev.summary, markers, mode), SUMMARY_LEN)
     if ev.msg is not None:
-        ev.msg = _clip(mask_text(ev.msg, markers), MSG_LEN)
+        ev.msg = _clip(mask_text(ev.msg, markers, mode), MSG_LEN)
     if ev.module is not None:
-        ev.module = _clip(mask_text(ev.module, markers), MODULE_LEN)
+        ev.module = _clip(mask_text(ev.module, markers, mode), MODULE_LEN)
     if ev.mime is not None:
-        ev.mime = _clip(mask_text(ev.mime, markers), MIME_LEN)
+        ev.mime = _clip(mask_text(ev.mime, markers, mode), MIME_LEN)
     if ev.name is not None:
-        ev.name = _clip(mask_text(ev.name, markers), 80)
-    ev.backtrace = [_clip(escape_controls(str(b), TEXT_UNSAFE_RX), BACKTRACE_LEN) for b in ev.backtrace[:BACKTRACE_MAX]]
-    ev.extra = _mask_value(ev.extra, markers, EXTRA_DEPTH, RET_LEN) if ev.extra else {}
+        ev.name = _clip(mask_text(ev.name, markers, mode), 80)
+    ev.backtrace = _frames(ev.backtrace, BACKTRACE_MAX)
+    callers = ev.extra.pop("callers", None) if ev.extra else None
+    ev.extra = _mask_value(ev.extra, markers, EXTRA_DEPTH, RET_LEN, mode) if ev.extra else {}
+    if isinstance(callers, list):
+        ev.extra["callers"] = _frames(callers, CALLERS_MAX)
     if "note" in ev.extra and isinstance(ev.extra["note"], str):
         ev.extra["note"] = _clip(ev.extra["note"], NOTE_LEN)
     if "evidence" in ev.extra and isinstance(ev.extra["evidence"], list):
-        ev.extra["evidence"] = [_clip(mask_text(str(x), markers), ARG_LEN) for x in ev.extra["evidence"][:EVIDENCE_LIST_MAX]]
+        ev.extra["evidence"] = [_clip(mask_text(str(x), markers, mode), ARG_LEN) for x in ev.extra["evidence"][:EVIDENCE_LIST_MAX]]
     return ev
 
 
@@ -576,7 +598,7 @@ def mask_event(event: HookEvent, markers: Any = None) -> HookEvent:
 
 @dataclass
 class ParsedMessage:
-    """parse_message 결과. kind: hello|evidence|finding|verdict|log|file|progress|legacy|invalid|bridge|rpc|ignored|error."""
+    """parse_message 결과. kind: hello|evidence|finding|verdict|log|file|progress|legacy|invalid|bridge|released|dropped|rpc|ignored|error."""
 
     kind: str
     event: HookEvent | None = None
@@ -633,13 +655,19 @@ def _invalid(error: str, kind: str = "invalid") -> ParsedMessage:
     return ParsedMessage(kind="invalid", error=f"{error} (kind={kind})")
 
 
+def payload_dropped(payload: Any) -> int:
+    """메시지 본문이 알리는 스크립트 측 폐기 수 (없거나 양의 정수가 아니면 0)."""
+    n = payload.get("dropped") if isinstance(payload, dict) else None
+    return n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 0
+
+
 def parse_message(script: str, message: dict[str, Any], data: bytes | None = None, *, now_ms: float | None = None,
                   line_offset: int = 0) -> ParsedMessage:
     """frida 메시지 → ParsedMessage. 저장 가능한 이벤트는 event(seq 미배정, 마스킹 전) 에 담긴다.
 
     - type=error (스크립트 미처리 예외) → kind error, event(log, level=error, msg=description, extra.line=사용자 줄 번호)
     - type=log → kind log 이벤트 (console.* 는 보통 로그 핸들러로 오지만 메시지로 와도 처리)
-    - type=send: payload.type == frida:load-bridge → kind bridge; frida:rpc 목록 → ignored; schema 없는 payload → legacy evidence
+    - type=send: payload.type == frida:load-bridge → kind bridge; xraygun:hooks-started → hooking; xraygun:hooks-released → released; xraygun:dropped → dropped; frida:rpc 목록 → ignored; schema 없는 payload → legacy evidence
       (api=send, args=[json ≤ 1 KiB], tags=[raw]); schema 불일치·kind 미지정·필드 오류·상한 초과 → invalid(error 사유)
     """
     ts_now = float(now_ms if now_ms is not None else time.time() * 1000)
@@ -671,6 +699,12 @@ def parse_message(script: str, message: dict[str, Any], data: bytes | None = Non
         return ParsedMessage(kind="ignored")
     if isinstance(payload, dict) and payload.get("type") == LOAD_BRIDGE_TYPE:
         return ParsedMessage(kind="bridge", bridge=str(payload.get("name") or ""), payload=payload)
+    if isinstance(payload, dict) and payload.get("type") == HOOKS_STARTED_TYPE:
+        return ParsedMessage(kind="hooking")
+    if isinstance(payload, dict) and payload.get("type") == HOOKS_RELEASED_TYPE:
+        return ParsedMessage(kind="released", payload=payload)
+    if isinstance(payload, dict) and payload.get("type") == DROPPED_TYPE:
+        return ParsedMessage(kind="dropped", payload=payload)
     if not isinstance(payload, dict) or "schema" not in payload:
         raw = json.dumps(payload, ensure_ascii=False, default=str) if not isinstance(payload, str) else payload
         ev = HookEvent(seq=0, ts=ts_now, script=script, kind="evidence", api="send", args=[raw[:LEGACY_LEN]], tags=["raw"])
@@ -690,8 +724,10 @@ def parse_message(script: str, message: dict[str, Any], data: bytes | None = Non
                                  or len(json.dumps(extra_in, ensure_ascii=False, default=str)) > EXTRA_BYTES):
         return _invalid("extra 형식 오류 (객체 깊이 3 이하, 4 KiB 이하)", str(kind))
     ev.extra = dict(extra_in) if isinstance(extra_in, dict) else {}
-    if isinstance(payload.get("dropped"), int) and payload["dropped"] > 0:
-        ev.extra["dropped"] = int(payload["dropped"])
+    for name in ("callers", "dropped"):           # 호스트가 쓰는 이름: 다른 호출부는 마스킹하지 않고 폐기 수는 그대로 더하므로 스크립트가 extra 에 넣은 값은 받지 않는다
+        ev.extra.pop(name, None)
+    if payload_dropped(payload):
+        ev.extra["dropped"] = payload_dropped(payload)
     if kind == "hello":
         for key in ("fridaVersion", "runtime", "pid", "arch", "platform", "deviceNow"):
             if key not in payload:
@@ -726,6 +762,9 @@ def parse_message(script: str, message: dict[str, Any], data: bytes | None = Non
         if err:
             return _invalid(err, kind)
         ev.backtrace = bt or []
+        frame = payload.get("app_frame")            # 네이티브 스택에서 앱 모듈의 첫 프레임 번호 (호스트는 모듈 경로를 모른다)
+        if isinstance(frame, int) and not isinstance(frame, bool) and 0 <= frame < len(ev.backtrace):
+            ev.extra["app_frame"] = frame
     if kind == "evidence":
         api, err = _str_field(payload, "api", API_LEN, required=True)
         if err:
@@ -862,6 +901,25 @@ def dedupe_key(event: HookEvent) -> tuple[str, str]:
     return (event.api or "", hashlib.sha1(json.dumps(event.args, ensure_ascii=False).encode("utf-8", "surrogatepass")).hexdigest())
 
 
+# 플랫폼·런타임·WebView 의 Java 프레임 (프리루드 xr.platformFrame 과 같은 목록)
+_PLATFORM_FRAME_RX = re.compile(r"(?:android|androidx|com\.android|java|javax|jdk|kotlin|kotlinx|dalvik|libcore|sun|org\.chromium)\.|[^(]*\(chromium-")
+_FRAME_ADDRESS_RX = re.compile(r"^0x[0-9a-fA-F]+\s+")
+
+
+def event_caller(event: HookEvent, package: str = "") -> str | None:
+    """백트레이스에서 호출한 쪽의 프레임: Java 스택은 플랫폼 것이 아닌 첫 프레임(앱 자신의 패키지는 com.android. 아래여도 앱), 네이티브
+    스택은 스크립트가 알린 앱 모듈의 첫 프레임(실행마다 바뀌는 주소는 뺀다). 알 수 없으면 None."""
+    java = [f for f in (str(b).strip() for b in event.backtrace) if f.startswith("at ")]
+    for frame in java:
+        name = frame[3:].lstrip()
+        if (package and name.startswith(package + ".")) or not _PLATFORM_FRAME_RX.match(name):
+            return frame
+    index = event.extra.get("app_frame")
+    if java or not isinstance(index, int) or not 0 <= index < len(event.backtrace):
+        return None
+    return _FRAME_ADDRESS_RX.sub("", str(event.backtrace[index]).strip()) or None
+
+
 def _copy_extra(value: Any, depth: int = EXTRA_DEPTH + 1) -> Any:
     """extra 사전의 구조 사본 (dict/list 만 복제, 스칼라 공유). copy.deepcopy 보다 수 배 빠르다 (D8)."""
     if depth <= 0:
@@ -886,8 +944,9 @@ class ScriptBuffer:
     복사하지 않는다 (D8). 사본 원소는 읽기 전용으로 다룬다 (플러그인은 이벤트를 바꾸지 않는다).
     """
 
-    def __init__(self, name: str, max_events: int, counter: SeqCounter, lock: threading.Lock | None = None) -> None:
+    def __init__(self, name: str, max_events: int, counter: SeqCounter, lock: threading.Lock | None = None, package: str = "") -> None:
         self.name = name
+        self.package = package           # 대상 앱 패키지 (event_caller)
         self.max_events = max(1, int(max_events))
         self.counter = counter
         self.lock = lock or threading.Lock()
@@ -897,6 +956,7 @@ class ScriptBuffer:
         self.errors = 0
         self.last_seq = 0
         self.dropped = 0                 # 수집 상한·스크립트 측 폐기로 실제로 잃은 건수
+        self.host_dropped = 0            # 그중 호스트 수집 상한이 버린 메시지 수 (로그 제외)
         self.evicted = 0                 # 링 버퍼 밖으로 밀려난 건수 (jsonl 에는 남아 있다)
         self.first_evidence_ts: float | None = None
         self.version = 0                 # add/clear 마다 증가 (스냅샷 사본 재사용 판단)
@@ -907,7 +967,8 @@ class ScriptBuffer:
 
         복원 이벤트에 라이브 관측이 병합되면 restored 표시를 지우고 extra.restored_count 에 복원분 count 를 남긴다: 이 세션에서 다시
         관측된 API 를 '복원' 으로만 보이지 않게 한다 (D11). 라이브 관측이 병합되면 항목 힌트(items)는 그 관측의 값으로 바뀐다: 같은
-        API·인자의 힌트는 현재 스크립트의 라우팅이 정하므로, 이전 스크립트 버전이 기록한 복원 이벤트의 힌트가 새 항목 라우팅을 가리지 않는다."""
+        API·인자의 힌트는 현재 스크립트의 라우팅이 정하므로, 이전 스크립트 버전이 기록한 복원 이벤트의 힌트가 새 항목 라우팅을 가리지 않는다.
+        백트레이스는 첫 이벤트의 것만 남으므로 다른 호출부는 extra.callers 에 모은다 (_note_callers)."""
         with self.lock:
             self.version += 1
             if event.kind == "evidence":
@@ -927,10 +988,9 @@ class ScriptBuffer:
                             existing.tags.append(tag)
                     if not event.restored and list(event.items) != list(existing.items):
                         existing.items = list(event.items)          # 항목 힌트는 현재 스크립트의 라우팅 (복원된 옛 힌트 대체)
+                    self._note_callers(existing, event)
                     self.counts["evidence"] += added
-                    if event.extra.get("dropped"):
-                        self.dropped += int(event.extra["dropped"])
-                        self.counts["dropped"] += int(event.extra["dropped"])
+                    self._add_dropped(event)
                     return existing, True
             if event.seq <= 0:
                 event.seq = self.counter.next()
@@ -957,11 +1017,35 @@ class ScriptBuffer:
                 self.counts["restored"] += 1
             if event.kind == "log" and event.level == "error":
                 self.errors += 1
-            if event.extra.get("dropped"):
-                self.dropped += int(event.extra["dropped"])
-                self.counts["dropped"] += int(event.extra["dropped"])
+            self._add_dropped(event)
             self.last_seq = max(self.last_seq, event.seq)
             return event, False
+
+    def _add_dropped(self, event: HookEvent) -> None:
+        """(lock 아래) 이벤트에 실려 온 폐기 수. 검증하지 않던 이전 버전의 파일에서 온 값일 수 있으므로 셀 수 없는 값은 0 이다."""
+        n = payload_dropped(event.extra)
+        self.dropped += n
+        self.counts["dropped"] += n
+
+    def _note_callers(self, existing: HookEvent, event: HookEvent) -> None:
+        """(lock 아래) 병합되는 이벤트의 호출부가 저장된 이벤트의 것과 다르면 extra.callers 에 더한다 (서로 다른 것 CALLERS_MAX 개까지). 프레임워크가
+        먼저 부른 API 를 앱이 같은 인자로 부르면 건수만 늘어, 앱의 호출부가 어디에도 남지 않는다. 목록이 SDK 의 호출부로 찼으면 앱 패키지의
+        것이 마지막 SDK 자리를 대신한다."""
+        def of_app(frame: str) -> bool:
+            return bool(self.package) and frame.startswith(f"at {self.package}.")
+
+        known = list(existing.extra.get("callers") or [])
+        own = event_caller(existing, self.package)
+        for frame in [event_caller(event, self.package), *(event.extra.get("callers") or [])]:
+            if not frame or frame == own or frame in known:
+                continue
+            others = [i for i, k in enumerate(known) if not of_app(k)]
+            if len(known) < CALLERS_MAX:
+                known.append(frame)
+            elif of_app(frame) and others:
+                known[others[-1]] = frame
+        if known:
+            existing.extra["callers"] = known
 
     def touch(self) -> None:
         """저장 이벤트를 add() 밖에서 바꿨을 때(file 증적 경로 기록 등) 스냅샷 사본을 무효화한다."""
@@ -1013,6 +1097,7 @@ class ScriptBuffer:
             self.counts = {k: 0 for k in COUNT_KEYS}
             self.errors = 0
             self.dropped = 0
+            self.host_dropped = 0
             self.evicted = 0
             self.first_evidence_ts = None
 
@@ -1024,8 +1109,9 @@ class BufferSet:
     만든 사본)에서 한다 (dictionary changed size during iteration 방지).
     """
 
-    def __init__(self, max_events: int) -> None:
+    def __init__(self, max_events: int, package: str = "") -> None:
         self.max_events = int(max_events)
+        self.package = str(package or "")
         self.counter = SeqCounter()
         self.lock = threading.Lock()
         self.buffers: dict[str, ScriptBuffer] = {}
@@ -1038,7 +1124,7 @@ class BufferSet:
         with self.lock:
             buf = self.buffers.get(name)
             if buf is None:
-                buf = ScriptBuffer(name, self.max_events, self.counter)
+                buf = ScriptBuffer(name, self.max_events, self.counter, package=self.package)
                 self.buffers[name] = buf
             return buf
 
@@ -1114,15 +1200,20 @@ class BufferSet:
         out.sort(key=lambda e: e.seq)
         return out
 
-    def note_dropped(self, script: str, n: int = 1) -> None:
-        """수집 상한(초당 건수)으로 버린 메시지 수를 해당 스크립트의 폐기 수에 더한다."""
+    def note_dropped(self, script: str, n: int = 1, *, host: int = 0) -> None:
+        """이벤트에 실려 오지 않은 폐기 수를 해당 스크립트에 더한다. host 는 n 중 호스트 수집 상한(초당 건수)이 버린 메시지 수."""
         buf = self.buffer(script)
         with buf.lock:
             buf.dropped += int(n)
+            buf.host_dropped += int(host)
             buf.counts["dropped"] = buf.counts.get("dropped", 0) + int(n)
 
     def dropped(self, scripts: Iterable[str] | None = None) -> int:
         return sum(b.dropped for b in self._selected(list(scripts) if scripts is not None else None))
+
+    def host_dropped(self, scripts: Iterable[str] | None = None) -> int:
+        """dropped 중 호스트 수집 상한이 버린 메시지 수. 스크립트의 빈도 제한과 달리 찾던 관측이 섞였는지 알 수 없다."""
+        return sum(b.host_dropped for b in self._selected(list(scripts) if scripts is not None else None))
 
     def evicted(self, scripts: Iterable[str] | None = None) -> int:
         """링 버퍼 밖으로 밀려난 건수 (jsonl 에는 보존). 폐기(dropped)와 구분한다 (D6)."""
@@ -1238,7 +1329,7 @@ def to_posix_rel(evidence_dir: str | os.PathLike[str] | None, path: str | os.Pat
 class SessionWriter:
     """세션 증적 디렉터리 `evidence_dir/hooks/<session_id>/` 기록기 (evidence_dir 가 없으면 아무것도 쓰지 않는다).
 
-    <script>.jsonl (마스킹된 이벤트 1줄씩, 중복 병합은 100회마다 evidence_count 줄, 이월한 파일은 evidence_path 줄), <script>.log,
+    <script>.jsonl (mask_event 를 거친 이벤트 1줄씩, 중복 병합과 이벤트에 실리지 않은 폐기 수는 evidence_count 줄, 이월한 파일은 evidence_path 줄), <script>.log,
     <script>/<seq:06d>_<name>, crash_<ts>.txt (≤ 1 MiB), session.json (schema xraygun.hooks/1). jsonl 은 1초 또는 200줄마다 flush 한다.
     """
 
@@ -1254,6 +1345,8 @@ class SessionWriter:
         self._count_marks: dict[int, int] = {}
         self._count_dirty: dict[int, HookEvent] = {}      # 마지막 evidence_count 기록 뒤 count 가 바뀐 병합 이벤트 (seq → 이벤트, D5)
         self._count_written: dict[int, int] = {}          # seq → 마지막으로 기록한 count
+        self._drops: dict[str, tuple[int, int]] = {}      # 스크립트 → 누적 (폐기 수, 그중 호스트 상한)
+        self._drops_dirty: set[str] = set()               # 누적 폐기 수를 아직 기록하지 않은 스크립트
         self.files: list[str] = []
         self.lock = threading.Lock()
         self._io_lock = threading.Lock()          # 파일 쓰기 직렬화 (루프의 주기 flush 와 다른 스레드의 강제 flush)
@@ -1340,26 +1433,41 @@ class SessionWriter:
     def append(self, event: HookEvent) -> None:
         if self.root is None:
             return
-        self._queue_line(event, event.to_dict())
+        self._queue_line(event.script, event.to_dict())
         self.flush()
 
-    def _queue_line(self, event: HookEvent, data: dict[str, Any]) -> None:
+    def _queue_line(self, script: str, data: dict[str, Any]) -> None:
         line = json.dumps(data, ensure_ascii=False, default=str)
         with self.lock:
-            self._pending.setdefault(event.script, []).append(line)
+            self._pending.setdefault(script, []).append(line)
             self._pending_lines += 1
 
     def path_line(self, event: HookEvent) -> None:
         """이미 기록한 file 이벤트의 경로가 바뀌었음을 `{"kind": "evidence_path", "ref": seq, "path": p}` 줄로 남긴다 (파일 증적 이월)."""
         if self.root is None:
             return
-        self._queue_line(event, {"kind": "evidence_path", "ref": event.seq, "path": event.path})
+        self._queue_line(event.script, {"kind": "evidence_path", "ref": event.seq, "path": event.path})
         self.flush()
 
     def _queue_count_line(self, event: HookEvent) -> None:
         self._count_written[event.seq] = event.count
         self._count_dirty.pop(event.seq, None)
-        self._queue_line(event, {"kind": "evidence_count", "ref": event.seq, "count": event.count, "last_ts": event.last_ts})
+        callers = {"callers": event.extra["callers"]} if event.extra.get("callers") else {}
+        self._queue_line(event.script, {"kind": "evidence_count", "ref": event.seq, "count": event.count, "last_ts": event.last_ts, **callers,
+                                        **self._drop_fields(event.script)})
+
+    def _drop_fields(self, script: str) -> dict[str, int]:
+        """evidence_count 줄에 싣는 스크립트의 누적 폐기 수 (0 은 생략)."""
+        self._drops_dirty.discard(script)
+        dropped, host = self._drops.get(script, (0, 0))
+        return {k: n for k, n in (("dropped", dropped), ("host_dropped", host)) if n > 0}
+
+    def drop_update(self, script: str, dropped: int, host_dropped: int = 0) -> None:
+        """스크립트의 누적 폐기 수를 받아 둔다. 병합 이벤트에 실려 오거나 호스트가 버린 폐기는 이벤트 줄에 남지 않으므로 누적값을 evidence_count
+        줄에 싣고, 그런 줄이 없으면 flush_counts() 가 `{"kind": "evidence_count", "ref": 0, "count": 0, "dropped": n}` 줄을 남긴다."""
+        if self.root is not None and self._drops.get(script, (0, 0)) != (dropped, host_dropped):
+            self._drops[script] = (int(dropped), int(host_dropped))
+            self._drops_dirty.add(script)
 
     def count_line(self, event: HookEvent) -> None:
         """count 를 바로 기록하는 evidence_count 줄 (병합 가져오기처럼 count 가 한 번에 늘어난 경우)."""
@@ -1383,13 +1491,15 @@ class SessionWriter:
         self.flush()
 
     def flush_counts(self) -> None:
-        """마지막 기록 뒤 count 가 바뀐 병합 이벤트마다 evidence_count 줄 1개 (주기 호출·close)."""
-        if self.root is None or not self._count_dirty:
+        """마지막 기록 뒤 count 가 바뀐 병합 이벤트마다, 누적 폐기 수만 바뀐 스크립트마다 evidence_count 줄 1개 (주기 호출·close)."""
+        if self.root is None or not (self._count_dirty or self._drops_dirty):
             return
         dirty, self._count_dirty = self._count_dirty, {}
         for seq, event in dirty.items():
             if self._count_written.get(seq) != event.count:
                 self._queue_count_line(event)
+        for script in sorted(self._drops_dirty):
+            self._queue_line(script, {"kind": "evidence_count", "ref": 0, "count": 0, **self._drop_fields(script)})
         self.flush(force=True)
 
     def log_line(self, script: str, level: str, text: str, ts: float | None = None) -> None:
@@ -1403,7 +1513,7 @@ class SessionWriter:
             if not self._room(filename, len(line.encode("utf-8", "backslashreplace"))):
                 return
             try:
-                with open(self.root / filename, "a", encoding="utf-8", errors="backslashreplace") as f:
+                with open(self.root / filename, "a", encoding="utf-8", errors="backslashreplace", newline="\n") as f:
                     f.write(line)
             except OSError:
                 return
@@ -1433,13 +1543,13 @@ class SessionWriter:
                 try:
                     # backslashreplace: 마스킹이 서로게이트를 표기로 바꾸므로 정상 경로에서는 쓰이지 않지만, 부호화 불가 문자 1개가
                     # 같은 flush 의 다른 스크립트 줄까지 버리게 두지 않는다 (SEC-G2)
-                    with open(self.root / filename, "a", encoding="utf-8", errors="backslashreplace") as f:
+                    with open(self.root / filename, "a", encoding="utf-8", errors="backslashreplace", newline="\n") as f:
                         f.write("\n".join(kept) + "\n")
                 except (OSError, ValueError):
                     continue
 
-    def save_file(self, event: HookEvent, data: bytes, *, max_bytes: int, markers: Any = None) -> str | None:
-        """file 종류 저장 → evidence_dir 기준 POSIX 상대 경로. 상한 초과(파일 1개 max_bytes, 세션 합계 files_max_bytes)·기록 실패는 None."""
+    def save_file(self, event: HookEvent, data: bytes, *, max_bytes: int, markers: Any = None, mode: str = "full") -> str | None:
+        """file 종류 저장 → evidence_dir 기준 POSIX 상대 경로. 텍스트 파일은 mask_text(mode) 를 거친다. 상한 초과(파일 1개 max_bytes, 세션 합계 files_max_bytes)·기록 실패는 None."""
         if self.root is None or data is None:
             return None
         if len(data) > max_bytes:
@@ -1456,7 +1566,7 @@ class SessionWriter:
             path = directory / f"{event.seq:06d}_{name}"
             if event.mime and TEXT_MIME_RX.match(event.mime):
                 text = data.decode("utf-8", errors="replace")
-                path.write_text(mask_text(text, markers), encoding="utf-8")
+                path.write_bytes(mask_text(text, markers, mode).encode("utf-8"))   # 앱이 만든 줄바꿈 유지 (Windows 의 \n 변환 없음)
             else:
                 path.write_bytes(data)
         except OSError:
@@ -1506,14 +1616,16 @@ class SessionWriter:
         self.files.extend(moved.values())
         return moved
 
-    def save_crash(self, summary: str | None, report: str | None, ts: float | None = None, *, markers: Any = None) -> str | None:
-        """crash_<ts>.txt: 요약과 frida 크래시 보고(레지스터·백트레이스·메모리 덤프)를 다른 증적과 같은 규칙으로 마스킹해 저장한다 (SEC-G9)."""
+    def save_crash(self, summary: str | None, report: str | None, ts: float | None = None, *, markers: Any = None,
+                   mode: str = "full") -> str | None:
+        """crash_<ts>.txt: 요약과 frida 크래시 보고(레지스터·백트레이스·메모리 덤프)를 다른 증적과 같은 규칙(mask_text, mode)으로 저장한다
+        (SEC-G9)."""
         if self.root is None:
             return None
         stamp = datetime.fromtimestamp(ts if ts is not None else time.time()).strftime("%Y%m%d-%H%M%S")
         path = self.root / f"crash_{stamp}.txt"
-        head = mask_text(summary or "-", markers)
-        text = mask_text((report or "")[:CRASH_FILE_MAX], markers)
+        head = mask_text(summary or "-", markers, mode)
+        text = mask_text((report or "")[:CRASH_FILE_MAX], markers, mode)
         body = (f"summary: {head}\n\n" + text).encode("utf-8", "backslashreplace")[:CRASH_FILE_MAX]
         try:
             path.write_bytes(body)
@@ -1680,12 +1792,12 @@ _NOTE_LINE_NEEDLE = '"evidence_'                  # 앞선 이벤트를 고치�
 
 
 def replay_session(session_dir: str | os.PathLike[str], buffers: BufferSet, *, new_session: str | None = None,
-                   markers: Any = None, scripts: Iterable[str] | None = None) -> dict[str, Any]:
+                   markers: Any = None, scripts: Iterable[str] | None = None, mode: str = "full") -> dict[str, Any]:
     """`<session>/<script>.jsonl` 을 버퍼에 재생 (restored=True, seq 는 복원 최대값 위로 이어짐, 중복표 재구성).
 
-    파일은 줄 단위로 흘려 읽고 스크립트별로 seq 가 큰 max_events 줄만 seq 순으로 해석·마스킹·추가한다 (앞선 이벤트는 링
+    파일은 줄 단위로 흘려 읽고 스크립트별로 seq 가 큰 max_events 줄만 seq 순으로 해석·정리(mask_event, mode)·추가한다 (앞선 이벤트는 링
     버퍼에서 어차피 밀려난다. 가져오기 도중의 실시간 이벤트처럼 줄 순서와 seq 순서가 다를 수 있다): 64 MiB 파일도 전체 파싱·메모리 적재 없이 복원된다 (D7). evidence_count·evidence_path 줄은 파일 전체에서 모아 해당 원 seq 의
-    count·경로로 반영한다. 반환 {"events": n, "max_seq": m, "scripts": [...], "files": [...], "per_script": {스크립트: 새 이벤트 수},
+    count·다른 호출부·경로로 반영한다. 폐기 수는 재생한 이벤트에 실린 합과 evidence_count 줄의 누적값 중 큰 값이다 (누적값이 없는 이전 파일은 합 그대로). 반환 {"events": n, "max_seq": m, "scripts": [...], "files": [...], "per_script": {스크립트: 새 이벤트 수},
     "merged_seqs": [...]} (merged_seqs 는 기존 버퍼 이벤트에 병합되어 count 만 늘어난 이벤트의 seq).
     """
     directory = Path(session_dir)
@@ -1705,6 +1817,8 @@ def replay_session(session_dir: str | os.PathLike[str], buffers: BufferSet, *, n
         seq = 0
         counts: dict[int, tuple[int, Any]] = {}
         paths: dict[int, str] = {}
+        callers: dict[int, list[Any]] = {}
+        total_dropped = total_host = on_events = 0        # 기록된 누적 폐기 수(그중 호스트 상한), 재생한 이벤트에 실린 합
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
                 for number, line in enumerate(f):
@@ -1718,6 +1832,10 @@ def replay_session(session_dir: str | os.PathLike[str], buffers: BufferSet, *, n
                                 ref, n = int(raw.get("ref") or 0), int(raw.get("count") or 0)
                             except (TypeError, ValueError):
                                 continue
+                            total_dropped = max(total_dropped, payload_dropped(raw))
+                            total_host = max(total_host, payload_dropped({"dropped": raw.get("host_dropped")}))
+                            if isinstance(raw.get("callers"), list):
+                                callers[ref] = raw["callers"]
                             prev = counts.get(ref)
                             if prev is None or n >= prev[0]:
                                 counts[ref] = (n, raw.get("last_ts") or (prev[1] if prev else None))
@@ -1750,10 +1868,13 @@ def replay_session(session_dir: str | os.PathLike[str], buffers: BufferSet, *, n
                 ev.count = max(int(ev.count or 1), int(recorded[0]))
                 if recorded[1]:
                     ev.last_ts = recorded[1]
+            if original_seq in callers:
+                ev.extra["callers"] = callers[original_seq]
+            on_events += payload_dropped(ev.extra)
             ev.path = paths.get(original_seq, ev.path)
             ev.seq = 0                       # 버퍼 전역 seq 로 다시 번호를 매긴다 → 참조는 새 세션 기준 (원 참조는 원 세션 jsonl 로 조회)
             ev.session = None                # 새 세션 id (부착 전이면 부착 시 기록)
-            mask_event(ev, markers)
+            mask_event(ev, markers, mode)
             stored, merged = buffers.add(ev, session=new_session)
             if merged:
                 if stored.seq not in merged_seqs:
@@ -1765,6 +1886,9 @@ def replay_session(session_dir: str | os.PathLike[str], buffers: BufferSet, *, n
             max_seq = max(max_seq, stored.seq)
             if stored.kind == "file" and stored.path:
                 files.append(stored.path)
+        missing = max(total_dropped - on_events, total_host)
+        if missing > 0:
+            buffers.note_dropped(script, missing, host=total_host)
     return {"events": count, "max_seq": max_seq, "scripts": names, "files": files, "per_script": per_script, "merged_seqs": merged_seqs}
 
 
@@ -1893,4 +2017,4 @@ __all__ = ["SCHEMA", "SESSION_SCHEMA", "KINDS", "STATUSES", "LOG_LEVELS", "PROGR
            "list_sessions", "session_started", "session_age_hours", "evidence_session_id", "has_file_evidence", "file_evidence_sessions",
            "referenced_sessions", "prune_sessions", "replay_session", "compute_skew_ms", "Router", "SECRET_KEY_WORDS",
            "JSONL_MAX_BYTES", "FILES_MAX_BYTES", "HOOK_EVENT_RATE", "APP_EVENT_KINDS", "SESSION_ID_RX", "unique_session_id", "is_session_id",
-           "session_dir", "RateGate", "TEXT_UNSAFE_RX", "TS_FUTURE_SLACK_MS", "copy_event", "iter_jsonl_events"]
+           "session_dir", "RateGate", "DROPPED_TYPE", "CALLERS_MAX", "event_caller", "payload_dropped", "TEXT_UNSAFE_RX", "TS_FUTURE_SLACK_MS", "copy_event", "iter_jsonl_events"]

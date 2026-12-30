@@ -15,8 +15,8 @@
 // The private file-origin setters are also what KVC setValue:forKey: reaches, so both forms are covered. loadFileURL read-access scopes
 // that cover the data container root, Documents, Library, Caches or tmp are tagged broad-read-access. A load whose URL matches a URL
 // (or one of its query values) received through a deep-link handler within deeplink_window_ms is tagged deeplink-derived. UIWebView
-// allows universal access from file URLs by default, so its file:// loads are tagged universal-relaxed. URLs keep scheme, host and path
-// (masked) and only the query parameter names. Nothing is altered.
+// allows universal access from file URLs by default, so its file:// loads are tagged universal-relaxed. URLs are reported as they
+// are; unless mask_mode is off they keep scheme, host and path (masked) and only the query parameter names. Nothing is altered.
 (function () {
   const P = xr.params || {};
   const RATE = Number(P.rate || 10);
@@ -55,10 +55,11 @@
     try {
       const imp = method.implementation;
       const key = imp.toString() + "|" + sel;
-      if (attachedImps[key]) return true;
-      Interceptor.attach(imp, listener(cls + " " + sel, callbacks));
+      if (attachedImps[key]) { xr.applied(cls, sel); return true; }
+      xr.attach(imp, listener(cls + " " + sel, callbacks));
       attachedImps[key] = true;
       hooked++;
+      xr.applied(cls, sel);
       return true;
     } catch (e) { failed++; xr.log("warn", cls + " " + sel + " 후킹 실패: " + e); return false; }
   }
@@ -76,9 +77,10 @@
   }
   function maskUrl(url) {
     const s = String(url || "");
+    if (xr.mask === "off") return xr.trunc(s, 160);
     const q = s.indexOf("?");
     const base = (q >= 0 ? s.slice(0, q) : s).split("#")[0];
-    // 경로의 24자 이상 토큰형 구간(재설정·인증 링크의 토큰)은 길이만 남긴다
+    // 마스킹 사용 시 경로의 24자 이상 토큰형 구간(재설정·인증 링크의 토큰)은 길이만 남긴다
     const path = base.replace(/[A-Za-z0-9_~.%-]{24,}/g, function (seg) { return /^[a-z0-9.-]+$/.test(seg) && seg.indexOf(".") > 0 ? seg : "<masked:" + seg.length + ">"; });
     let shown = xr.maskLike(xr.trunc(path, 160));
     if (q >= 0) {
@@ -172,7 +174,7 @@
         try { imp = ownImp(cls, sel); } catch (e) { imp = null; }
         if (imp === null || handlerImps[imp.toString()]) return;
         handlerImps[imp.toString()] = true;
-        try { Interceptor.attach(imp, listener(cls + " " + sel, { onEnter: function (args) { DL_HANDLERS[sel](args); } })); hooked++; } catch (e) { failed++; }
+        try { xr.attach(imp, listener(cls + " " + sel, { onEnter: function (args) { DL_HANDLERS[sel](args); } })); hooked++; } catch (e) { failed++; }
       });
     });
   }
@@ -239,6 +241,8 @@
     onEnter: function (args) { loadEvent("-[UIWebView loadData:MIMEType:textEncodingName:baseURL:]", null, urlString(args[5]), this.context, true); }
   });
 
+  if (ObjC.classes.WKWebView) xr.require(["WKWebView - loadRequest:", "WKWebView - loadFileURL:allowingReadAccessToURL:"]);
+  xr.watchClasses(["WKWebView"]);
   if (xr.stage === "early") { try { scanDeeplinkHandlers(); } catch (e) { xr.log("warn", "딥링크 처리기 검사 실패: " + e); } }
   else setTimeout(guard("scan", scanDeeplinkHandlers), 300);
   RESCAN.forEach(function (sec) { setTimeout(guard("rescan", function () { const before = hooked; scanDeeplinkHandlers(); if (hooked !== before) report(); }), sec * 1000); });

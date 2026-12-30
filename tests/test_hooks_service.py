@@ -14,6 +14,7 @@ if str(ROOT) not in sys.path:
 import asyncio
 import json
 import re
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -22,7 +23,7 @@ from xraygun.config import HooksConfig
 from xraygun.hooks import protocol as P
 from xraygun.hooks import scripts as SCRIPTS
 from xraygun.hooks import service as SVC
-from xraygun.hooks.bridges import BRIDGE_LOADED_TYPE, LOAD_BRIDGE_TYPE
+from xraygun.hooks.bridges import BRIDGE_LOADED_TYPE, LOAD_BRIDGE_TYPE, RELEASE_HOOKS_TYPE
 from xraygun.hooks.driver import FridaUnavailable
 from xraygun.hooks.service import HookCommandError, HookService, HookState, diagnose
 from xraygun.models import CheckItem, CheckSpec, Target
@@ -33,7 +34,7 @@ EMOJI = re.compile("[\U0001F300-\U0001FAFF☀-➿⭐⭕‼⁉™ℹ↔-↪⌚-�
 POLITE = re.compile(r"[가-힣](합니다|습니다|입니다|세요|십시오)")
 STATUS_KEYS = {"enabled", "state", "state_ko", "mode", "detail", "reachable", "device_reachable", "waiting_since", "app_installed", "device", "frida", "pid",
                "process", "session_id", "attached_at", "uptime_s", "reconnects", "skew_ms", "restored_from", "restored_events", "detached",
-               "scripts", "bypass_active", "probe_active", "counts", "signals", "diagnostic", "evidence_dir", "message"}
+               "scripts", "bypass_active", "probe_active", "counts", "signals", "diagnostic", "evidence_dir", "message", "terminations"}
 
 
 def run(coro):
@@ -83,7 +84,7 @@ class Harness:
     """서비스 + 가짜 드라이버/브리지 + 가상 시간."""
 
     def __init__(self, tmp_path: Path, steps=(), *, cfg: dict | None = None, items: dict | None = None, target: dict | None = None,
-                 driver: dict | None = None, markers=None, evidence: bool = True, states: dict | None = None) -> None:
+                 driver: dict | None = None, markers=None, evidence: bool = True, states: dict | None = None, mask_mode: str = "off") -> None:
         self.tmp = tmp_path
         self.vt = VirtualTime()
         self.drv = FakeFridaDriver(list(steps), schedule=self.vt.schedule, sleep=self.vt.sleep, **(driver or {}))
@@ -94,7 +95,8 @@ class Harness:
         for key, value in (cfg or {}).items():
             setattr(self.cfg, key, value)
         self.svc = HookService(self.target, self.cfg, driver=self.drv, evidence_dir=str(tmp_path / "evidence") if evidence else None,
-                               project_dir=tmp_path, clock=self.vt.clock, sleep=self.vt.sleep, schedule=self.vt.schedule, markers=markers)
+                               project_dir=tmp_path, clock=self.vt.clock, sleep=self.vt.sleep, schedule=self.vt.schedule, markers=markers,
+                               mask_mode=mask_mode)
         state_path = tmp_path / "state.json"
         if states is not None:                       # 세션 정리는 엔진이 저장한 상태 파일에서 참조 세션을 읽는다
             state_path.write_text(json.dumps({"items": {iid: st.to_dict() for iid, st in states.items()}}), encoding="utf-8")
@@ -168,7 +170,7 @@ def test_attach_happy_path_status_events_and_evidence(tmp_path):
     items = {"STORAGE-01": item_with_hook("STORAGE-01", ["my_custom"])}
 
     async def main() -> None:
-        h = await Harness(tmp_path, steps, items=items).start(1.0)
+        h = await Harness(tmp_path, steps, items=items, mask_mode="full").start(1.0)
         st = h.svc.status()
         assert set(st) == STATUS_KEYS and st["state"] == "attached" and st["state_ko"] == "부착됨" and st["pid"] == DEFAULT_PID
         assert st["device"]["id"] == "R3CN30ABCD" and st["device"]["os"] == "Android 14" and st["device"]["api_level"] == 34
@@ -391,6 +393,96 @@ def test_spawn_mode_termination_falls_back_to_attach_wait_without_respawn(tmp_pa
     run(main())
 
 
+def test_app_frozen_in_the_background_is_attached_once_it_answers(tmp_path):
+    """화면이 꺼져 Android 가 앱을 동결하면 첫 부착은 시간 초과, 다음 부착은 무응답으로 끝난다. 앱이 깨어나면 조작 없이 다시 부착한다."""
+    async def main() -> None:
+        frozen = ("attach", frida_exc("ProcessNotRespondingError", "unexpectedly timed out trying to sync up with agent"))
+        steps = [("attach", frida_exc("TimedOutError", "timeout was reached")), frozen, frozen, ("attach", "ok")]
+        h = await Harness(tmp_path, steps, cfg={"reconnect_delay": 1}).start(1.0)
+        states = []
+        for _ in range(40):
+            await h.vt.advance(1.0)
+            states.append(h.svc.state)
+        assert HookState.ERROR not in states and h.svc.state == HookState.ATTACHED, h.svc.status()
+        assert any(m.startswith("앱 프로세스 무응답") for m in h.logs("warn"))
+        await h.stop()
+    run(main())
+
+
+@pytest.mark.parametrize("step", ["create_script", "load"])
+def test_scripts_wait_while_the_app_is_frozen_and_are_applied_once_it_wakes(tmp_path, step):
+    """부착한 뒤 화면이 꺼지면 스크립트 적용이 25초 뒤 시간 초과로 끝난다 (실기기 확인). 오류로 남아 화면을 켜도 다시 적용되지 않던 결함."""
+    for name in ("obs_a", "obs_b", "obs_c"):
+        write_script(tmp_path, name, mode="custom")
+
+    async def main() -> None:
+        h = Harness(tmp_path, [("attach", "ok")])
+        frozen, real, tries = True, getattr(h.drv, step), []
+
+        async def answer(*args):
+            if frozen:
+                tries.append(args)
+                await h.vt.sleep(2)
+                raise frida_exc("TransportError", "timeout was reached")
+            return await real(*args)
+        setattr(h.drv, step, answer)
+        await h.start(3.0)
+        assert h.svc.status()["state"] == "attached" and h.svc.status()["diagnostic"].startswith("앱이 응답하지 않음")
+        await h.vt.advance(22.0)
+        status = h.svc.status()
+        assert {s["name"]: s["state"] for s in status["scripts"]}["obs_b"] == "pending" and "loaded" not in {s["state"] for s in status["scripts"]}
+        assert status["state"] == "attached" and status["diagnostic"].startswith("앱이 응답하지 않음") and "기기 화면을 켜고" in h.script("obs_c").error
+        assert 2 <= len(tries) <= 4                                # 하나씩 기다리지 않고 하나만 다시 시도한다
+        h.svc.ensure_loaded(["obs_a", "obs_b", "obs_c"])                       # 점검이 도는 동안의 요청은 시도를 늘리지 않는다
+        before = len(tries)
+        await h.vt.advance(5.0)
+        assert len(tries) <= before + 1
+        frozen = False
+        await h.vt.advance(15.0)
+        assert [h.script(f"obs_{n}").state for n in "abc"] == ["loaded"] * 3 and h.svc.status()["diagnostic"] is None
+        assert "앱 응답 확인 → 대기하던 스크립트 3개 적용" in h.logs()
+        live = [s for s in h.drv.sessions[-1].scripts if s.loaded and not s.is_destroyed]
+        assert sorted(s.script_name for s in live) == ["obs_a", "obs_b", "obs_c"]          # 뒤늦게 적용된 이전 인스턴스와 겹치지 않는다
+        await h.stop()
+    run(main())
+
+
+def test_scripts_waiting_for_a_frozen_app_start_over_in_a_new_session(tmp_path):
+    for name in ("obs_a", "obs_b"):
+        write_script(tmp_path, name, mode="custom")
+
+    async def main() -> None:
+        h = Harness(tmp_path, [("attach", "ok")])
+        frozen, real = True, h.drv.create_script
+
+        async def create(*args):
+            if frozen:
+                await h.vt.sleep(2)
+                raise frida_exc("TransportError", "timeout was reached")
+            return await real(*args)
+        h.drv.create_script = create
+        await h.start(5.0)
+        assert h.script("obs_a").state == "pending"
+        await h.command("restart", advance=20.0)
+        await h.vt.advance(20.0)
+        assert h.script("obs_b").state == "pending" and h.svc.status()["diagnostic"].startswith("앱이 응답하지 않음")
+        frozen = False
+        await h.vt.advance(15.0)
+        assert [h.script(f"obs_{n}").state for n in "ab"] == ["loaded"] * 2 and h.svc.status()["diagnostic"] is None
+        await h.stop()
+    run(main())
+
+
+def test_a_lost_connection_is_not_taken_for_a_frozen_app(tmp_path):
+    write_script(tmp_path, "obs_a", mode="custom")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [("attach", "ok"), ("load", "obs_a", frida_exc("TransportError", "the connection is closed"))]).start(5.0)
+        assert h.script("obs_a").state == "error" and h.script("obs_a").error.startswith("스크립트 로드 실패: frida 연결 끊김")
+        await h.stop()
+    run(main())
+
+
 def test_reconnect_attempts_exhaust_then_reset_on_device(tmp_path):
     steps = [("attach", "ok"), ("attach", frida_exc("TransportError", "connection closed")), ("detach", "connection-terminated", None, 2.0)]
 
@@ -406,6 +498,24 @@ def test_reconnect_attempts_exhaust_then_reset_on_device(tmp_path):
         assert "기기 재연결 → 후킹 서비스 재시작" in h.logs() and h.svc.state == HookState.ERROR and h.svc._attempt == 0
         await h.vt.advance(3.5)                                  # frida-server 재기동 대기 3초 뒤 부착
         assert h.svc.state == HookState.ATTACHED and h.svc._attempt == 0
+        await h.stop()
+    run(main())
+
+
+@pytest.mark.parametrize("attached_before", [False, True], ids=["first-attach", "reattach"])
+def test_app_that_ends_during_attach_is_attached_again_instead_of_reported_as_a_version_mismatch(tmp_path, attached_before):
+    """실기기 회귀: 부착하는 동안 앱이 종료되면 frida 는 버전이 같아도 ProtocolError(the connection is closed) 를 낸다. 이를 frida-server 버전
+    불일치로 진단하고 error 로 멈춰, 앱을 다시 실행해도 부착하지 않았다."""
+    async def main() -> None:
+        closed = ("attach", frida_exc("ProtocolError", "the connection is closed"))
+        steps = [closed, ("attach", "ok")]
+        if attached_before:
+            steps = [("attach", "ok"), *steps, ("detach", "connection-terminated", None, 2.0)]
+        h = await Harness(tmp_path, steps, cfg={"reconnect_delay": 1}).start(1.0)
+        await h.vt.advance(8.0)
+        assert h.svc.state == HookState.ATTACHED, h.svc.status()
+        assert not any("프로토콜 불일치" in m for m in h.logs()) and any(m.startswith("frida 연결 끊김") for m in h.logs())
+        assert_wording(h.logs())
         await h.stop()
     run(main())
 
@@ -511,6 +621,28 @@ def test_load_budget_marks_attached_while_scripts_pending(tmp_path):
     run(main())
 
 
+def test_builtin_technique_script_is_listed_but_applied_only_on_request(tmp_path, monkeypatch):
+    """내장 우회 스크립트: 기본 설정(hooks.builtin: auto)에서 목록에 보이고, 자동 적용되지 않으며, 수동 적용하면 판정 보류 대상이 된다."""
+    builtin = tmp_path / "builtin"
+    builtin.mkdir()
+    (builtin / "bypass_pinning_android.js").write_text(
+        "// @xraygun name: bypass_pinning_android\n// @xraygun platforms: android\n// @xraygun mode: technique\n"
+        "// @xraygun bridges: none\nxr.log('적용');\n", encoding="utf-8")
+    monkeypatch.setattr("xraygun.hooks.scripts.builtin_dir", lambda: builtin)
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [], cfg={"builtin": "auto"}).start(1.0)
+        listed = {s["name"]: s for s in h.svc.status()["scripts"]}
+        assert listed["bypass_pinning_android"]["origin"] == "builtin" and listed["bypass_pinning_android"]["mode"] == "technique"
+        assert h.script("bypass_pinning_android").state == "pending" and h.svc.status()["bypass_active"] == []
+        applied = await h.svc.command("load", script="builtin:bypass_pinning_android")
+        assert applied["state"] == "loaded" and h.svc.status()["bypass_active"] == ["bypass_pinning_android"]
+        await h.svc.command("unload", script="bypass_pinning_android")
+        assert h.svc.status()["bypass_active"] == []
+        await h.stop()
+    run(main())
+
+
 def test_shared_target_rule_reload_and_unload(tmp_path):
     write_script(tmp_path, "o1", mode="observe", priority="10")
     write_script(tmp_path, "o2", mode="observe", priority="20")
@@ -522,7 +654,7 @@ def test_shared_target_rule_reload_and_unload(tmp_path):
         assert [h.script(n).state for n in ("o1", "o2", "c1")] == ["loaded"] * 3 and h.script("tech").state == "pending"
         with pytest.raises(HookCommandError) as ei:
             await h.svc.command("unload", script="o1")
-        assert ei.value.status_code == 409 and ei.value.detail == "관측 스크립트 해제·재적용은 세션 재시작으로 수행 → xraygun hooks restart"
+        assert ei.value.status_code == 409 and ei.value.detail == "관측 스크립트는 마지막에 적용한 것만 해제할 수 있음 → 다시 적용은 xraygun hooks restart, 빼려면 hooks.disabled 에 적고 서버 재시작"
         with pytest.raises(HookCommandError):
             await h.svc.command("load", script="o2")                       # 마지막 로드 스크립트가 아닌 관측 스크립트의 재적용도 거부
         result = await h.svc.command("load", script="c1")
@@ -557,23 +689,21 @@ def test_shared_target_rule_reload_and_unload(tmp_path):
 
 
 def _dashboard_unloadable_js(scripts: list[dict]) -> list[str] | None:
-    """app.js 의 unloadableScripts() 를 node 로 그대로 실행한 결과 (node 가 없으면 None)."""
+    """web/js/tabs/hooks.js 의 unloadableScripts() 를 node 로 그대로 실행한 결과 (node 가 없으면 None)."""
     import shutil
     import subprocess
 
     node = shutil.which("node")
     if node is None:
         return None
-    js = (ROOT / "xraygun" / "web" / "app.js").read_text(encoding="utf-8")
-    start = js.index("function unloadableScripts(")
-    body = js[start:js.index("\n  }\n", start) + 4]
-    program = f"const hookScripts = () => {json.dumps(scripts)};\n{body}\nconsole.log(JSON.stringify(unloadableScripts().map((s) => s.name).sort()));"
-    out = subprocess.run([node, "-e", program], capture_output=True, text=True, timeout=30, check=True)
+    module = (ROOT / "xraygun" / "web" / "js" / "tabs" / "hooks.js").as_uri()
+    program = f"const {{ unloadableScripts }} = await import({json.dumps(module)});\nconsole.log(JSON.stringify(unloadableScripts({json.dumps(scripts)}).map((s) => s.name).sort()));"
+    out = subprocess.run([node, "--input-type=module", "-"], input=program, capture_output=True, text=True, encoding="utf-8", timeout=30, check=True)
     return json.loads(out.stdout)
 
 
 def test_script_dicts_carry_load_seq_and_the_dashboard_unload_choices_are_exactly_what_the_service_accepts(tmp_path):
-    """E2E-04 나머지 (load_seq 노출): scripts() 원소가 load_seq 를 싣고, 대시보드 해제 선택(app.js unloadableScripts)은 적용된 비관측
+    """E2E-04 나머지 (load_seq 노출): scripts() 원소가 load_seq 를 싣고, 대시보드 해제 선택(web/js/tabs/hooks.js unloadableScripts)은 적용된 비관측
     스크립트 + 가장 나중에 로드된 스크립트가 관측이면 그 하나로 서비스 규칙(_check_unload_allowed)과 정확히 같다 (종전: 관측 스크립트는 항상 제외)."""
     write_script(tmp_path, "o1", mode="observe", priority="10")
     write_script(tmp_path, "o2", mode="observe", priority="20")
@@ -656,6 +786,482 @@ def test_load_timeout_unloads_and_marks_error(tmp_path):
         assert h.drv.calls_named("unload") == [("unload", "slow")] and h.svc.state == HookState.ATTACHED
         assert h.svc.diagnostic == "로드된 스크립트 없음 → xraygun hooks lint 로 구문 확인"
         h.drv.release_hangs()
+        await h.stop()
+    run(main())
+
+
+def _java_scripts(tmp_path, *names):
+    for i, name in enumerate(names):
+        write_script(tmp_path, name, mode="custom", platforms="android", bridges="java", priority=str(10 + i), body="Java.perform(function () {});\n")
+    return [("message", name, {"type": LOAD_BRIDGE_TYPE, "name": "Java"}, None, 0.1) for name in names]
+
+
+def test_session_teardown_unloads_scripts_in_reverse_load_order(tmp_path):
+    """실기기 회귀: 같은 Java 메서드를 후킹한 스크립트를 적용 순서대로 내리면 앱이 종료된다 → 분리·재시작·종료는 항상 역순. 오류로 남은
+    스크립트의 훅도 같은 순서에 든다."""
+    steps = _java_scripts(tmp_path, "s1", "s2", "s3")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, steps).start(1.0)
+        h.drv.fire_message(h.drv.scripts["s2"], {"type": "error", "description": "Error: boom", "lineNumber": 1}, None)
+        h.script("s2").state = "error"
+        await h.command("detach")
+        assert [c[1] for c in h.drv.calls_named("unload")] == ["s3", "s2", "s1"]
+        assert h.script("s2").state == "error" and h.script("s1").state == h.script("s3").state == "unloaded"
+        await h.stop()
+    run(main())
+
+
+def _release_timeline(drv):
+    """훅 되돌림 요청과 해제가 일어난 순서와 시각."""
+    events, post, unload = [], drv.post, drv.unload
+
+    def posted(script, message, data=None):
+        if message.get("type") == RELEASE_HOOKS_TYPE:
+            events.append(("release", script.script_name, time.monotonic()))
+        post(script, message, data)
+
+    async def unloaded(script):
+        events.append(("unload", script.script_name, time.monotonic()))
+        await unload(script)
+    drv.post, drv.unload = posted, unloaded
+    return events
+
+
+def test_java_hooks_are_released_before_any_script_is_unloaded(tmp_path, monkeypatch):
+    """실기기 회귀: 앱이 훅을 실행하는 중에 스크립트를 내리면 해제된 대체 메서드로 복귀해 앱이 종료된다 → 모든 Java 훅을 역순으로 되돌리고, 앱
+    스레드가 빠져나올 시간을 준 뒤 해제한다. Java 를 쓰지 않는 스크립트에는 요청하지 않는다."""
+    monkeypatch.setattr(SVC, "HOOK_RELEASE_GRACE", 0.2)
+    steps = _java_scripts(tmp_path, "s1", "s2")
+    write_script(tmp_path, "plain", mode="custom", platforms="android", bridges="none", priority="50")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, steps).start(1.0)
+        events, h.drv.released_hooks = _release_timeline(h.drv), 3
+        await h.svc.command("detach")
+        assert [e[:2] for e in events] == [("release", "s2"), ("release", "s1"), ("unload", "plain"), ("unload", "s2"), ("unload", "s1")]
+        assert events[2][2] - events[1][2] >= 0.19 and h.svc._hook_release == {}
+        assert not [m for m in h.logs() if "잘못된 메시지" in m] and h.script("s1").events == 0      # 응답은 관측으로 남기지 않는다
+        await h.stop()
+    run(main())
+
+
+def test_unload_waits_for_hooks_that_are_still_running_and_warns_when_they_never_end(tmp_path, monkeypatch):
+    """훅 안에 오래 머무는 앱 스레드(연결 대기, 긴 화면 초기화)가 있으면 스크립트가 끝나기를 기다렸다 응답한다. 그래도 남으면 경고하고 해제한다."""
+    monkeypatch.setattr(SVC, "HOOK_RELEASE_GRACE", 0.05)
+    steps = _java_scripts(tmp_path, "s1", "s2")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, steps).start(1.0)
+        h.drv.released_hooks, h.drv.busy_hooks = 3, 2
+        await h.svc.command("detach")
+        warned = [e for e in h.logs() if e.startswith("실행 중인 훅 ")]
+        assert warned == ["실행 중인 훅 4개 (s2, s1) → 해제하면 앱이 종료될 수 있음, 종료 시 앱 재실행"]
+        assert h.script("s1").state == h.script("s2").state == "unloaded"
+        await h.stop()
+    run(main())
+
+
+def test_hook_release_without_an_answer_does_not_block_the_unload(tmp_path, monkeypatch):
+    monkeypatch.setattr(SVC, "HOOK_RELEASE_TIMEOUT", 0.1)
+    steps = _java_scripts(tmp_path, "s1")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, steps).start(1.0)
+        events, h.drv.released_hooks = _release_timeline(h.drv), None
+        await h.svc.command("detach")
+        assert [e[0] for e in events] == ["release", "unload"] and 0.09 <= events[1][2] - events[0][2] < 2
+        assert h.script("s1").state == "unloaded" and h.svc._hook_release == {}
+        await h.stop()
+    run(main())
+
+
+def test_unloading_an_earlier_java_script_takes_down_a_failed_later_one(tmp_path):
+    """오류 상태로 남은 뒤 스크립트도 훅은 걸려 있다 → 함께 역순으로 내리고, 다시 적용하지 않으며 오류 상태를 유지한다."""
+    steps = _java_scripts(tmp_path, "j1", "j2")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, steps).start(1.0)
+        h.script("j2").state = "error"
+        before = len(h.drv.calls_named("create_script"))
+        await h.svc.command("unload", script="j1")
+        assert [c[1] for c in h.drv.calls_named("unload")] == ["j2", "j1"] and len(h.drv.calls_named("create_script")) == before
+        assert h.script("j2").state == "error" and h.script("j2").handle is None and h.script("j1").state == "unloaded"
+        await h.stop()
+    run(main())
+
+
+def test_unloading_an_earlier_java_script_reapplies_the_later_ones(tmp_path):
+    """실기기 회귀: 먼저 적용한 스크립트만 내리면 같은 메서드를 후킹한 뒤 스크립트의 훅이 끊기고 이후 해제에서 앱이 종료된다 → 뒤 스크립트를 역순으로
+    내렸다가 원래 순서로 다시 적용한다. Java 를 쓰지 않는 스크립트는 건드리지 않고, 프로브는 다시 적용하지 않는다."""
+    steps = _java_scripts(tmp_path, "j1", "j2", "j3")
+    write_script(tmp_path, "plain", mode="custom", platforms="android", bridges="none", priority="50")
+    write_script(tmp_path, "prb", mode="probe", platforms="android", bridges="java", timeout="300", body="Java.perform(function () {});\n")
+    steps.append(("message", "prb", {"type": LOAD_BRIDGE_TYPE, "name": "Java"}, None, 0.1))
+
+    async def main() -> None:
+        h = await Harness(tmp_path, steps).start(1.0)
+        await h.svc.command("load", script="prb")
+        await h.vt.advance(0.5)
+        assert h.svc.status()["probe_active"] is True and all("Java" in h.script(n).bridges_loaded for n in ("j1", "j2", "j3", "prb"))
+        before = len(h.drv.calls_named("create_script"))
+        result = await h.svc.command("unload", script="j1")
+        assert result["state"] == "unloaded" and [c[1] for c in h.drv.calls_named("unload")] == ["prb", "j3", "j2", "j1"]
+        assert [c[1] for c in h.drv.calls_named("create_script")[before:]] == ["xraygun/j2", "xraygun/j3"]
+        assert [h.script(n).state for n in ("j1", "j2", "j3", "plain", "prb")] == ["unloaded", "loaded", "loaded", "loaded", "unloaded"]
+        assert h.script("j2").load_seq < h.script("j3").load_seq and h.svc.status()["probe_active"] is False
+        assert "공유 훅 유지: j1 뒤에 적용한 스크립트 2개 재적용 (관측 버퍼 유지)" in h.logs()
+        await h.svc.command("unload", script="plain")                    # Java 훅이 없는 스크립트는 그대로 해제
+        assert [c[1] for c in h.drv.calls_named("unload")][4:] == ["plain"]
+        await h.stop()
+    run(main())
+
+
+def _java_only(tmp_path, *names, mode="custom", **header):
+    """브리지를 미리 붙여(prepend) 적용하는 Java 훅 스크립트들: 다시 적용해도 Java 훅 스크립트로 판별된다."""
+    for i, name in enumerate(names):
+        write_script(tmp_path, name, mode=mode, platforms="android", bridges="java", priority=str(10 + i), body="Java.perform(function () {});\n", **header)
+    return {"bridges": "prepend"}
+
+
+def _script_calls(drv):
+    return [c[:2] for c in drv.calls if c[0] in ("load", "unload")]
+
+
+def test_requests_during_an_unload_do_not_bring_scripts_back(tmp_path):
+    """해제는 훅을 되돌리고 뒤 스크립트를 다시 적용하는 동안 이어진다 → 그 사이의 점검 요청(ensure_loaded)이 방금 해제한 스크립트나 잠시 내려 둔
+    뒤 스크립트를 다시 적용하면 앞 스크립트가 뒤 훅 아래에서 해제된다."""
+    cfg = _java_only(tmp_path, "j1", "j2", "j3")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [("load", "j2", "ok"), ("load", "j2", ("delay", 3))], cfg=cfg).start(1.0)
+        asked, unload, before = [], h.drv.unload, len(_script_calls(h.drv))
+
+        async def unloading(script):
+            asked.append(h.svc.ensure_loaded(["j1", "j3"]))                # 해제하는 사이의 점검 요청
+            await asyncio.sleep(0)
+            await unload(script)
+        h.drv.unload = unloading
+        task = asyncio.get_running_loop().create_task(h.svc.command("unload", script="j1"))
+        await h.vt.advance(1.0)
+        assert not task.done() and h.script("j2").state == "loading"
+        asked.append(h.svc.ensure_loaded(["j1", "j2", "j3"]))              # 다시 적용하는 사이의 점검 요청
+        await h.vt.advance(5.0)
+        assert (await task)["state"] == "unloaded" and h.script("j1").manual_unloaded
+        assert _script_calls(h.drv)[before:] == [("unload", "j3"), ("unload", "j2"), ("unload", "j1"), ("load", "j2"), ("load", "j3")]
+        assert [h.script(n).state for n in ("j1", "j2", "j3")] == ["unloaded", "loaded", "loaded"]
+        assert asked[-1] == {"j1": "unloaded", "j2": "loading", "j3": "loading"}
+        await h.stop()
+    run(main())
+
+
+def test_unload_waits_for_a_later_script_that_is_still_loading(tmp_path):
+    """적용 예산을 넘겨 배경에서 적용 중인 뒤 스크립트도 훅을 걸고 있다 → 적용이 끝난 뒤 함께 내리고 다시 적용한다."""
+    cfg = _java_only(tmp_path, "j1", "j2")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [("load", "j2", ("delay", 20)), ("load", "j2", "ok")], cfg={**cfg, "load_budget": 5}).start(6.0)
+        assert h.svc.state == HookState.ATTACHED and h.script("j2").state == "loading" and h.script("j2").handle is not None
+        assert (await h.command("unload", script="j1", advance=60))["state"] == "unloaded"
+        assert _script_calls(h.drv) == [("load", "j1"), ("load", "j2"), ("unload", "j2"), ("unload", "j1"), ("load", "j2")]
+        assert h.script("j2").state == "loaded" and h.script("j1").state == "unloaded"
+        await h.stop()
+    run(main())
+
+
+def test_a_slow_script_does_not_hold_up_other_loads_but_an_unload_runs_alone(tmp_path):
+    """오래 걸리는 적용은 다른 스크립트의 적용을 막지 않는다. 해제는 진행 중인 적용이 끝나기를 기다리고, 그 뒤의 적용 요청은 해제 다음에 처리한다.
+    겹쳐 적용한 스크립트는 나중에 끝난 쪽의 훅이 위에 있으므로 먼저 끝난 쪽을 내릴 때 함께 내렸다가 다시 적용한다."""
+    cfg = _java_only(tmp_path, "j1", "j2", "j3")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [("load", "j1", ("delay", 20)), ("load", "j1", "ok")], cfg={**cfg, "load_budget": 5}).start(6.0)
+        assert h.script("j1").state == "loading"
+        assert (await h.command("load", script="j2", advance=1))["state"] == "loaded" and h.script("j1").state == "loading"
+        unload = asyncio.create_task(h.svc.command("unload", script="j2"))
+        await h.vt.advance(1.0)
+        await asyncio.to_thread(h.svc.ensure_loaded, ["j3"], {})
+        await h.vt.advance(2.0)
+        assert _script_calls(h.drv) == [("load", "j1"), ("load", "j2")] and not unload.done()
+        await h.vt.advance(60.0)
+        await unload
+        assert _script_calls(h.drv) == [("load", "j1"), ("load", "j2"), ("unload", "j1"), ("unload", "j2"), ("load", "j1"), ("load", "j3")]
+        assert [h.script(n).state for n in ("j1", "j2", "j3")] == ["loaded", "unloaded", "loaded"]
+        await h.stop()
+    run(main())
+
+
+def test_overlapping_auto_unloads_release_every_instance_before_unloading_it(tmp_path, monkeypatch):
+    """자동 해제 2건이 겹쳐도 한 건씩 처리한다: 겹치면 두 번째 해제가 방금 다시 적용한 인스턴스를 훅 되돌림 없이 내린다."""
+    monkeypatch.setattr(SVC, "HOOK_RELEASE_GRACE", 0.1)
+    monkeypatch.setattr(SVC, "HOOK_RELEASE_TIMEOUT", 0.3)
+    cfg = _java_only(tmp_path, "t1", "t2", mode="technique", timeout="60")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [], cfg=cfg).start(1.0)
+        for name in ("t1", "t2"):
+            await h.svc.command("load", script=name)
+        released, unreleased, post, unload = set(), [], h.drv.post, h.drv.unload
+
+        def posted(script, message, data=None):
+            if message.get("type") == RELEASE_HOOKS_TYPE:
+                h.drv.released_hooks = None if id(script) in released else 1       # 스크립트는 되돌림 요청을 한 번만 받는다
+                released.add(id(script))
+            post(script, message, data)
+
+        async def unloaded(script):
+            if id(script) not in released:
+                unreleased.append(script.script_name)
+            await unload(script)
+        h.drv.post, h.drv.unload = posted, unloaded
+        await h.vt.advance(61.0)
+        assert await h.vt.wait_real(lambda: h.script("t1").state == h.script("t2").state == "unloaded")
+        await h.vt.advance(61.0)
+        assert unreleased == [] and h.svc.bypass_active == []
+        assert h.script("t1").handle is None and h.script("t2").handle is None
+        await h.stop()
+    run(main())
+
+
+def test_bypass_mark_is_dropped_when_a_technique_cannot_be_reapplied(tmp_path):
+    """앞 스크립트를 해제하며 내린 우회 스크립트가 다시 적용되지 않으면 관련 항목의 판정 보류도 풀린다."""
+    cfg = _java_only(tmp_path, "j1")
+    _java_only(tmp_path, "tech", mode="technique")
+
+    async def main() -> None:
+        failure = frida_exc("TransportError", "connection closed")
+        h = await Harness(tmp_path, [("load", "tech", "ok"), ("load", "tech", failure)], cfg=cfg).start(1.0)
+        await h.svc.command("load", script="tech")
+        assert h.svc.bypass_active == ["tech"]
+        await h.svc.command("unload", script="j1")
+        assert h.script("tech").state == "error" and h.svc.bypass_active == []
+        await h.stop()
+        g = await Harness(tmp_path, [], cfg=cfg).start(1.0)
+        await g.svc.command("load", script="tech")
+        g.script("tech").state = "error"                                   # 실행 중 오류: 훅은 걸려 있으므로 보류 유지
+        assert g.svc.bypass_active == ["tech"]
+        await g.svc.command("unload", script="j1")
+        assert g.script("tech").handle is None and g.svc.bypass_active == []
+        await g.stop()
+    run(main())
+
+
+@pytest.mark.parametrize("action", ["load", "unload"])
+def test_an_unload_left_over_from_a_closed_session_does_not_touch_the_next_one(tmp_path, monkeypatch, action):
+    """해제 응답을 기다리는 사이 앱이 종료되고 다시 부착되면, 앞 세션의 해제가 이어져 새 세션에 적용한 스크립트를 내리거나 상태를 바꾸면 안 된다."""
+    monkeypatch.setattr(SVC, "UNLOAD_TIMEOUT", 1.0)
+    cfg = {**_java_only(tmp_path, "j1", "j2", "j3"), "reconnect_delay": 2}
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [], cfg=cfg).start(1.0)
+        entered, _never = _hold(h.drv, "unload")
+        task = asyncio.create_task(h.svc.command(action, script="j1"))
+        await asyncio.wait_for(entered.wait(), 5)
+        h.drv.fire_detached(h.drv.sessions[-1], "process-terminated", None)
+        await h.vt.advance(3)
+        assert await h.vt.wait_real(lambda: len(h.drv.sessions) == 2 and h.script("j3").state == "loaded")
+        before = len(_script_calls(h.drv))
+        assert await h.vt.wait_real(task.done)
+        await h.vt.advance(5)
+        assert [c for c in _script_calls(h.drv)[before:] if c[0] == "unload"] == [] and task.exception() is None
+        loaded = {n: (h.script(n).state, h.script(n).handle is not None) for n in ("j2", "j3")}
+        assert loaded == {"j2": ("loaded", True), "j3": ("loaded", True)}
+        await h.stop()
+    run(main())
+
+
+def test_the_unload_timer_belongs_to_the_application_that_started_it(tmp_path):
+    """자동 해제 시간은 적용할 때마다 새로 잰다: 앞 적용의 타이머가 그 뒤에 다시 적용한 우회 스크립트를 일찍 내리지 않는다."""
+    cfg = _java_only(tmp_path, "tech", mode="technique", timeout="60")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [], cfg=cfg).start(1.0)
+        await h.svc.command("load", script="tech")
+        await h.vt.advance(30)
+        await h.svc.command("load", script="tech")
+        await h.vt.advance(35)
+        await asyncio.sleep(0.5)
+        assert h.script("tech").state == "loaded" and h.svc.bypass_active == ["tech"]
+        await h.vt.advance(30)
+        assert await h.vt.wait_real(lambda: h.script("tech").state == "unloaded")
+        assert len([m for m in h.logs() if "자동 해제 (60초 timeout): tech" in m]) == 1 and h.svc.bypass_active == []
+        await h.stop()
+    run(main())
+
+
+def test_a_failed_application_of_a_closed_session_keeps_the_bypass_mark_of_the_next_one(tmp_path):
+    """앞 세션에서 끝나지 않은 적용이 늦게 실패해도, 새 세션에 적용한 우회 스크립트의 판정 보류 표시는 남는다."""
+    cfg = {**_java_only(tmp_path, "tech", mode="technique"), "reconnect_delay": 2, "script_timeout": 5}
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [], cfg=cfg).start(1.0)
+        entered, release = _hold(h.drv, "load")
+        old = asyncio.create_task(h.svc._load_script(h.script("tech"), "late"))
+        await asyncio.wait_for(entered.wait(), 5)
+        h.drv.fire_detached(h.drv.sessions[-1], "process-terminated", None)
+        await h.vt.advance(3)
+        assert await h.vt.wait_real(lambda: len(h.drv.sessions) == 2 and h.svc.state == HookState.ATTACHED)
+        await h.svc.command("load", script="tech")
+        assert h.svc.bypass_active == ["tech"]
+        release.set()
+        assert await old is False
+        assert h.script("tech").state == "loaded" and h.svc.bypass_active == ["tech"]
+        await h.stop()
+    run(main())
+
+
+def test_a_probe_taken_down_for_an_earlier_script_names_the_command_that_loads_it_again(tmp_path):
+    cfg = _java_only(tmp_path, "j1")
+    _java_only(tmp_path, "my_probe", mode="probe")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [], cfg=cfg).start(1.0)
+        await h.svc.command("load", script="my_probe")
+        await h.svc.command("unload", script="j1")
+        assert "스크립트 해제: my_probe (공유 훅 보호) → 필요 시 xraygun hooks load my_probe 로 재적용" in h.logs()
+        await h.stop()
+    run(main())
+
+
+def test_a_script_that_never_finishes_loading_is_taken_down_in_order(tmp_path, monkeypatch):
+    """적용 시간이 지난 스크립트도 훅을 걸었을 수 있다 → 겹쳐 적용하던 뒤 스크립트까지 훅을 되돌린 다음 역순으로 내리고 뒤 스크립트만 다시 적용한다."""
+    monkeypatch.setattr(SVC, "HOOK_RELEASE_TIMEOUT", 0.3)               # 멈춘 스크립트는 되돌림 요청에 응답하지 못한다
+    cfg = {**_java_only(tmp_path, "slow", "j2"), "script_timeout": 1.5, "load_budget": 0.5}
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [("load", "slow", "hang")], cfg=cfg).start(1.0)
+        assert (await h.command("load", script="j2", advance=1))["state"] == "loaded" and h.script("slow").state == "loading"
+        events = _release_timeline(h.drv)
+        assert await h.vt.wait_real(lambda: h.script("slow").state == "error" and h.script("slow").handle is None and h.script("j2").state == "loaded")
+        assert [e[:2] for e in events] == [("release", "j2"), ("release", "slow"), ("unload", "j2"), ("unload", "slow")]
+        assert _script_calls(h.drv)[-1] == ("load", "j2") and h.script("slow").error.startswith("스크립트 로드 시간 초과 (")
+        h.drv.release_hangs()
+        await h.stop()
+    run(main())
+
+
+@pytest.mark.parametrize("one", [False, True], ids=["stop", "unload_one"])
+def test_hooks_are_reverted_in_the_order_they_were_really_installed_but_scripts_unload_in_load_order(tmp_path, one):
+    """실기기 회귀: spawn 에서는 처음 적용한 스크립트의 훅이 맨 나중에 걸린다 → 훅은 브리지가 알린 순서의 역순으로 되돌린다. 스크립트는 적용의 역순으로 내린다:
+    후킹 스레드를 VM 에 붙인 첫 스크립트를 먼저 내리면 스레드가 분리되어 남은 스크립트의 JNI 호출에서 앱이 종료된다."""
+    async def main(one: bool) -> None:
+        h = await Harness(tmp_path, [], cfg=_java_only(tmp_path, "j1", "j2", "j3")).start(1.0)
+        seqs = {name: h.script(name).load_seq for name in ("j1", "j2", "j3")}
+        for name in ("j2", "j3", "j1"):                                                       # 앱 재개 뒤 실제로 걸린 순서
+            h.drv.fire_message(h.script(name).handle, {"type": "send", "payload": {"type": "xraygun:hooks-started"}}, None)
+        await h.vt.advance(0.1)
+        assert {name: h.script(name).load_seq for name in seqs} == seqs and h.svc.buffers.invalid == 0
+        events = _release_timeline(h.drv)
+        if one:
+            # j3 뒤에 걸린 j1 을 내려야 하고, 그러면 j1 뒤에 적용한 j2 도 내려야 한다 → 모두 내렸다가 적용 순서대로 다시 적용
+            await h.command("unload", script="j3", advance=1)
+        else:
+            await h.stop()
+        assert [e[:2] for e in events] == [("release", "j1"), ("release", "j3"), ("release", "j2"), ("unload", "j3"), ("unload", "j2"), ("unload", "j1")]
+        if not one:
+            return
+        assert _script_calls(h.drv)[-2:] == [("load", "j1"), ("load", "j2")]
+        events.clear()
+        await h.stop()
+        assert [e[:2] for e in events] == [("release", "j2"), ("release", "j1"), ("unload", "j2"), ("unload", "j1")]
+    run(main(one))
+
+
+def test_stop_requests_every_unload_and_detaches_even_if_unloads_never_return(tmp_path, monkeypatch):
+    """앱 스레드가 훅 안에 머물면 해제 요청이 돌아오지 않는다(실기기 확인). 스크립트마다 상한까지 기다리면 종료 상한을 넘겨 나머지 해제와 세션 분리를 건너뛴다."""
+    monkeypatch.setattr(SVC, "STOP_UNLOAD_BUDGET", 0.3, raising=False)
+    monkeypatch.setattr(SVC, "STOP_SESSION_LIMIT", 2.5)
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [], cfg=_java_only(tmp_path, "j1", "j2", "j3")).start(1.0)
+        asked = []
+
+        async def unload(script):
+            asked.append(script.name.split("/")[-1])
+            await asyncio.Event().wait()
+        h.drv.unload = unload
+        await h.stop()
+        assert asked == ["j3", "j2", "j1"] and "detach" in [c[0] for c in h.drv.calls]
+        assert not any("분리 확인 없이 종료" in line for line in h.logs())
+    run(main())
+
+
+@pytest.mark.parametrize("action", ["detach", "restart"])
+def test_an_app_that_does_not_answer_does_not_hold_up_a_requested_detach(tmp_path, monkeypatch, action):
+    """화면이 꺼져 동결된 앱은 해제 요청에 응답하지 않는다(실기기 확인). 스크립트마다 상한까지 기다리면 25개에 2분이 걸려 요청이 끝나지 않는다."""
+    monkeypatch.setattr(SVC, "UNLOAD_TIMEOUT", 0.3)
+    names = [f"j{i}" for i in range(12)]
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [], cfg=_java_only(tmp_path, *names)).start(1.0)
+        asked = []
+        original = h.drv.unload
+
+        async def unload(script):
+            asked.append(script.name.split("/")[-1])
+            await asyncio.Event().wait()
+        h.drv.unload = unload
+        began = time.monotonic()
+        await h.command(action)
+        assert asked == names[::-1] and time.monotonic() - began < 0.3 * 6, (asked, time.monotonic() - began)
+        assert "detach" in [c[0] for c in h.drv.calls]
+        h.drv.unload = original
+        await h.stop()
+    run(main())
+
+
+def test_session_closed_during_a_reload_leaves_the_scripts_ready_for_the_next_attach(tmp_path):
+    """해제하는 사이 앱이 종료되면 세션을 닫은 쪽이 정한 상태를 남긴다: loading 으로 남으면 재부착에서 다시 적용되지 않는다."""
+    cfg = _java_only(tmp_path, "j1", "j2")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [], cfg={**cfg, "reconnect": False}).start(1.0)
+        unload = h.drv.unload
+
+        async def unloading(script):
+            await unload(script)
+            h.drv.fire_detached(h.drv.sessions[-1], "process-terminated", None)
+        h.drv.unload = unloading
+        await h.command("load", script="j1")
+        assert [h.script(n).state for n in ("j1", "j2")] == ["destroyed", "destroyed"]
+        h.drv.unload = unload
+        await h.command("attach")
+        await h.vt.advance(2.0)
+        assert h.svc.state == HookState.ATTACHED and [h.script(n).state for n in ("j1", "j2")] == ["loaded", "loaded"]
+        await h.stop()
+    run(main())
+
+
+def test_loading_or_unloading_a_failed_script_takes_its_old_instance_down(tmp_path):
+    """오류 상태로 남은 스크립트의 이전 인스턴스가 훅을 쥔 채 남지 않는다: 다시 적용하면 먼저 내리고, 해제 명령도 받는다."""
+    cfg = _java_only(tmp_path, "j1", "j2")
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [], cfg=cfg).start(1.0)
+        first = h.drv.scripts["j1"]
+        h.script("j1").state = "error"
+        assert (await h.svc.command("load", script="j1"))["state"] == "loaded"
+        assert first.is_destroyed and h.drv.scripts["j1"] is not first and h.script("j1").handle is h.drv.scripts["j1"]
+        assert _script_calls(h.drv)[2:] == [("unload", "j2"), ("unload", "j1"), ("load", "j2"), ("load", "j1")]
+        h.script("j1").state = "error"
+        assert (await h.svc.command("unload", script="j1"))["state"] == "unloaded" and h.script("j1").handle is None
+        with pytest.raises(HookCommandError) as ei:
+            await h.svc.command("unload", script="j1")
+        assert ei.value.status_code == 409 and "적용 상태가 아닌 스크립트" in ei.value.detail
+        await h.stop()
+    run(main())
+
+
+def test_a_script_switched_to_lazy_bridges_stays_lazy_when_applied_again(tmp_path):
+    """hooks.bridges=none 에서 브리지를 자동 주입한 스크립트는 뒤이은 재적용(앞 스크립트 해제, hooks load)에서도 브리지를 받는다."""
+    write_script(tmp_path, "needs_java", mode="custom", bridges="java")
+    error_msg = {"type": "error", "description": "ReferenceError: 'Java' is not defined", "stack": "x", "fileName": "/xraygun/needs_java.js", "lineNumber": 230}
+
+    async def main() -> None:
+        h = await Harness(tmp_path, [("message", "needs_java", error_msg, None, 0.1)], cfg={"bridges": "none"}).start(1.0)
+        assert h.script("needs_java").bridge_mode == "lazy"
+        assert (await h.svc.command("load", script="needs_java"))["state"] == "loaded"
+        assert h.script("needs_java").bridge_mode == "lazy"
         await h.stop()
     run(main())
 
@@ -835,7 +1441,7 @@ def test_message_policies_invalid_limit_file_saving_and_markers(tmp_path):
                                   "hooked": 2, "failed": 0}, None, 0.3)]
 
     async def main() -> None:
-        h = await Harness(tmp_path, steps, cfg={"max_file_bytes": 1024}, markers=["alice@demo.test"]).start(1.0)
+        h = await Harness(tmp_path, steps, cfg={"max_file_bytes": 1024}, markers=["alice@demo.test"], mask_mode="full").start(1.0)
         logs = h.logs()
         assert "관측 스크립트의 finding 메시지 무시 → mode=custom 으로 선언 (obs)" in logs
         assert "verdict 메시지는 custom 스크립트만 허용 → 무시 (obs, mode=observe)" in logs
@@ -858,6 +1464,60 @@ def test_message_policies_invalid_limit_file_saving_and_markers(tmp_path):
         assert files[0].path in snap.files
         await h.stop()
     run(main())
+
+
+def test_mask_mode_default_is_off_and_the_factory_passes_the_setting(tmp_path):
+    from xraygun.hooks import make_hooks
+    target = Target(platform="android", package="com.example.app", device="R3CN30ABCD", evidence_dir=str(tmp_path / "evidence"))
+    cfg = HooksConfig(enabled=True, scripts_dir=str(tmp_path / "hooks"), builtin="none")
+    assert HookService(target, cfg, project_dir=tmp_path).mask_mode == "off"
+    for device in ("R3CN30ABCD", "demo"):
+        target.device = device
+        assert make_hooks(target, cfg, evidence_dir=None, project_dir=tmp_path).mask_mode == "off"
+        assert make_hooks(target, cfg, evidence_dir=None, project_dir=tmp_path, mask_mode="full").mask_mode == "full"
+
+
+def test_mask_mode_off_keeps_original_values_while_facts_equal_the_full_mode(tmp_path):
+    """mask_mode off(기본): 이벤트·jsonl·로그·파일 증적·크래시 보고에 원문 저장. 종류·API·태그·항목·병합 수·판정은 full 과 같고, partial 은 full 과 같은 결과."""
+    secrets = ["Zx9TfQ2pL7mN4vB8kQ", "abcdefghijklmnopqrstuvwxyz0123", "alice@demo.test"]
+    prefs = evidence("cus", api="android.app.SharedPreferencesImpl$EditorImpl.putString", args=["auth_token", secrets[0]], tags=["prefs-write", "plaintext-sensitive"],
+                     items=["STORAGE-01"])
+    steps = [("message", "cus", prefs, None, 0.1), ("message", "cus", prefs, None, 0.1),
+             ("message", "cus", verdict("cus", "STORAGE-01"), None, 0.1),
+             ("message", "cus", {"schema": P.SCHEMA, "kind": "file", "script": "cus", "seq": 9, "ts": 1, "tid": 1, "name": "page.html", "mime": "text/html", "size": 30},
+              f"<p>Bearer {secrets[1]} {secrets[2]}</p>".encode(), 0.2),
+             ("message", "cus", {"schema": P.SCHEMA, "kind": "log", "script": "cus", "seq": 11, "ts": 1, "tid": 1, "level": "warn", "msg": f"user {secrets[2]} logged"}, None, 0.3),
+             ("detach", "process-terminated", FakeCrash(summary=f"signal 6 token={secrets[0]}", report=f"Bearer {secrets[1]}\nuser {secrets[2]}"), 0.5)]
+    seen: dict[str, tuple] = {}
+
+    async def main(mode: str) -> None:
+        root = tmp_path / mode
+        root.mkdir()
+        write_script(root, "cus", mode="custom", items="STORAGE-01", platforms="android")
+        h = Harness(root, steps, markers=[secrets[2]], cfg={"reattach": False}, items={"STORAGE-01": item_with_hook("STORAGE-01", ["cus"])}, mask_mode=mode)
+        await h.start(2.0)
+        source = next(iter(h.drv.scripts.values())).source
+        const = json.loads(re.search(r"const __XRAYGUN__ = (\{.*?\});\n", source).group(1))
+        session = h.sessions_dir() / h.svc.session_id
+        events = [e for e in h.svc.events(["cus"]) if e.kind != "hello"]
+        counts = {k: v for k, v in h.svc.status()["counts"].items()}
+        await h.stop()
+        text = "\n".join(p.read_text(encoding="utf-8") for p in sorted(session.rglob("*")) if p.is_file() and p.name != "session.json")
+        assert any(p.name.startswith("crash_") for p in session.iterdir()) and any(p.name.endswith("page.html.txt") for p in session.rglob("*"))
+        facts = [(e.kind, e.api, e.tags, e.items, e.count, e.status, e.item, e.level, e.name, bool(e.path)) for e in events]
+        seen[mode] = (facts, counts, const["mask"], events, text, "\n".join(h.logs()))
+
+    for mode in ("off", "partial", "full"):
+        run(main(mode))
+    assert [seen[m][2] for m in ("off", "partial", "full")] == ["off", "full", "full"]          # 스크립트 상수: partial 은 full 로 전달
+    assert all(seen[m][:2] == seen["full"][:2] for m in seen), [seen[m][:2] for m in seen]
+    events, text, logs = seen["off"][3:]
+    assert events[0].args == ["auth_token", secrets[0]] and events[0].count == 2 and f"[cus] user {secrets[2]} logged" in logs
+    assert all(s in text for s in secrets) and f"token={secrets[0]}" in text and "<masked:" not in text and "<marker:" not in text
+    for mode in ("partial", "full"):
+        events, text, logs = seen[mode][3:]
+        assert events[0].args == ["auth_token", "<masked:18>"] and "[cus] user <marker:1> logged" in logs
+        assert not any(s in text or s in logs for s in secrets) and "<masked:" in text and "<marker:1>" in text
 
 
 def test_on_scripts_changed_marks_stale_and_relints(tmp_path):
@@ -1016,10 +1676,12 @@ def test_threaded_delivery_and_no_driver_call_inside_callbacks(tmp_path):
 
 
 @pytest.mark.parametrize("exc, ctx, fragment", [
-    (FridaUnavailable("x"), {}, "frida 패키지 미설치 → pip install 'xraygun[hooks]'"),
+    (FridaUnavailable("x"), {}, "frida 패키지 미설치 → x-raygun 폴더에서 pip install -e '.[hooks]'"),
     (frida_exc("InvalidArgumentError", "device not found"), {"device_id": "abc"}, "기기 미검출 (abc)"),
     (frida_exc("ServerNotRunningError", "x"), {}, "frida-server 연결 실패"),
     (frida_exc("ProtocolError", "x"), {"host_version": "17.26.2"}, "호스트 frida 17.26.2 와 동일 버전"),
+    (frida_exc("ProtocolError", "the connection is closed"), {"host_version": "17.26.2", "attempt": 1, "attempts_max": 10},
+     "frida 연결 끊김 (reason=transport) → USB 연결·frida-server 상태 확인 후 자동 재접속 1/10"),
     (frida_exc("NotSupportedError", "Need Gadget to attach on jailed iOS"), {}, "Gadget 없이는 계측 불가"),
     (frida_exc("ProcessNotFoundError", "ambiguous name; it matches: a (pid: 1), b (pid: 2)"), {}, "프로세스명 중복 일치 (a (pid: 1), b (pid: 2))"),
     (frida_exc("ProcessNotFoundError", "unable to find process"), {"attempt": 2}, "앱 프로세스 소멸 → 재탐지 (2/3)"),
@@ -1027,6 +1689,7 @@ def test_threaded_delivery_and_no_driver_call_inside_callbacks(tmp_path):
     (frida_exc("ServerNotRunningError", "x"), {}, "frida-server 연결 실패"),
     (frida_exc("TimedOutError", "x"), {"phase": "spawn", "attach_timeout": 20}, "앱 기동 대기 시간 초과 (20초, 기기 측 20초 제한)"),
     (asyncio.TimeoutError(), {"attach_timeout": 20}, "부착 시간 초과 (20초)"),
+    (frida_exc("ProcessNotRespondingError", "unexpectedly timed out trying to sync up with agent"), {}, "앱 프로세스 무응답 → 기기 화면을 켜고 앱을 화면에 띄운 뒤 재시도"),
     (frida_exc("ExecutableNotFoundError", "x"), {"package": "p"}, "앱 기동 실패 (p)"),
     (frida_exc("PermissionDeniedError", "x"), {}, "계측 권한 거부"),
     (frida_exc("TransportError", "x"), {"reason": "connection-terminated", "attempt": 1, "attempts_max": 10}, "frida 연결 끊김 (reason=connection-terminated) → USB 연결·frida-server 상태 확인 후 자동 재접속 1/10"),
@@ -2500,7 +3163,7 @@ def test_large_text_file_evidence_is_masked_off_the_loop_thread(tmp_path):
     write_script(tmp_path, "cus", mode="custom", platforms="android")
 
     async def main() -> None:
-        h = await Harness(tmp_path, [], markers=["alice@demo.test"]).start(1.0)
+        h = await Harness(tmp_path, [], markers=["alice@demo.test"], mask_mode="full").start(1.0)
         script = h.drv.scripts["cus"]
         blob = ("0123456789abcdef" * 8 + " alice@demo.test token=Zx9TfQ2pL7mN4vB8kQ\n") * 9000      # ≈ 1.5 MB 텍스트
         msg = {"schema": P.SCHEMA, "kind": "file", "script": "cus", "seq": 9, "ts": 1, "tid": 1, "name": "dump.json", "mime": "application/json",
@@ -2539,7 +3202,7 @@ def test_surrogate_strings_from_the_app_are_stored_and_the_periodic_loop_survive
              ("message", "obs_a", evidence("obs_a", api="android.util.Log.d", args=["t", "benign a2"], tags=["log"]), None, 0.8)]
 
     async def main() -> None:
-        h = await Harness(tmp_path, steps).start(2.0)
+        h = await Harness(tmp_path, steps, mask_mode="full").start(2.0)
         await h.vt.advance(3.0)
         assert not [m for m in h.logs("warn") if "메시지 처리 오류" in m]
         b = [e for e in h.svc.events(["obs_b"]) if e.kind in ("evidence", "log")]
@@ -2724,6 +3387,7 @@ def test_stop_does_not_wait_forever_for_a_spawn_that_never_answers(tmp_path, mon
 def test_stop_budget_for_the_app_fits_into_the_engine_limit():
     from xraygun.engine import SERVICE_STOP_TIMEOUT
     assert SVC.RELEASE_TIMEOUT < SVC.STOP_APP_TIMEOUT < SVC.STOP_SESSION_LIMIT < SERVICE_STOP_TIMEOUT - 1
+    assert SVC.HOOK_RELEASE_TIMEOUT + SVC.HOOK_RELEASE_GRACE + SVC.STOP_UNLOAD_BUDGET + 0.5 <= SVC.STOP_SESSION_LIMIT      # 세션 분리 요청까지 0.5초 이상
 
 
 def test_app_spawned_after_the_wait_timed_out_is_resumed(tmp_path):
@@ -2883,21 +3547,21 @@ def test_reconnect_does_not_kill_or_retry_an_app_that_is_no_longer_suspended(tmp
     run(main())
 
 
-def _lose_spawn_reply(h: Harness, pid: int = 555, *, gate: asyncio.Event | None = None) -> None:
+def _lose_spawn_reply(h: Harness, pid: int = 555, *, gate: asyncio.Event | None = None, exc: str = "TransportError") -> None:
     """기기는 앱을 기동해 정지 상태로 두지만 응답이 오기 전에 연결이 끊긴다."""
     async def spawn(dev, program, **aux):
         h.drv._record("spawn", program, dict(aux))
         h.drv.suspended.add(pid)
         if gate is not None:
             await gate.wait()
-        raise frida_exc("TransportError", "the connection is closed")
+        raise frida_exc(exc, "the connection is closed")
     h.drv.spawn = spawn
 
 
 LOST_SPAWN_TEXT = "앱 기동 응답 유실 (연결 끊김) → 재연결 시 재개, 앱이 멈춰 있으면 기기에서 강제 종료 후 재실행"
 
 
-@pytest.mark.parametrize("path", ["reconnect", "waiting", "abandoned"])
+@pytest.mark.parametrize("path", ["reconnect", "protocol-error", "waiting", "abandoned"])
 def test_app_whose_spawn_reply_was_lost_is_resumed_before_attaching(tmp_path, path):
     """기동 응답을 받지 못하면 pid 를 모른다: 다시 연결해 찾은 앱을 부착 전에 재개한다 (멈춘 앱을 '부착됨' 으로 표시하지 않는다)."""
     async def main() -> None:
@@ -2905,7 +3569,7 @@ def test_app_whose_spawn_reply_was_lost_is_resumed_before_attaching(tmp_path, pa
         cfg = {"mode": "spawn", "reconnect_delay": 5, **({"attach_timeout": 0.05} if path == "abandoned" else {})}
         h = Harness(tmp_path, steps, cfg=cfg)
         gate = asyncio.Event() if path == "abandoned" else None
-        _lose_spawn_reply(h, gate=gate)
+        _lose_spawn_reply(h, gate=gate, exc="ProtocolError" if path == "protocol-error" else "TransportError")
         if gate is None:
             await h.start(1.0)
         else:                                                                            # 기다리기를 그만둔 뒤에 연결이 끊긴다

@@ -12,7 +12,7 @@
 //
 // Runtime mirror of the static biometric tests (MASTG-TEST-0326..0330, AUTH-04/05/06 and CRYPTO-12 rows). Events carry items hints:
 // CryptoObject binding and confirmation to AUTH-04, device-credential fallback to AUTH-05, enrollment invalidation to AUTH-06, key
-// authentication parameters to CRYPTO-12. App-defined AuthenticationCallback subclasses are discovered among loaded classes and
+// authentication parameters to CRYPTO-12 (and to AUTH-05 when the device credential also unlocks the key). App-defined AuthenticationCallback subclasses are discovered among loaded classes and
 // rescanned every rescan_seconds. Nothing is bypassed or altered.
 (function () {
   const P = xr.params || {};
@@ -80,7 +80,7 @@
     if (!base) return found;
     const candidates = [];
     try {
-      Java.enumerateMethods("*!" + methodName).forEach(function (group) {
+      Java.enumerateMethods("*!" + methodName + "/u").forEach(function (group) {
         group.classes.forEach(function (c) { candidates.push(c.name); });
       });
     } catch (e) {
@@ -116,7 +116,12 @@
     });
     javaHook(cls, "setUserAuthenticationValidityDurationSeconds", function (args, ret, self) {
       const n = Number(args[0]);
-      bio(prefix + ".setUserAuthenticationValidityDurationSeconds", [alias(self), "seconds=" + n], n > 0 ? ["validity-positive"] : [], ["AUTH-04", "CRYPTO-12"]);
+      // Any value but -1 means setUserAuthenticationParameters(n, DEVICE_CREDENTIAL|BIOMETRIC_STRONG). -1 (biometric per use) is no AUTH-05
+      // observation: the base tag alone would count as a pass there.
+      const credential = n !== -1;
+      bio(prefix + ".setUserAuthenticationValidityDurationSeconds", [alias(self), "seconds=" + n],
+        (n > 0 ? ["validity-positive"] : []).concat(credential ? ["device-credential"] : []),
+        credential ? ["AUTH-04", "AUTH-05", "CRYPTO-12"] : ["AUTH-04", "CRYPTO-12"]);
     });
     if (typeof cls.setUserAuthenticationParameters !== "undefined") {
       javaHook(cls, "setUserAuthenticationParameters", function (args, ret, self) {
@@ -216,6 +221,8 @@
         try { Java.perform(scan); } catch (e) { xr.log("debug", "재탐색 실패: " + e); }
       }, RESCAN * 1000);
     }
+    xr.require(["android.security.keystore.KeyGenParameterSpec$Builder.setUserAuthenticationRequired"]);
+    if (Number(xr.apiLevel || 0) >= 28) xr.require(["android.hardware.biometrics.BiometricPrompt.authenticate"]);
     xr.progress("hooked", { hooked: hooked, failed: failed });
   });
 })();

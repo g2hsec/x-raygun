@@ -4,7 +4,7 @@
   실시간 경로는 http_proxy=:0 기록이며 그다음 키를 삭제 (settings delete 단독은 프록시 유지·재부팅 시 복원).
   USB 전송: adb reverse tcp:PORT tcp:PORT + 기기 프록시 127.0.0.1:PORT (MASTG-TECH-0011). 호스트 형식은 AOSP ProxyUtils 와 같은
   PROXY_HOST_RX (IPv6 리터럴 불가), 명령 문자열을 만들기 전에 검증.
-- 도달성 프로브: 기기 셸(mksh, /dev/tcp 미지원)에서 toybox nc -w 3 으로 HTTP/1.0 요청을 보내 상태 줄 해석 (-z 미사용, nc 부재 시
+- 도달성 프로브: 기기 셸(mksh, /dev/tcp 미지원)에서 toybox nc -w 3 으로 HTTP/1.0 요청을 보내 상태 줄 해석 (응답까지 입력 유지, -z 미사용, nc 부재 시
   /dev/tcp 대체 시도).
 - CA 식별: 표준 라이브러리 DER 해석 (subject_hash_old = 주체 DER 의 MD5 앞 4바이트 리틀엔디언 8자리, openssl -subject_hash_old 와
   동일), DER SHA-256 지문, 주체·발급자·유효기간, basicConstraints CA 플래그, keyUsage keyCertSign.
@@ -73,6 +73,9 @@ LAN_PLACEHOLDER = "<호스트 LAN 주소>"
 PROXY_KEYS: tuple[str, ...] = ("http_proxy", "global_http_proxy_host", "global_http_proxy_port", "global_http_proxy_exclusion_list",
                                "global_proxy_pac_url")
 PROBE_REQUEST = r"printf 'GET http://probe.invalid/ HTTP/1.0\r\nHost: probe.invalid\r\n\r\n'"
+# 요청 뒤에도 nc 의 입력을 열어 둔다. printf 만 연결하면 입력이 끝나는 즉시 nc 가 송신을 닫고, adb reverse 는 이를 연결 종료로 전달해 프록시가 응답하기 전에
+# 연결이 끊긴다 (Android 15 실기기 확인). sleep 은 배경으로 두어 응답을 받은 즉시 끝나게 한다.
+PROBE_INPUT = f"({PROBE_REQUEST}; sleep 3 2>/dev/null &)"
 CA_DOWNLOAD_URL: dict[str, str] = {"mitmproxy": "http://mitm.it", "burp": "http://burpsuite", "caido": "http://{listen}/ca.crt"}
 USER_STORE_NOTE = "사용자 저장소 CA 는 targetSdk 24 이상 앱에서 기본 미신뢰 (NSC user 앵커 또는 debuggable 빌드에서만 신뢰)"
 PERSISTENCE_NOTE = "시스템 CA 주입(tmpfs)은 재부팅 시 소멸 → 재부팅 후 재실행 필요"
@@ -360,7 +363,7 @@ def _now(now: float | None) -> float:
 
 
 def _iso(ts: float) -> str:
-    return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+    return datetime.fromtimestamp(ts, timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
 def validate_proxy_target(host: Any, port: Any) -> tuple[str, int]:
@@ -526,7 +529,8 @@ def device_state_path(evidence_dir: str | os.PathLike[str]) -> Path:
 
 
 def load_device_state(evidence_dir: str | os.PathLike[str]) -> dict[str, Any]:
-    """device_state.json → 사전 (없음·손상은 빈 상태). 키: proxy{original, applied, usb, time}, reverse[포트], ca_install{...}."""
+    """device_state.json → 사전 (없음·손상은 빈 상태). 키: device(proxy 와 reverse 를 적은 기기), proxy{original, applied, usb, time}, reverse[포트],
+    others{다른 기기: {proxy, reverse}}, ca_install{...}."""
     path = device_state_path(evidence_dir)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -538,6 +542,34 @@ def load_device_state(evidence_dir: str | os.PathLike[str]) -> dict[str, Any]:
     reverse = data.get("reverse")
     data["reverse"] = sorted({int(p) for p in reverse if isinstance(p, int) or str(p).isdigit()}) if isinstance(reverse, list) else []
     return data
+
+
+def _device_key(adb: Any) -> str:
+    """기기를 구분하는 값: USB 와 Wi-Fi 로 연결해도 같은 ro.serialno, 읽지 못하면 adb 시리얼."""
+    try:
+        serial = str(adb.shell("getprop ro.serialno") or "").strip()
+    except AdbError:
+        serial = ""
+    return serial if re.fullmatch(r"[\w.:-]{4,64}", serial) and serial != "unknown" else _device_label(adb)
+
+
+def _own_state(adb: Any, state: dict[str, Any]) -> dict[str, Any]:
+    """기록을 지금 연결한 기기의 것으로 바꾼다. 다른 기기의 프록시와 reverse 기록은 others 에 두고 그 기기를 다시 연결했을 때 쓴다:
+    기기를 바꾼 뒤의 proxy restore 가 앞 기기의 프록시 값을 넣지 않게 한다. 기기를 적지 않은 이전 기록은 지금 기기의 것으로 본다."""
+    key, owner = _device_key(adb), str(state.get("device") or "")
+    if not key:
+        return state
+    state["device"] = key
+    if owner in ("", key):
+        return state
+    others = dict(state.get("others") or {})
+    left = {name: state.pop(name) for name in ("proxy", "reverse") if state.get(name)}
+    if left:
+        others[owner] = left
+    state.update(others.pop(key, None) or {})
+    state.setdefault("reverse", [])
+    state["others"] = others
+    return state
 
 
 def save_device_state(evidence_dir: str | os.PathLike[str], state: dict[str, Any]) -> Path:
@@ -678,7 +710,7 @@ def android_proxy_probe(adb: Any, host: Any, port: Any, *, evidence_dir: str | o
     """기기 → 프록시 도달성: toybox nc -w 3 으로 HTTP/1.0 요청 후 상태 줄 해석 (nc 부재 시 /dev/tcp 대체 시도)."""
     bind_demo_device(adb, evidence_dir)
     host, port = validate_proxy_target(host, port)
-    cmd = f"{PROBE_REQUEST} | nc -w 3 {shell_quote(host)} {port} 2>&1 | head -c 300"
+    cmd = f"{PROBE_INPUT} | nc -w 3 {shell_quote(host)} {port} 2>&1 | head -c 300"
     try:
         out = adb.shell(cmd, timeout=15)
     except AdbError as e:
@@ -710,8 +742,8 @@ def android_proxy_set(adb: Any, host: Any, port: Any, *, usb: bool = False, evid
                       probe: bool = True) -> dict[str, Any]:
     """기기 전역 프록시 설정: (USB) adb reverse → settings put global http_proxy → 재확인 → 도달성 프로브.
 
-    usb=True 면 host 는 127.0.0.1 로 고정. evidence_dir 이 있으면 첫 기기 쓰기 전에 device_state.json 에 도구 적용 전 값(최초 기록만
-    유지)·적용 값·등록할 reverse 포트를 기록 (중단 후에도 xraygun proxy restore 가능). 실행 중 KeyboardInterrupt 는 이 호출 이전
+    usb=True 면 host 는 127.0.0.1 로 고정. evidence_dir 이 있으면 첫 기기 쓰기 전에 device_state.json 에 도구 적용 전 값(도구가 남긴 값을
+    사용자가 바꾸지 않은 동안 유지)·적용 값·등록할 reverse 포트를 기록 (중단 후에도 xraygun proxy restore 가능). 실행 중 KeyboardInterrupt 는 이 호출 이전
     값으로 되돌린 뒤 다시 전달.
     """
     bind_demo_device(adb, evidence_dir)
@@ -726,9 +758,11 @@ def android_proxy_set(adb: Any, host: Any, port: Any, *, usb: bool = False, evid
         existing = _reverse_list(adb) or []
         reverse_needed = not any(r["remote"] == f"tcp:{port}" for r in existing)
     if evidence_dir is not None:
-        state = load_device_state(evidence_dir)
+        state = _own_state(adb, load_device_state(evidence_dir))
         proxy = dict(state.get("proxy") or {})
-        proxy.setdefault("original", previous)                # 도구 적용 전 값은 최초 기록만 유지
+        now, left = previous.get("http_proxy"), proxy.get("applied")
+        if "original" not in proxy or not (_unset(now) and _unset(left)) and str(now or "").strip() != str(left or "").strip():
+            proxy["original"] = previous                      # 지금 값이 도구가 남긴 값(해제했으면 없음)과 다르면 그 뒤에 사용자가 바꾼 값이다
         proxy.update(applied=target, usb=usb, time=_iso(time.time()))
         state["proxy"] = proxy
         if reverse_needed:
@@ -816,7 +850,7 @@ def android_proxy_clear(adb: Any, *, evidence_dir: str | os.PathLike[str] | None
     cleared, host_after = _clear_global_proxy(adb)
     lines.append("전역 HTTP 프록시 해제 완료 (http_proxy=:0 기록 → 키 삭제)" if cleared
                  else f"전역 HTTP 프록시 해제 확인 실패: global_http_proxy_host={host_after} → 기기 재부팅 후 재확인")
-    state = load_device_state(evidence_dir) if evidence_dir is not None else {}
+    state = _own_state(adb, load_device_state(evidence_dir)) if evidence_dir is not None else {}
     targets = list(ports) if ports is not None else list(state.get("reverse") or [])
     removed = _remove_reverse(adb, targets, lines)
     if evidence_dir is not None:
@@ -833,6 +867,8 @@ def android_proxy_restore(adb: Any, state: dict[str, Any] | None, *, evidence_di
     """device_state.json 기준 복구: 도구 적용 전 http_proxy 값(없었으면 해제)과 도구가 등록한 adb reverse 제거."""
     bind_demo_device(adb, evidence_dir)
     state = dict(state or {})
+    if state.get("device"):
+        state = _own_state(adb, state)
     lines: list[str] = []
     proxy = state.get("proxy") or {}
     original = proxy.get("original") or {}
@@ -852,11 +888,15 @@ def android_proxy_restore(adb: Any, state: dict[str, Any] | None, *, evidence_di
             lines.append("전역 HTTP 프록시 복구: 미설정 (http_proxy=:0 기록 → 키 삭제)")
     else:
         lines.append("복구할 프록시 기록 없음 (device_state.json)")
+        if others := sorted(state.get("others") or {}):
+            lines.append(f"다른 기기의 기록 있음 ({', '.join(others)}) → 그 기기를 연결한 뒤 다시 실행")
     removed = _remove_reverse(adb, list(state.get("reverse") or []), lines)
     if state.get("ca_install"):
         lines.append("시스템 CA 주입 기록 존재 → xraygun ca uninstall 또는 재부팅으로 원복")
     if evidence_dir is not None:
         current = load_device_state(evidence_dir)
+        if current.get("device"):
+            current = _own_state(adb, current)
         current.pop("proxy", None)
         current["reverse"] = [p for p in current.get("reverse") or [] if p not in removed]
         save_device_state(evidence_dir, current)
@@ -979,7 +1019,8 @@ def android_ca_check(adb: Any, identity: CaIdentity, *, user: int = 0, state: di
         trust_label = CA_TRUST_KO.get(ca_trust, ca_trust)
     except ImportError:  # pragma: no cover - 트래픽 패키지 미설치 환경
         trust_label = ca_trust
-    lines.append(f"CA 신뢰 판정: ca_trust={ca_trust} ({trust_label}) → 캡처 세션 기록 (xraygun flows session update --ca-trust {ca_trust})"
+    # 값을 직접 지정하면 신뢰 단계만 저장되므로, 기기에서 확인한 CA 의 해시·지문까지 남는 auto 로 안내한다 (flow.pinning 의 CA 확인 기록)
+    lines.append(f"CA 신뢰 판정: ca_trust={ca_trust} ({trust_label}) → 캡처 세션 기록 (xraygun flows session update --ca-trust auto)"
                  if ca_trust != "unknown" else "CA 신뢰 판정: ca_trust=unknown (확인 불가) → 루트 셸 확보 후 재확인 또는 --ca-trust 직접 지정")
     install = (state or {}).get("ca_install") if isinstance(state, dict) else None
     if isinstance(install, dict) and install.get("boot_id"):
@@ -1081,6 +1122,7 @@ def android_ca_install_script(identity: CaIdentity, sdk: int | None, zygote_pids
         "}",
         'unmount_all "$APEX"',
         'unmount_all "$SYS"',
+        'trap \'rm -rf "$COPY"; echo "XRAYGUN_CA_INSTALL_FAIL: 중간 단계 실패"\' EXIT',
         'mkdir -p "$COPY"',
         'chmod 700 "$COPY"',
         'rm -rf "$COPY"/*',
@@ -1090,7 +1132,7 @@ def android_ca_install_script(identity: CaIdentity, sdk: int | None, zygote_pids
         '  cp "$SYS"/* "$COPY"/',
         "fi",
         "# 마운트 이후 단계 실패 시 tmpfs 해제 → 원래 저장소 복귀 (빈 tmpfs 는 기기 전체 TLS 실패 유발)",
-        'trap \'umount -l "$SYS" 2>/dev/null; echo "XRAYGUN_CA_INSTALL_FAIL: 중간 단계 실패, tmpfs 해제"\' EXIT',
+        'trap \'umount -l "$SYS" 2>/dev/null; rm -rf "$COPY"; echo "XRAYGUN_CA_INSTALL_FAIL: 중간 단계 실패, tmpfs 해제"\' EXIT',
         'mount -t tmpfs tmpfs "$SYS"',
         'mv "$COPY"/* "$SYS"/',
         f'cp "$CA" "$SYS"/{identity.hash}.0',
@@ -1159,6 +1201,7 @@ def _uninstall_script(zygote_pids: list[int] | tuple[int, ...]) -> str:
         "done",
         'unmount_all "$APEX"',
         'unmount_all "$SYS"',
+        f"rm -rf {DEVICE_TMP}/xraygun-ca-copy",
         'LEFT=$(grep -c -E " ($APEX|$SYS) " /proc/self/mountinfo || true)',
         f'echo "{UNINSTALL_MARK} remaining:$LEFT"',
     ]) + "\n"
@@ -1320,7 +1363,7 @@ def android_ca_install(adb: Any, identity: CaIdentity, token: str, *, evidence_d
     log_path.write_text("\n".join(header) + "\n", encoding="utf-8")
     log_ref = _evidence_ref(evidence_dir, log_path)
     try:
-        adb.shell(f"rm -f {INSTALL_SCRIPT}")
+        adb.shell(f"rm -f {INSTALL_SCRIPT} {remote_hash}")        # 인증서는 시스템 저장소에 복사했으므로 보낸 파일은 남기지 않는다
     except AdbError:
         pass
     check = android_ca_check(adb, identity, user=user)

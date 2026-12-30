@@ -55,6 +55,7 @@ items:
       - name: source.grep
         params:
           mode: match_is_fail
+          support_only: true
           fail_summary: 민감 데이터 평문 저장 API 사용 흔적 → 기기 접근 시 자격증명·개인정보 직접 노출
           pass_summary: 민감 키 저장 패턴 없음 → 저장 API 사용 범위는 수동 확인
           patterns:
@@ -133,6 +134,7 @@ items:
       - name: source.grep
         params:
           mode: match_is_fail
+          support_only: true
           fail_summary: 취약 암호 알고리즘·운용 모드 사용 흔적 → 암호문 복호화·변조 가능
           pass_summary: 취약 알고리즘 참조 없음 → 키 관리 방식은 수동 확인
           patterns:
@@ -184,6 +186,7 @@ items:
       - name: source.grep
         params:
           mode: match_is_fail
+          support_only: true
           fail_summary: 인증서·호스트명 검증 우회 구현 흔적 → 중간자 공격으로 전송 데이터 도청·변조 가능
           pass_summary: 검증 우회 패턴 없음 → 프록시 실증으로 확인
           patterns:

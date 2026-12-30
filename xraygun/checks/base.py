@@ -1,6 +1,7 @@
 """자동 점검 플러그인 공통 인터페이스 및 레지스트리."""
 from __future__ import annotations
 
+import functools
 import os
 import threading
 from dataclasses import dataclass, field
@@ -125,12 +126,70 @@ def passed(summary: str, evidence: list[str] | None = None, **data: Any) -> Chec
     return CheckResult(status="pass", summary=summary, evidence=evidence or [], data=data)
 
 
+SUPPORT_KEY = "support_only"      # CheckResult.data 표시: 이 pass 는 보조 근거이며 단독으로 항목을 양호로 만들지 않는다
+
+
+def supported(summary: str, evidence: list[str] | None = None, **data: Any) -> CheckResult:
+    """보조 근거 pass: 관측 범위에서 발견되지 않음, 다른 점검의 결과로 확정해야 하는 정적 패턴 미발견, 일부 대상만 본 긍정 관측.
+
+    행 상태는 pass 이지만 항목 집계(Engine._aggregate)는 확정 근거 pass 가 하나도 없으면 항목을 확인필요로 둔다.
+    점검하지 못한 범위가 분명한 경우(파일 미해석, 스크립트 미적용, 코드 미확보 등)는 이 함수가 아니라 review 를 쓴다.
+    """
+    data[SUPPORT_KEY] = True
+    return passed(summary, evidence, **data)
+
+
+def is_support_only(result: Any) -> bool:
+    """결과(dict 또는 CheckResult)가 보조 근거 pass 인지."""
+    get = result.get if isinstance(result, dict) else lambda k: getattr(result, k, None)
+    data = get("data")
+    return get("status") == "pass" and isinstance(data, dict) and bool(data.get(SUPPORT_KEY))
+
+
+# 판정 규칙의 버전. 같은 앱을 점검해도 pass 의 의미나 결과가 달라지는 변경을 하면 1 올린다: 플러그인이 pass·보조 근거·review 를 나누는 기준,
+# 내장 체크리스트 행의 params(support_only, 패턴 등), 엔진의 집계 규칙. 문구·표시만 바꾸면 올리지 않는다.
+# 엔진은 결과 행마다 이 값을 저장하고, 값이 다른 행의 pass 는 그 행을 다시 실행할 때까지 양호의 근거로 쓰지 않는다 (Engine._reassess).
+# 5: 문장으로 적은 자격증명과 로그의 INSERT 문 값을 찾음, 화면에 보이지 않는 창의 FLAG_SECURE 를 세지 않음, 명시적 Intent 만 관측한 행은 미관측으로 봄,
+#    후킹 메시지를 수집 상한에서 버린 행의 미관측은 양호의 근거가 아님
+# 6: 시크릿 이름의 주소·경로·알고리즘 이름은 자격증명으로 세지 않음, 공개용 앱 키와 라이브러리의 개인키는 확인필요, 요청의 머리글에 넣는 Google 서버 키를 찾음
+# 7: 등록·학습한 시험 값과 같은 값, 로마자로 적은 한국어와 줄임 이름, 프로젝트가 지정한 이름을 찾음, 뜻을 알 수 없는 이름의 임의 값이 있으면 양호가 아니라 확인필요
+# 8: 상태·날짜·가린 값은 세지 않고 암호문·해시로 보이는 값, 이름 없는 번호, 기기 안·에뮬레이터 주소만의 평문 허용은 확인필요, FLAG_SECURE 는 본 화면을 모두 기록해
+#    민감 화면의 미설정만 취약, 소스 검색은 디버그 빌드에서만 실행하는 로그와 자격증명이 아닌 토큰을 취약으로 세지 않음
+# 9: 로그의 암호화·해시 이름에 적은 읽을 수 있는 값(enc_pin=123456)은 취약, 비밀번호 이름의 해시와 암호문은 확인필요. 기기 파일은 암호화 이름에 그대로 적은 번호와 키를 취약으로 봄
+RULES_VERSION = 11
+
+STALE_KEY = "stale"               # 저장된 결과 행의 표시 문구 (예: 이전 빌드 결과). 현재 앱·판정 기준에서 나온 결과이면 키가 없다
+
+
+def is_proof(result: dict[str, Any]) -> bool:
+    """항목을 양호로 만들 수 있는 행인지: 보조 근거가 아니고 현재 앱·판정 기준에서 실행한 pass."""
+    return result.get("status") == "pass" and not is_support_only(result) and not result.get(STALE_KEY)
+
+
 def failed(summary: str, evidence: list[str] | None = None, **data: Any) -> CheckResult:
     return CheckResult(status="fail", summary=summary, evidence=evidence or [], data=data)
 
 
 def review(summary: str, evidence: list[str] | None = None, **data: Any) -> CheckResult:
     return CheckResult(status="review", summary=summary, evidence=evidence or [], data=data)
+
+
+# 검색 점검(source.grep, ios.binary_strings, secrets.scan)이 무엇이든 찾은 건수를 적는 data 의 키. 센 일치(counts) 말고도 라이브러리·주석·시험 소스의 일치, 안전한지 알 수
+# 없는 호출, 네이티브 코드의 이름, 링크된 시스템 프레임워크, 키 저장소와 키 후보 문자열은 점검자가 열어 볼 자리이다
+FOUND_KEYS = ("library_hits", "framework_hits", "review_hits", "usage_hits", "aside_hits", "doubt_hits", "excluded_hits", "native_hits", "linked",
+              "containers", "candidates")
+
+
+def searched(fn: CheckFn) -> CheckFn:
+    """코드에서 찾아보는 점검: 나온 것이 하나도 없는 결과에 quiet 를 적는다. '흔적 없음' 은 앱에 대해 알려 주는 것이 없으므로 근거로 보이지 않는다.
+    판정은 바꾸지 않는다. 일치가 없다는 사실로 취약인 결과와 검색하지 못한 결과(암호화된 실행 파일, 설정 오류)는 그대로 보인다."""
+    @functools.wraps(fn)
+    def run(ctx: CheckContext, params: dict[str, Any]) -> CheckResult:
+        res = fn(ctx, params)
+        found = [*(res.data.get("counts") or {}).values(), *(res.data.get(key) for key in FOUND_KEYS)]
+        res.quiet = res.status in ("pass", "review") and "counts" in res.data and not any(found)
+        return res
+    return run
 
 
 def skipped(summary: str, **data: Any) -> CheckResult:

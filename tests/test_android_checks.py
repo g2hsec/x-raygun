@@ -9,11 +9,14 @@ if str(ROOT) not in sys.path:  # 패키지를 설치하지 않은 환경에서�
     sys.path.insert(0, str(ROOT))
 
 import hashlib
+import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -23,11 +26,12 @@ from xraygun.checks import REGISTRY, CheckContext, get_check
 from xraygun.checks.adb import (ACCESS_ADB_ROOT, ACCESS_RUN_AS, ACCESS_SU_0, ACCESS_SU_C, USER_KEY, Adb, AdbError, _read_args,
                                 _run_tool, apk_signer, app_pid, app_pids, base_apk, build_artifact, data_dir_commands, decompile,
                                 devtools_sockets, is_config_split, mask_match, parse_datastore_preferences, parse_version_info,
-                                pull_apk, read_failure_text, scan_sensitive, sensitive_name)
+                                pull_apk, read_data_file, read_failure_text, scan_sensitive, sensitive_name)
 from xraygun.checks.android_extra import (DATA_DIR_MARK, DIRS_MARK, PNG_MAGIC, clip_items, db_entries, parse_network_proxies,
                                          sensitive_tables, wal_files)
 from xraygun.checks.android_manifest import DANGEROUS_PERMISSIONS, RUNTIME_DANGEROUS_PERMISSIONS, SPECIAL_PERMISSIONS
-from xraygun.checks.demo import CLIPBOARD_REDACTED, DATASTORE_PB, LOG_LEAK, PKG, DemoAdb, demo_wal_bytes
+from xraygun.checks.android_storage import read_script
+from xraygun.checks.demo import CLIPBOARD_REDACTED, DATASTORE_PB, LOG_LEAK, PKG, DemoAdb, SimStorage, demo_wal_bytes
 from xraygun.config import demo_project
 from xraygun.models import CheckItem, Target
 
@@ -52,6 +56,20 @@ def make_ctx(target: Target, adb=None, evidence_dir: str | None = None, state: d
     item = CheckItem(id="TEST-01", group="TEST", title="테스트 항목", platform=["android"])
     return CheckContext(target=target, item=item, state={} if state is None else state, adb=adb,
                         evidence_dir=evidence_dir)
+
+
+def plain_db() -> bytes:
+    """민감 정보가 없는 작은 SQLite 파일."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "plain.db"
+        conn = sqlite3.connect(path)
+        try:
+            conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+            conn.execute("INSERT INTO notes VALUES (1, 'grocery list')")
+            conn.commit()
+        finally:
+            conn.close()
+        return path.read_bytes()
 
 
 def run(name: str, ctx: CheckContext, params: dict | None = None):
@@ -90,12 +108,21 @@ def write_res_xml(target: Target, name: str, content: str) -> Path:
 
 
 class FakeAdb:
-    """명령 → 응답 매핑(부분 일치, 선언 순서)으로 동작하는 최소 adb 스텁. 값이 예외이면 raise."""
+    """명령 → 응답 매핑(부분 일치, 선언 순서)으로 동작하는 최소 adb 스텁. 값이 예외이면 raise.
+
+    files 를 주면 매핑에 없는 저장소 목록·읽기 스크립트에 가상 파일 시스템(SimStorage)으로 응답한다.
+    상대 경로는 앱 데이터 디렉터리 기준이며, user 는 그 디렉터리의 Android 사용자다.
+    """
 
     description = "fake"
 
     def __init__(self, shell: dict | None = None, exec_out: dict | None = None, jdwp: list[int] | None = None,
-                 available: tuple[bool, str] = (True, "ok")):
+                 available: tuple[bool, str] = (True, "ok"), files: dict[str, bytes] | None = None, user: int = 0, **storage):
+        self.home = f"/data/user/{user}/{PKG}" if user else f"/data/data/{PKG}"
+        full = {(k if k.startswith("/") else f"{self.home}/{k}"): v for k, v in (files or {}).items()}
+        if "modes" in storage:
+            storage["modes"] = {f"{self.home}/{k}": v for k, v in storage["modes"].items()}
+        self.storage = SimStorage(full, **storage) if files is not None else None
         self.shell_map = list((shell or {}).items())
         self.exec_map = list((exec_out or {}).items())
         self.jdwp_pids = list(jdwp or [])
@@ -112,7 +139,17 @@ class FakeAdb:
                 if isinstance(val, Exception):
                     raise val
                 return val
+        if self.storage and "XG-CALLS" in cmd:
+            words = shlex.split(cmd) if cmd.startswith(("run-as ", "su ")) else [cmd]
+            mark = f"{DATA_DIR_MARK}\n" if DATA_DIR_MARK in cmd else ""
+            return mark + self._stored(words).decode("utf-8", "replace")
         return ""
+
+    def _stored(self, words: list[str]) -> bytes:
+        """앱 권한(run-as)은 /data, su 와 root 셸은 전체, 그 외 셸은 외부 저장소만 볼 수 있다."""
+        inside = words[0] == "run-as" or "cd /data/" in words[-1]
+        visible = "/data/" if words[0] == "run-as" else "/" if words[0] == "su" or inside else "/s"
+        return self.storage.reply(words[-1], self.home if inside else "/", visible)
 
     def exec_out(self, args: list[str], timeout: int = 60) -> bytes:
         joined = " ".join(args)
@@ -121,6 +158,8 @@ class FakeAdb:
                 if isinstance(val, Exception):
                     raise val
                 return val
+        if self.storage and "XG-CALLS" in joined:
+            return self._stored(args)
         return b""
 
     def jdwp(self, timeout: float = 3.0) -> list[int]:
@@ -324,11 +363,11 @@ def test_nsc_expired_pin_set_fails(tmp_path):
     assert res.status == "fail" and "pin-set 만료" in res.summary
 
 
-def test_nsc_no_base_config_below_28_review(tmp_path):
+def test_nsc_no_base_config_below_28_fails_on_the_platform_default(tmp_path):
     t = write_manifest(tmp_path, app_attrs='android:networkSecurityConfig="@xml/nsc"', target_sdk=27)
     write_res_xml(t, "nsc", "<network-security-config><domain-config><domain>a.example.com</domain></domain-config></network-security-config>")
     res = run("manifest.nsc", make_ctx(t))
-    assert res.status == "review" and "base-config 미선언" in res.summary
+    assert res.status == "fail" and "base-config 미선언" in res.summary and "평문 통신 기본 허용" in res.summary
 
 
 def test_nsc_unused_review(tmp_path):
@@ -428,9 +467,12 @@ def test_allow_backup_demo_fails(demo_target):
 
 
 def test_allow_backup_false_passes(tmp_path):
-    t = write_manifest(tmp_path, app_attrs='android:allowBackup="false"')
+    """targetSdk 30 이하는 allowBackup=false 가 모든 경로를 막는다. 31 이상은 기기 간 전송이 남으므로 확인필요 (A1)."""
+    t = write_manifest(tmp_path, app_attrs='android:allowBackup="false"', target_sdk=30)
     res = run("manifest.allow_backup", make_ctx(t))
     assert res.status == "pass" and 'allowBackup="false"' in res.summary
+    res = run("manifest.allow_backup", make_ctx(write_manifest(tmp_path / "b", app_attrs='android:allowBackup="false"', target_sdk=33)))
+    assert res.status == "review" and "기기 간 전송" in res.summary
 
 
 def test_allow_backup_unspecified_without_rules_fails(tmp_path):
@@ -493,7 +535,8 @@ def test_exported_demo_fails_with_weak_permission_and_broad_grant(demo_target):
     res = run("manifest.exported", make_ctx(demo_target))
     assert res.status == "fail"
     assert any(n.endswith("TransferActivity") for n in res.data["unprotected"])
-    assert any(n.endswith("DeepLinkActivity") for n in res.data["unprotected"])
+    assert any(n.endswith("DeepLinkActivity") for n in res.data["open_entries"])      # 링크 전용 화면은 확인필요로만 기록
+    assert not any(n.endswith("DeepLinkActivity") for n in res.data["unprotected"])
     assert any(n.endswith("PushReceiver") for n in res.data["weak"])
     assert any(n.endswith("LegacyAccountProvider") for n in res.data["broad_grant"])
     joined = "\n".join(res.evidence)
@@ -524,7 +567,7 @@ def test_exported_dangerous_permission_fails(tmp_path):
 
 
 def test_exported_external_permission_review(tmp_path):
-    body = '<service android:name=".JobService" android:exported="true" android:permission="android.permission.BIND_JOB_SERVICE"/>'
+    body = '<service android:name=".JobService" android:exported="true" android:permission="com.partner.hub.permission.BIND_JOB"/>'
     res = run("manifest.exported", make_ctx(write_manifest(tmp_path, body=body)))
     assert res.status == "review" and "외부 정의" in res.summary
 
@@ -662,17 +705,20 @@ def test_sqlite_demo_fails(demo_target, demo_adb):
     assert "CREATE TABLE users" in joined and "password" in joined and "[JWT]" in joined
     assert "run-as" in joined
     assert res.data["databases"] == ["app.db"] and res.data["wal"] == ["app.db-wal"] and res.data["user"] == 0
-    assert "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkRlbW8ifQ" not in joined  # 마스킹
-    # WAL 프레임(체크포인트 전 기록)도 스캔: WAL 에만 있는 세션 토큰이 마스킹되어 증적에 남는다
+    assert "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkRlbW8ifQ" in joined  # 원문 표시
+    # WAL 프레임(체크포인트 전 기록)도 스캔: WAL 에만 있는 세션 토큰이 증적에 남는다
     assert any("app.db:" in e and "wal 포함(" in e for e in res.evidence)
-    assert "[토큰/키] refresh_token=rt_w" in joined and "rt_wal_5f4e3d2c1b0a9f8e7d6c5b4a39281706" not in joined
+    assert "[토큰/키] refresh_token=rt_wal_5f4e3d2c1b0a9f8e7d6c5b4a39281706" in joined
     assert res.evidence[0] == f"접근 방식: {ACCESS_RUN_AS}, Android 사용자 0(pm list packages 탐지)"
 
 
 def test_sqlite_no_db_passes():
-    adb = FakeAdb(shell={"run-as": f"{DATA_DIR_MARK}\n"})
+    adb = FakeAdb(files={"shared_prefs/app.xml": b"<map></map>"})
     res = run("adb.sqlite_scan", make_ctx(android_target(), adb=adb))
     assert res.status == "pass" and "DB 파일 없음" in res.summary
+    # 저장된 파일이 하나도 없으면 아직 판정할 것이 없는 상태다
+    res = run("adb.sqlite_scan", make_ctx(android_target(), adb=FakeAdb(files={})))
+    assert res.status == "review" and "저장한 파일 없음" in res.summary
 
 
 def test_sqlite_access_denied_review():
@@ -688,8 +734,7 @@ def test_sqlite_silent_failure_without_marker_review():
 
 
 def test_sqlite_falls_back_to_su():
-    adb = FakeAdb(shell={"run-as": AdbError("not debuggable"), "su -c": f"{DATA_DIR_MARK}\nsecure.db\n"},
-                  exec_out={"su -c": b"\x13\x37garbage-no-header" * 8})
+    adb = FakeAdb(shell={"run-as": AdbError("not debuggable")}, files={"databases/secure.db": b"\x13\x37garbage-no-header" * 8})
     res = run("adb.sqlite_scan", make_ctx(android_target(), adb=adb))
     # SQLite 헤더 부재만으로 노출 없음을 단정하지 않는다 (SQLCipher 인지 Realm·JSON 등 다른 형식인지 수동 확인)
     assert res.status == "review" and "비 SQLite 형식 → SQLCipher 여부·파일 형식 수동 확인" in res.summary
@@ -704,21 +749,26 @@ def test_sqlite_clean_db_passes(tmp_path):
     conn.execute("INSERT INTO notes VALUES (1, 'grocery list')")
     conn.commit()
     conn.close()
-    adb = FakeAdb(shell={"run-as": f"{DATA_DIR_MARK}\nnotes.db\nnotes.db-journal\n"}, exec_out={"notes.db": db.read_bytes()})
+    adb = FakeAdb(files={"databases/notes.db": db.read_bytes(), "databases/notes.db-journal": b""})
     res = run("adb.sqlite_scan", make_ctx(android_target(), adb=adb))
     assert res.status == "pass" and "민감 패턴·민감 컬럼 없음" in res.summary
     assert res.data["databases"] == ["notes.db"]
 
 
-def test_sqlite_sensitive_column_only_fails(tmp_path):
+def test_sqlite_sensitive_column_fails_only_with_stored_values(tmp_path):
     db = tmp_path / "x.db"
     conn = sqlite3.connect(db)
     conn.execute("CREATE TABLE IF NOT EXISTS \"members\" (id INTEGER PRIMARY KEY, pin_code TEXT, nickname TEXT)")
     conn.commit()
+    empty = db.read_bytes()
+    conn.execute("INSERT INTO members VALUES (1, 'zq81', 'x')")
+    conn.commit()
     conn.close()
-    adb = FakeAdb(shell={"run-as": f"{DATA_DIR_MARK}\nx.db\n"}, exec_out={"x.db": db.read_bytes()})
-    res = run("adb.sqlite_scan", make_ctx(android_target(), adb=adb))
+    res = run("adb.sqlite_scan", make_ctx(android_target(), adb=FakeAdb(files={"databases/x.db": db.read_bytes()})))
     assert res.status == "fail" and any("members: 민감 컬럼 pin_code" in e for e in res.evidence)
+    # 행이 없으면 저장된 비밀값도 없다: 기능 수행 후 다시 볼 항목으로 남긴다
+    res = run("adb.sqlite_scan", make_ctx(android_target(), adb=FakeAdb(files={"databases/x.db": empty})))
+    assert res.status == "review" and any("members: 민감 컬럼 pin_code" in e for e in res.evidence)
 
 
 def test_sqlite_max_bytes_truncation(demo_target, demo_adb):
@@ -733,26 +783,23 @@ def test_sqlite_max_bytes_truncation(demo_target, demo_adb):
 def test_file_permissions_demo_fails(demo_target, demo_adb):
     res = run("adb.file_permissions", make_ctx(demo_target, adb=demo_adb))
     assert res.status == "fail", res.summary
-    assert any("debug_report.txt" in w and "world-readable" in w for w in res.data["world"])
+    assert any("debug_report.txt" in w and "world-readable" in w for w in res.data["shut"]) and res.data["world"] == []      # 앱 데이터 디렉터리가 0700 이다
     assert any(e.endswith("export_accounts.csv") for e in res.data["external"])
     assert any("디렉터리:" in e and "shared_prefs" in e for e in res.evidence)
 
 
 def test_file_permissions_clean_passes():
-    listing = f"{DATA_DIR_MARK}\n{DIRS_MARK}\ndrwx------ 2 u0_a1 u0_a1 4096 2024-05-01 10:00 files\n"
-    adb = FakeAdb(shell={"/sdcard/": "", "run-as": listing})
-    res = run("adb.file_permissions", make_ctx(android_target(), adb=adb))
+    res = run("adb.file_permissions", make_ctx(android_target(), adb=FakeAdb(files={"files/a.txt": b"x"})))
     assert res.status == "pass", res.summary
     assert res.data["world"] == [] and res.data["external"] == []
 
 
 def test_file_permissions_external_only_review():
-    listing = f"{DATA_DIR_MARK}\n{DIRS_MARK}\n"
-    ext = f"/sdcard/Android/data/{PKG}/files:\n-rw-rw---- 1 u0_a1 media_rw 10 2024-05-01 10:00 report.csv\n"
-    adb = FakeAdb(shell={"/sdcard/": ext, "run-as": listing})
+    report = f"/sdcard/Android/data/{PKG}/files/report.csv"
+    adb = FakeAdb(files={"files/a.txt": b"x", report: b"item,count\na,1\n"})
     res = run("adb.file_permissions", make_ctx(android_target(), adb=adb))
     assert res.status == "review" and "외부 저장소" in res.summary
-    assert res.data["external"] == [f"/sdcard/Android/data/{PKG}/files/report.csv"]
+    assert res.data["external"] == [report] and res.data["external_hits"] == 0
 
 
 def test_file_permissions_denied_review():
@@ -762,20 +809,23 @@ def test_file_permissions_denied_review():
 
 
 def test_file_permissions_ls_lr_fallback_detects_world_writable():
-    class Fallback(FakeAdb):
-        def shell(self, cmd, timeout=20):
-            self.commands.append(cmd)
-            if "/sdcard/" in cmd:
-                return ""
-            if "find" in cmd:
-                return f"{DATA_DIR_MARK}\n{DIRS_MARK}\n"  # find -perm 미지원: 결과 없음
-            if "ls -lR" in cmd:
-                return f"{DATA_DIR_MARK}\n./files:\n-rw-rw-rw- 1 u u 10 2024-05-01 10:00 open.txt\n"
-            return ""
-
-    res = run("adb.file_permissions", make_ctx(android_target(), adb=Fallback()))
+    adb = FakeAdb(files={"files/open.txt": b"0123456789"}, modes={"files/open.txt": "-rw-rw-rw-", "": "drwxr-x--x"}, has_stat=False)   # stat -c 미지원 기기
+    res = run("adb.file_permissions", make_ctx(android_target(), adb=adb))
     assert res.status == "fail"
-    assert res.data["world"] == ["-rw-rw-rw- ./files/open.txt (world-readable/writable)"]
+    assert res.data["world"] == ["-rw-rw-rw- files/open.txt (world-readable/writable)"]
+    assert any("ls -laR" in c for c in adb.commands)
+
+
+@pytest.mark.parametrize("modes, wanted", [({"": "drwx------"}, "review"), ({"": "drwxr-x--x"}, "fail"), ({"": "drwxrwxrwt"}, "fail"), ({"": "drwxr-x--x", "files/": "drwxrwx---"}, "review")],
+                         ids=["home 0700", "home 0751", "home 1777", "files 0770"])
+@pytest.mark.parametrize("has_stat", [True, False], ids=["stat", "ls"])
+def test_a_world_readable_file_needs_folders_other_apps_can_enter(modes, wanted, has_stat):
+    adb = FakeAdb(files={"files/open.txt": b"0123456789"}, modes={"files/open.txt": "-rw-rw-r--", **modes}, has_stat=has_stat)
+    res = run("adb.file_permissions", make_ctx(android_target(), adb=adb))
+    line = "-rw-rw-r-- files/open.txt (world-readable)"
+    assert res.status == wanted and (res.data["world"], res.data["shut"]) == (([line], []) if wanted == "fail" else ([], [line])), res.summary
+    if wanted == "review":
+        assert "진입 권한 없음" in res.summary and any(line in e for e in res.evidence)
 
 
 # ---------------------------------------------------------------------------
@@ -787,12 +837,15 @@ def test_clipboard_demo_fails_and_accumulates(demo_target, demo_adb):
     res = run("adb.clipboard", make_ctx(demo_target, adb=demo_adb, state=state))
     assert res.status == "fail" and res.data["total"] == 1 and res.data["new"] == 1
     joined = "\n".join(res.evidence)
-    assert "[카드번호]" in joined and "1234-5678-9012-3456" not in joined  # 마스킹
+    assert "[계좌번호] 1234-5678-9012-3456" in joined  # 원문 표시. 앱이 복사하면서 적은 이름으로 값의 뜻을 안다
     assert "label=계좌번호" in joined
     demo_adb._tick = lambda: 1  # 다음 구간: 무해한 텍스트
     res2 = run("adb.clipboard", make_ctx(demo_target, adb=demo_adb, state=state))
     assert res2.status == "fail" and res2.data["new"] == 0 and res2.data["total"] == 1
     assert any("조회 2회" in e for e in res2.evidence)
+
+
+CLIP_OWNER = f"  mPrimaryClipPackage={PKG}\n"        # 점검 대상 앱이 복사한 클립보드
 
 
 def test_clipboard_empty_passes():
@@ -815,9 +868,17 @@ def test_clipboard_unavailable_review():
 
 
 def test_clipboard_custom_patterns():
-    adb = FakeAdb(shell={"dumpsys clipboard": 'ClipData { text/plain {T:otp 482913} }\n'})
+    adb = FakeAdb(shell={"dumpsys clipboard": 'ClipData { text/plain {T:otp 482913} }\n' + CLIP_OWNER})
     res = run("adb.clipboard", make_ctx(android_target(), adb=adb), {"patterns": [{"regex": r"otp \d{6}", "desc": "OTP"}]})
     assert res.status == "fail" and any("[OTP]" in e for e in res.evidence)
+
+
+@pytest.mark.parametrize("number", ["010-1234-5678", "+82 10-1234-5678", "010.1234.5678"])
+def test_clipboard_phone_number_alone_is_left_to_check_in_every_spelling(number):
+    """앱이 고객센터 번호를 복사해 줄 수도 있다. 비밀번호와 함께 복사한 글은 번호가 있어도 취약이다."""
+    def copied(text: str):
+        return run("adb.clipboard", make_ctx(android_target(), adb=FakeAdb(shell={"dumpsys clipboard": f"ClipData {{ text/plain {{T:{text}}} }}\n" + CLIP_OWNER})))
+    assert copied(number).status == "review" and copied(f"{number} password: Hong!234").status == "fail"
 
 
 # ---------------------------------------------------------------------------
@@ -847,6 +908,54 @@ def test_screenshot_uses_target_evidence_dir(demo_adb, tmp_path):
 def test_screenshot_skips_without_evidence_dir(demo_adb):
     res = run("adb.screenshot", make_ctx(android_target(), adb=demo_adb, evidence_dir=None))
     assert res.status == "skip"
+
+
+def test_apk_manifest_loading_silences_androguard_debug_logs(monkeypatch, capfd):
+    """실기기 회귀: androguard 의 DEBUG 로그(APK 1개에 약 2만 줄)가 serve 콘솔을 덮어 세션 안내가 보이지 않았다."""
+    apk_module, loguru = pytest.importorskip("androguard.core.apk"), pytest.importorskip("loguru")
+    from xraygun.checks.android_manifest import load_manifest_from_apk
+
+    class NoisyApk:
+        def __init__(self, path):
+            namespace = {"__name__": "androguard.core.axml", "logger": loguru.logger}
+            exec("logger.debug('noisy-line')", namespace)
+            raise ValueError("stop")
+    monkeypatch.setattr(apk_module, "APK", NoisyApk)
+    loguru.logger.enable("androguard")
+    with pytest.raises(ValueError, match="stop"):
+        load_manifest_from_apk("app.apk")
+    assert "noisy-line" not in capfd.readouterr().err
+
+
+def test_screenshot_does_not_save_the_screen_of_another_app(tmp_path):
+    """실기기 회귀: 점검 앱이 종료되면 전면에 남은 다른 앱의 화면이 증적으로 저장됐다 → 포커스 창이 점검 앱의 것이 아니면 캡처하지 않는다.
+    포커스를 알 수 없거나 앱을 특정할 수 없는 팝업 창이면 종전처럼 캡처한다. Android 9 이하는 포커스 줄을 dumpsys window windows 에만 적는다."""
+    commands = []
+
+    def capture(focus):
+        adb = FakeAdb(shell={"dumpsys window displays": focus}, exec_out={"screencap": PNG_MAGIC + b"x" * 64})
+        res = run("adb.screenshot", make_ctx(android_target(), adb=adb, evidence_dir=str(tmp_path / "ev")))
+        commands.extend(c for c in adb.commands if "mCurrentFocus" in c)
+        return res, len(list(tmp_path.rglob("*.png")))
+    res, saved = capture("  mCurrentFocus=Window{98d6a54 u0 com.example.messenger/com.example.messenger.Main}\n")
+    assert res.status == "review" and res.summary == "다른 앱 화면이 전면에 있음 → 점검 앱을 전면에 띄운 뒤 재점검" and saved == 0
+    assert "com.example.messenger" not in json.dumps(res.evidence) and not res.data.get("files")
+    assert len(commands) == 1 and "dumpsys window windows" in commands[0]
+    old = "  mFocusedApp=AppWindowToken{3a6 token=Token{1f u0 com.example.messenger/.Main t7}}\n"
+    assert capture("  mCurrentFocus=Window{1a u0 Pop-Up Window}\n" + old)[1] == 0                    # Android 9 의 포커스 앱 표기
+    ours = f"  mFocusedApp=ActivityRecord{{56011d8 u0 {PKG}/.MainActivity t6}}\n"
+    other = "  mFocusedApp=ActivityRecord{56011d8 u0 com.example.messenger/.Main t7}\n"
+    assert capture("  mCurrentFocus=Window{98d6a54 u0 NotificationShade}\n" + ours)[1] == 0          # 알림창·잠금 화면은 앱 위를 덮는다
+    assert capture("  mCurrentFocus=Window{1a u0 Pop-Up Window}\n" + other)[1] == 0
+    assert capture("  mCurrentFocus=Window{1a u0 AtchDlg:com.example.messenger/com.example.messenger.Main}\n" + other)[1] == 0
+    for count, focus in enumerate([f"  mCurrentFocus=Window{{1a u0 {PKG}/{PKG}.MainActivity}}\n", f"  mCurrentFocus=Window{{1a u0 {PKG}}}\n",
+                                   "  mCurrentFocus=Window{1a u0 PopupWindow:9c1}\n", "  mCurrentFocus=null\n", "", AdbError("dumpsys 실패"),
+                                   "  mCurrentFocus=Window{1a u0 Pop-Up Window}\n" + ours, "  mCurrentFocus=Window{1a u0 팝업 창}\n" + ours,
+                                   "  mCurrentFocus=Window{1a u0 팝업 창}\n", f"  mCurrentFocus=Window{{1a u0 AtchDlg:{PKG}/{PKG}.MainActivity}}\n" + ours,
+                                   f"  mCurrentFocus=Window{{1a u0 Panel:{PKG}/{PKG}.MainActivity}}\n",
+                                   f"  mCurrentFocus=Window{{1a u0 Sys2038:{PKG}/{PKG}.MainActivity}}\n"], start=1):
+        res, saved = capture(focus)
+        assert res.status == "review" and "저장" in res.summary and saved == count, focus
 
 
 def test_screenshot_non_png_error(tmp_path):
@@ -1004,7 +1113,7 @@ def test_real_adb_exec_out_and_jdwp(monkeypatch):
             return Done(stdout=b"\x89PNGdata")
         return Done()
 
-    monkeypatch.setattr("xraygun.checks.adb.subprocess.run", fake_run)
+    monkeypatch.setattr("xraygun.checks.adb.run_captured", fake_run)
     adb = Adb(serial="emulator-5554")
     assert adb.jdwp() == [123, 456]
     assert adb.exec_out(["screencap", "-p"]) == b"\x89PNGdata"
@@ -1017,10 +1126,10 @@ def test_real_adb_exec_out_failure(monkeypatch):
         stderr = b"error: device offline"
         returncode = 1
 
-    monkeypatch.setattr("xraygun.checks.adb.subprocess.run", lambda cmd, **kw: Done())
+    monkeypatch.setattr("xraygun.checks.adb.run_captured", lambda cmd, **kw: Done())
     with pytest.raises(AdbError):
         Adb().exec_out(["screencap", "-p"])
-    monkeypatch.setattr("xraygun.checks.adb.subprocess.run", lambda cmd, **kw: (_ for _ in ()).throw(OSError("no adb")))
+    monkeypatch.setattr("xraygun.checks.adb.run_captured", lambda cmd, **kw: (_ for _ in ()).throw(OSError("no adb")))
     with pytest.raises(AdbError):
         Adb().jdwp()
 
@@ -1044,7 +1153,7 @@ def test_real_adb_available_messages(monkeypatch):
         (_Done(stdout="offline\n"), "기기 미연결 또는 상태 비정상 (adb get-state: offline)"),
     ]
     for done, expected in cases:
-        monkeypatch.setattr("xraygun.checks.adb.subprocess.run", lambda cmd, **kw: done)
+        monkeypatch.setattr("xraygun.checks.adb.run_captured", lambda cmd, **kw: done)
         ok, why = Adb().available()
         if isinstance(expected, tuple):
             assert (ok, why) == expected
@@ -1058,16 +1167,16 @@ def test_real_adb_available_messages(monkeypatch):
 
 def test_real_adb_run_error_text_is_short(monkeypatch):
     long_cmd = "ls -la /sdcard/Android/data/com.example.demoapp/files /sdcard/Android/data/com.example.demoapp/cache"
-    monkeypatch.setattr("xraygun.checks.adb.subprocess.run",
+    monkeypatch.setattr("xraygun.checks.adb.run_captured",
                         lambda cmd, **kw: _Done(stderr="ls: /sdcard/Android/data/com.example.demoapp/files: No such file or directory\n", rc=1))
     with pytest.raises(AdbError) as ei:
         Adb().shell(long_cmd)
     msg = str(ei.value)
     assert msg.startswith("adb shell ls 실패: ls: /sdcard/") and "/cache" not in msg  # 전체 명령 대신 첫 단어 + stderr
-    monkeypatch.setattr("xraygun.checks.adb.subprocess.run", lambda cmd, **kw: _Done(rc=1))
+    monkeypatch.setattr("xraygun.checks.adb.run_captured", lambda cmd, **kw: _Done(rc=1))
     with pytest.raises(AdbError, match="종료 코드 1, 출력 없음"):
         Adb().shell("true")
-    monkeypatch.setattr("xraygun.checks.adb.subprocess.run", lambda cmd, **kw: _Done(stdout="partial\n", rc=1))
+    monkeypatch.setattr("xraygun.checks.adb.run_captured", lambda cmd, **kw: _Done(stdout="partial\n", rc=1))
     assert Adb().shell(long_cmd) == "partial\n"  # 일부 디렉터리만 있으면 stdout 반환
 
 
@@ -1090,9 +1199,9 @@ def test_package_interpolation_is_quoted(tmp_path):
     adb = FakeAdb(shell={"pidof": "1\n", "dumpsys package": "flags=[ HAS_CODE ]\n"}, jdwp=[])
     run("adb.debuggable", make_ctx(android_target(), adb=adb))
     assert f"pidof {PKG}" in adb.commands and f"dumpsys package {PKG}" in adb.commands  # 정상 패키지명은 원문 그대로
-    adb = FakeAdb(shell={"/sdcard/": "", "run-as": f"{DATA_DIR_MARK}\n{DIRS_MARK}\n"})
+    adb = FakeAdb(files={"files/a.txt": b"x"})
     run("adb.file_permissions", make_ctx(android_target(), adb=adb))
-    assert any(c.startswith(f"ls -la /sdcard/Android/data/{PKG}/files") for c in adb.commands)
+    assert any(f"xgl /sdcard/Android/data/{PKG};" in c for c in adb.commands)
     assert pull_apk(FakeAdb(shell={"pm path": ""}), "com.x; rm -rf /", tmp_path) == []  # pm path 인자가 인용됨
 
 
@@ -1100,20 +1209,28 @@ def test_package_interpolation_is_quoted(tmp_path):
 # 민감값 마스킹 (AND-05)
 # ---------------------------------------------------------------------------
 
-def test_scan_sensitive_masks_every_match_on_a_line():
+def test_scan_sensitive_reports_a_secret_list_once():
+    """로그 한 줄의 JSON 에서 비밀 키의 값이 배열이면 배열 전체가 한 건으로 원문 표시된다."""
+    for key in ("password", "x-api-key", "passphrase", "access_token"):
+        hits = scan_sensitive('D/Net: {"%s": ["first-secret", ["hunter2secret", 1234567]], "items": ["a", "b"]}' % key)
+        assert len(hits) == 1 and '["first-secret", ["hunter2secret", 1234567]]' in hits[0], hits
+        assert '"items": ["a", "b"]' in hits[0]
+
+
+def test_scan_sensitive_shows_matches_and_mask_match_hides_them():
     hits = scan_sensitive("\n".join(LOG_LEAK))
     joined = "\n".join(hits)
-    for raw in RAW_SECRETS:
-        assert raw not in joined, raw
-    assert len(hits) == 4
-    assert hits[0].startswith("[비밀번호]") and "password=P" in hits[0] and "user=demo_user" in hits[0]  # 키는 보임, 값만 마스킹
-    assert "Authorization: Bearer eyJh" in hits[1] and hits[1].count("*") > 40
-    assert "card=12" in hits[2] and "phone=01" in hits[3] and "rrn=90" in hits[3]
+    for raw in (r for r in RAW_SECRETS if r in "\n".join(LOG_LEAK)):
+        assert raw in joined, raw
+    assert len(hits) == 4 and "*" not in joined
+    assert hits[0].startswith("[비밀번호]") and "password=P" in hits[0] and "user=demo_user" in hits[0]
+    assert "Authorization: Bearer eyJh" in hits[1] and "card=12" in hits[2] and "phone=01" in hits[3] and "rrn=90" in hits[3]
     # 라인 전체를 보이지 않고 일치 구간만 남기는 모드 (SQLite 레코드 바이트용)
-    rec = scan_sensitive("3demo_userP@ssw0rd!1234-5678-9012-3456 tail", context=0)
-    assert rec == ["[카드번호] 12***************56"]
-    ctx = scan_sensitive("prefix 1234-5678-9012-3456 suffix", context=3)
-    assert ctx == ["[카드번호] ix 12***************56 su"]
+    rec = scan_sensitive("3demo_userP@ssw0rd!4111-1111-1111-1111 tail", context=0)
+    assert rec == ["[카드번호] 4111-1111-1111-1111"]
+    ctx = scan_sensitive("prefix 4111-1111-1111-1111 suffix", context=3)
+    assert ctx == ["[카드번호] ix 4111-1111-1111-1111 su"]
+    # 트래픽·후킹의 마스킹 모드(partial, full)가 쓰는 함수
     assert mask_match("password=hunter2") == "password=h*****2"
     assert mask_match('"Authorization": "Basic dXNlcjpwYXNz"') .startswith('"Authorization": "Basic d')
     assert "dXNlcjpwYXNz" not in mask_match('"Authorization": "Basic dXNlcjpwYXNz"')
@@ -1125,7 +1242,7 @@ def test_scan_sensitive_masks_every_match_on_a_line():
     assert mask_match("password=hunter2", keep_placeholders=True) == "password=h*****2"
 
 
-def test_demo_evidence_contains_no_raw_secrets(demo_target, demo_adb, tmp_path):
+def test_demo_evidence_shows_the_raw_secrets(demo_target, demo_adb, tmp_path):
     class LeakyAdb(DemoAdb):
         def logcat(self, args, timeout=20):
             return "".join(f"11-08 10:00:0{i}.000 12345 12345 {msg}\n" for i, msg in enumerate(LOG_LEAK))
@@ -1135,15 +1252,14 @@ def test_demo_evidence_contains_no_raw_secrets(demo_target, demo_adb, tmp_path):
     results = [run(n, make_ctx(demo_target, adb=leaky, evidence_dir=str(tmp_path)))
                for n in ("adb.logcat_sensitive", "adb.prefs_plaintext", "adb.sqlite_scan", "adb.clipboard")]
     assert [r.status for r in results] == ["fail"] * 4
-    for res in results:
-        text = res.summary + "\n" + "\n".join(res.evidence)
-        for raw in RAW_SECRETS:
-            assert raw not in text, (res.summary, raw)
+    text = "\n".join("\n".join(res.evidence) for res in results)
+    for raw in RAW_SECRETS:
+        assert raw in text, raw
     prefs = results[1]
-    assert any("민감 키:" in e and 'name="user_pw"' in e and "P*******!" in e for e in prefs.evidence)
-    assert any("민감 키:" in e and 'name="auth_token"' in e and "eyJh****" in e for e in prefs.evidence)
+    assert any("민감 키:" in e and 'name="user_pw"' in e and "P@ssw0rd!" in e for e in prefs.evidence)
+    assert any("민감 키:" in e and 'name="auth_token"' in e and "eyJhbGci" in e and "*" not in e for e in prefs.evidence)
     sqlite = results[2]
-    assert any("[카드번호] 12***************56" in e for e in sqlite.evidence)
+    assert any("[카드번호] 1234-5678-9012-3456" in e for e in sqlite.evidence)
     assert not any("demo_user" in e for e in sqlite.evidence)  # 레코드 인접 컬럼 비노출
 
 
@@ -1166,19 +1282,20 @@ def test_sensitive_name_tokenises_identifiers():
 
 
 def test_prefs_benign_keys_pass_and_weak_keys_review():
-    benign = (f"{DATA_DIR_MARK}\n== shared_prefs/app.xml\n<map>\n<string name=\"shipping_address\">Seoul</string>\n"
-              "<int name=\"spinner_index\" value=\"3\" />\n<string name=\"fcm_token\">dX1:APA91bHx</string>\n"
-              "<boolean name=\"pin_enabled\" value=\"true\" />\n<string name=\"password\"></string>\n</map>\n== databases\n")
-    res = run("adb.prefs_plaintext", make_ctx(android_target(), adb=FakeAdb(shell={"run-as": benign})))
+    def prefs(body: str) -> FakeAdb:
+        return FakeAdb(files={"shared_prefs/app.xml": f"<map>\n{body}\n</map>\n".encode("utf-8")})
+
+    benign = ("<string name=\"shipping_address\">Seoul</string>\n<int name=\"spinner_index\" value=\"3\" />\n"
+              "<string name=\"fcm_token\">dX1:APA91bHx</string>\n<boolean name=\"pin_enabled\" value=\"true\" />\n"
+              "<string name=\"password\"></string>")
+    res = run("adb.prefs_plaintext", make_ctx(android_target(), adb=prefs(benign)))
     assert res.status == "pass", res.summary
-    weak = (f"{DATA_DIR_MARK}\n== shared_prefs/app.xml\n<map><string name=\"card_number\">41111111</string>\n"
-            "<string name=\"token\">opaque-value-1</string></map>\n")
-    res = run("adb.prefs_plaintext", make_ctx(android_target(), adb=FakeAdb(shell={"run-as": weak})))
+    weak = "<string name=\"card_number\">41111111</string>\n<string name=\"token\">opaque-value-1</string>"
+    res = run("adb.prefs_plaintext", make_ctx(android_target(), adb=prefs(weak)))
     assert res.status == "review" and "값 패턴 미일치" in res.summary and res.data["weak_keys"] == 2
-    assert not any("41111111" in e or "opaque-value-1" in e for e in res.evidence)
-    strong = f"{DATA_DIR_MARK}\n== shared_prefs/app.xml\n<map><string name=\"user_pw\">hunter2</string></map>\n"
-    res = run("adb.prefs_plaintext", make_ctx(android_target(), adb=FakeAdb(shell={"run-as": strong})))
-    assert res.status == "fail" and res.data["keys"] == 1 and any("h*****2" in e for e in res.evidence)
+    assert any("41111111" in e for e in res.evidence) and any("opaque-value-1" in e for e in res.evidence)
+    res = run("adb.prefs_plaintext", make_ctx(android_target(), adb=prefs("<string name=\"user_pw\">hunter2</string>")))
+    assert res.status == "fail" and res.data["keys"] == 1 and any("hunter2" in e for e in res.evidence)
 
 
 # ---------------------------------------------------------------------------
@@ -1188,13 +1305,13 @@ def test_prefs_benign_keys_pass_and_weak_keys_review():
 def test_prefs_plaintext_uses_valid_script_and_run_as(demo_target, demo_adb):
     res = run("adb.prefs_plaintext", make_ctx(demo_target, adb=demo_adb))
     assert res.status == "fail" and any("접근 방식: run-as(debuggable)" in e for e in res.evidence)
-    adb = FakeAdb(shell={"run-as": f"{DATA_DIR_MARK}\n"})
+    adb = FakeAdb(files={"files/a.txt": b"x"})
     run("adb.prefs_plaintext", make_ctx(android_target(), adb=adb))
     script = adb.commands[-1]
-    assert script.startswith(f"run-as {PKG} sh -c '") and "2>/dev/null; do" not in script and "'==" not in script
-    # 재귀 수집(find)·크기 제한·개수 제한, databases 구분자 없음, 파일명은 while read 로 받아 공백 포함 경로도 안전
-    assert "find shared_prefs files -type f -size -200k" in script and "| head -40 | while read -r f; do" in script
-    assert 'echo "== $f"; head -c 20000 "$f"' in script and "databases" not in script
+    assert script.startswith(f"run-as {PKG} sh -c '") and "'==" not in script
+    # 앱 데이터 디렉터리 전체와 기기 보호 저장소(user_de)를 개수·크기 제한 없이 나열하고, 목록이 끝까지 왔는지 표식으로 확인한다
+    assert f"xgl .; xgl /data/user_de/0/{PKG}; echo $k-END" in script and re.search(r"\bk=XG[0-9a-f]{24};", script)
+    assert "head -40" not in script and "-size" not in script and "-type f" in script
 
 
 def test_data_dir_access_falls_back_to_su_0_when_su_c_unsupported():
@@ -1208,15 +1325,13 @@ def test_data_dir_access_falls_back_to_su_0_when_su_c_unsupported():
                 return "2000\n"
             if cmd.startswith("su -c"):
                 raise AdbError("adb shell su 실패: unknown id: -c")
-            if cmd.startswith("su 0 sh -c"):
-                return f"{DATA_DIR_MARK}\n-rw-rw---- 1 u0_a1 u0_a1 32 2024-05-01 10:00 secure.db\n"
-            return ""
+            return super().shell(cmd, timeout)
 
         def exec_out(self, args, timeout=60):
-            assert args[:2] == ["su", "0"] and "head" in args and "-c" in args, args
-            return b"SQLite format 3\x00" + b"\x00" * 16
+            assert args[:4] == ["su", "0", "sh", "-c"] and len(args) == 5, args
+            return super().exec_out(args, timeout)
 
-    adb = AospSu()
+    adb = AospSu(files={"databases/secure.db": plain_db()})
     res = run("adb.sqlite_scan", make_ctx(android_target(), adb=adb))
     assert res.status == "pass", res.summary
     assert any(f"접근 방식: {ACCESS_SU_0}" in e for e in res.evidence)
@@ -1231,13 +1346,10 @@ def test_data_dir_access_uses_root_shell_directly():
                 raise AdbError("run-as: package not debuggable")
             if cmd == "id -u":
                 return "0\n"
-            if cmd.startswith("cd /data/data/"):
-                return f"{DATA_DIR_MARK}\n{DIRS_MARK}\n"
-            if "/sdcard/" in cmd or cmd.startswith("pm "):
-                return ""
-            raise AssertionError(f"su 를 호출하면 안 됨: {cmd}")
+            assert not cmd.startswith("su"), f"su 를 호출하면 안 됨: {cmd}"
+            return super().shell(cmd, timeout)
 
-    adb = RootShell()
+    adb = RootShell(files={"files/a.txt": b"x"})
     res = run("adb.file_permissions", make_ctx(android_target(), adb=adb))
     assert res.status == "pass" and any(f"접근 방식: {ACCESS_ADB_ROOT}" in e for e in res.evidence)
     assert not any(c.startswith("su") for c in adb.commands)
@@ -1267,7 +1379,7 @@ def _api27_dump(fl: str) -> str:
 
 def test_flag_secure_parses_api27_hex_with_hash_prefix():
     res = run("adb.flag_secure", make_ctx(android_target(), adb=FakeAdb(shell={"dumpsys window": _api27_dump("#81810100")})))
-    assert res.status == "fail" and res.data["insecure"] == 1 and any("FLAG_SECURE 없음" in e for e in res.evidence)
+    assert res.status == "review" and res.data["insecure"] == 1 and any("FLAG_SECURE 없음" in e for e in res.evidence)      # 민감한 화면인지 모름
     res = run("adb.flag_secure", make_ctx(android_target(), adb=FakeAdb(shell={"dumpsys window": _api27_dump("#81812100")})))
     assert res.status == "pass" and res.data["insecure"] == 0 and res.data["unparsed"] == 0
     res = run("adb.flag_secure", make_ctx(android_target(), adb=FakeAdb(shell={"dumpsys window": _api27_dump("0x2000")})))
@@ -1277,13 +1389,13 @@ def test_flag_secure_parses_api27_hex_with_hash_prefix():
 def test_flag_secure_api28_symbolic_and_zero_flags(demo_target, demo_adb):
     res = run("adb.flag_secure", make_ctx(demo_target, adb=demo_adb))
     # NavigationBar 창은 제외, Splash Screen 창은 앱 창이지만 판정 대상(포커스·BASE_APPLICATION)이 아님
-    assert res.status == "fail" and res.data["windows"] == 2 and res.data["judged"] == 1 and res.data["insecure"] == 1
+    assert res.status == "review" and res.data["windows"] == 2 and res.data["judged"] == 1 and res.data["insecure"] == 1
     demo_adb._tick = lambda: 3
     assert run("adb.flag_secure", make_ctx(demo_target, adb=demo_adb)).status == "pass"
     zero = (f"  Window #1 Window{{a u0 {PKG}/{PKG}.LoginActivity}}:\n"
             f"    mAttrs={{(0,0)(fillxfill) ty=BASE_APPLICATION fmt=TRANSLUCENT\n      pfl=USE_BLAST\n      fitSides=}}\n")
     res = run("adb.flag_secure", make_ctx(android_target(), adb=FakeAdb(shell={"dumpsys window": zero})))
-    assert res.status == "fail" and any("FLAG_SECURE 없음" in e for e in res.evidence)  # fl= 생략 = flags 0
+    assert res.status == "review" and any("FLAG_SECURE 없음" in e for e in res.evidence)  # fl= 생략 = flags 0
 
 
 def test_flag_secure_unparsed_is_review_and_empty_dump_is_review():
@@ -1343,7 +1455,7 @@ def test_logcat_cursor_does_not_double_count_boundary_line():
     adb.lines.append("11-08 10:00:05.000 100 100 D/Profile: rrn=900101-1234567")
     r4 = run("adb.logcat_sensitive", make_ctx(android_target(), adb=adb, state=state))
     assert r4.data["new"] == 1 and r4.data["total"] == 2 and state["last_ts"] == "11-08 10:00:05.000"
-    assert "900101-1234567" not in "\n".join(r4.evidence)
+    assert "rrn=900101-1234567" in "\n".join(r4.evidence)
 
 
 def test_logcat_scans_secondary_processes_and_reports_missing_app():
@@ -1353,13 +1465,33 @@ def test_logcat_scans_secondary_processes_and_reports_missing_app():
     res = run("adb.logcat_sensitive", make_ctx(android_target(), adb=adb))
     assert res.status == "fail" and res.data["pids"] == [100, 200]
     assert sorted(a[-1] for a in adb.logcat_args) == ["--pid=100", "--pid=200"]  # pid 당 한 번, 다른 앱 제외
-    assert any("[비밀번호]" in e and "SyncWorker" in e and "hunter2" not in e for e in res.evidence)
+    assert any("[비밀번호]" in e and "SyncWorker" in e and "password=hunter2" in e for e in res.evidence)
     # 앱 미실행: 아무것도 스캔하지 않았으므로 pass 가 아니라 review (누적이 있으면 fail 유지)
     idle = CursorAdb(lines, {300: "com.other.app"})
     res = run("adb.logcat_sensitive", make_ctx(android_target(), adb=idle))
     assert res.status == "review" and "미실행" in res.summary and idle.logcat_args == []
     res = run("adb.logcat_sensitive", make_ctx(android_target(), adb=idle, state={"total_hits": 2, "recent": ["x"]}))
     assert res.status == "fail" and res.data["total"] == 2 and res.data["new"] == 0
+
+
+def test_logcat_keeps_line_hashes_for_the_batch_boundary():
+    """배치 경계의 라인은 해시로 보관하고, 이전 버전이 원문으로 저장한 상태도 읽는다."""
+    line = "11-08 10:00:00.100 100 100 D/Login: password=Test-Pass-01"
+    adb, state = CursorAdb([line], {100: PKG}), {}
+    assert run("adb.logcat_sensitive", make_ctx(android_target(), adb=adb, state=state)).status == "fail"
+    assert len(state["tail"]) == 1 and line not in state["tail"]
+    state["tail"] = [line]                                                      # 이전 버전이 원문으로 저장한 상태
+    res = run("adb.logcat_sensitive", make_ctx(android_target(), adb=adb, state=state))
+    assert res.data["new"] == 0 and res.data["total"] == 1 and line not in state["tail"]
+
+
+@pytest.mark.parametrize("reply", ["read: Permission denied\n", "logcat: unknown option -- pid\nUsage: logcat [options] [filterspecs]\n"])
+def test_logcat_output_that_is_not_a_log_is_review(reply):
+    adb = CursorAdb([], {100: PKG})
+    adb.logcat = lambda args, timeout=20: "--------- beginning of main\n" + reply
+    for state in ({}, {"scanned": 40}):                                         # 앞선 주기에 읽은 로그가 있어도 이번 응답은 로그가 아님
+        res = run("adb.logcat_sensitive", make_ctx(android_target(), adb=adb, state=state))
+        assert res.status == "review" and "로그 형식이 아님" in res.summary and any(reply.split("\n")[0] in e for e in res.evidence), res.summary
 
 
 def test_logcat_demo_two_polls_use_cursor(demo_target, demo_adb):
@@ -1406,6 +1538,21 @@ def test_adb_allow_backup_fail_cases_and_pass():
     assert res.status == "review" and "targetSdk 미확인" in res.summary
 
 
+@pytest.mark.parametrize("rules, device, flags, wanted", [
+    ('android:fullBackupContent="@xml/backup_rules"', "33", "HAS_CODE ALLOW_BACKUP", "review"), ('android:fullBackupContent="false"', "33", "HAS_CODE ALLOW_BACKUP", "review"),
+    ('android:dataExtractionRules="@xml/rules"', "33", "HAS_CODE ALLOW_BACKUP", "review"), ('android:dataExtractionRules="@xml/rules"', "30", "HAS_CODE ALLOW_BACKUP", "fail"),
+    ('android:fullBackupContent="true"', "33", "HAS_CODE ALLOW_BACKUP", "fail"), ("", "33", "HAS_CODE ALLOW_BACKUP", "fail"),
+    ('android:fullBackupContent="@xml/backup_rules"', "33", "DEBUGGABLE HAS_CODE ALLOW_BACKUP", "fail")],
+    ids=["legacy rules", "legacy off", "new rules", "new rules on Android 11", "true is no rule", "no rule", "debuggable"])
+def test_adb_allow_backup_reads_the_declared_backup_rules(tmp_path, rules, device, flags, wanted):
+    """백업 규칙을 선언한 앱은 어떤 파일이 나가는지를 규칙이 정하므로 플래그만으로 추출 가능이라고 하지 않는다."""
+    manifest = tmp_path / "AndroidManifest.xml"
+    manifest.write_text(f'<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="{PKG}"><application {rules}/></manifest>', encoding="utf-8")
+    adb = FakeAdb(shell={"dumpsys package": _dumpsys(flags, 30), "getprop": device + "\n"})
+    res = run("adb.allow_backup", make_ctx(android_target(manifest=str(manifest)), adb=adb))
+    assert res.status == wanted and ("manifest.allow_backup" in res.summary) is (wanted == "review"), res.summary
+
+
 def test_adb_allow_backup_demo_fails(demo_target, demo_adb):
     res = run("adb.allow_backup", make_ctx(demo_target, adb=demo_adb))
     assert res.status == "fail" and "targetSdk=28" in res.summary and "DEBUGGABLE" in res.summary
@@ -1416,14 +1563,14 @@ def test_adb_allow_backup_demo_fails(demo_target, demo_adb):
 # ---------------------------------------------------------------------------
 
 def test_clipboard_same_content_counted_once():
-    clip = 'Clipboard for user 0:\n  mPrimaryClip=ClipData { text/plain "x" {T:4111-1111-1111-1111} }\n'
+    clip = 'Clipboard for user 0:\n  mPrimaryClip=ClipData { text/plain "x" {T:4111-1111-1111-1111} }\n' + CLIP_OWNER
     adb = FakeAdb(shell={"dumpsys clipboard": clip})
     state: dict = {}
     for _ in range(3):
         res = run("adb.clipboard", make_ctx(android_target(), adb=adb, state=state))
     assert res.status == "fail" and res.data["total"] == 1 and res.data["new"] == 0
     assert "노출 1건" in res.summary and any("조회 3회" in e and "동일한 내용" in e for e in res.evidence)
-    adb.shell_map = [("dumpsys clipboard", 'ClipData { text/plain "y" {T:5500-0000-0000-0004} }\n')]
+    adb.shell_map = [("dumpsys clipboard", 'ClipData { text/plain "y" {T:5500-0000-0000-0004} }\n' + CLIP_OWNER)]
     res = run("adb.clipboard", make_ctx(android_target(), adb=adb, state=state))
     assert res.data["total"] == 2 and res.data["new"] == 1  # 내용이 바뀌면 새 노출로 집계
     adb.shell_map = [("dumpsys clipboard", clip)]
@@ -1436,26 +1583,26 @@ def test_clipboard_same_content_counted_once():
 # ---------------------------------------------------------------------------
 
 def test_file_permissions_external_missing_vs_failure_notes():
-    listing = f"{DATA_DIR_MARK}\n{DIRS_MARK}\n"
-    missing = AdbError(f"adb shell ls 실패: ls: /sdcard/Android/data/{PKG}/files: No such file or directory")
-    res = run("adb.file_permissions", make_ctx(android_target(), adb=FakeAdb(shell={"/sdcard/": missing, "run-as": listing})))
-    assert res.status == "pass" and any(e == "외부 저장소 앱 디렉터리 없음 (Android/data·Android/media 에 앱 디렉터리 미생성)" for e in res.evidence)
-    denied = AdbError("adb shell ls 실패: ls: /sdcard/Android/data: Permission denied")
-    res = run("adb.file_permissions", make_ctx(android_target(), adb=FakeAdb(shell={"/sdcard/": denied, "run-as": listing})))
-    assert any("외부 저장소 조회 불가(Permission denied)" in e for e in res.evidence)
-    other = AdbError("adb shell ls 실패: error: device offline")
-    res = run("adb.file_permissions", make_ctx(android_target(), adb=FakeAdb(shell={"/sdcard/": other, "run-as": listing})))
-    assert any(e == "외부 저장소 조회 실패: error: device offline" for e in res.evidence)
-    adb = FakeAdb(shell={"/sdcard/": "", "run-as": listing})
-    run("adb.file_permissions", make_ctx(android_target(), adb=adb))
-    assert not any("2>/dev/null" in c for c in adb.commands if c.startswith("ls -la /sdcard"))  # stderr 를 남김
+    def with_external(answer: Exception | None = None):
+        adb = FakeAdb(shell={"/sdcard/": answer, "su ": AdbError("su: not found")} if answer else {}, files={"files/a.txt": b"x"})
+        return adb, run("adb.file_permissions", make_ctx(android_target(), adb=adb))
+
+    adb, res = with_external()
+    assert res.status == "pass"
+    assert any(e == "외부 저장소 앱 디렉터리 없음 (Android/data·Android/media 에 앱 디렉터리 미생성)" for e in res.evidence)
+    assert any("xgl /sdcard/" in c and "2>&1" in c for c in adb.commands)       # 없음과 거부를 구분할 stderr 를 남김
+    # 목록을 얻지 못한 것은 파일이 없는 것이 아니다
+    _, res = with_external(AdbError("adb shell ls 실패: ls: /sdcard/Android/data: Permission denied"))
+    assert res.status == "review" and any("외부 저장소 조회 불가(Permission denied)" in e for e in res.evidence)
+    _, res = with_external(AdbError("adb shell ls 실패: error: device offline"))
+    assert res.status == "review" and any(e == "외부 저장소 조회 실패: error: device offline" for e in res.evidence)
 
 
 # ---------------------------------------------------------------------------
 # adb.sqlite_scan: 기기 측 크기 제한 (AND-15)
 # ---------------------------------------------------------------------------
 
-def test_sqlite_scan_reads_with_head_and_reports_size_from_listing(tmp_path):
+def test_sqlite_scan_limits_the_read_on_the_device_and_reports_the_rest(tmp_path):
     db = tmp_path / "big.db"
     conn = sqlite3.connect(db)
     conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
@@ -1463,47 +1610,39 @@ def test_sqlite_scan_reads_with_head_and_reports_size_from_listing(tmp_path):
     conn.commit()
     conn.close()
     data = db.read_bytes()
-    listing = f"{DATA_DIR_MARK}\ntotal 128\n-rw-rw---- 1 u0_a1 u0_a1 {len(data)} 2024-05-01 10:00 big.db\n-rw-rw---- 1 u0_a1 u0_a1 0 2024-05-01 10:00 big.db-journal\n"
+    scripts: list[str] = []
 
     class HeadAdb(FakeAdb):
         def exec_out(self, args, timeout=60):
-            self.exec_args = list(args)
-            m = re.search(r"head -c (\d+)", " ".join(args))
-            return data[:int(m.group(1))] if m else data
+            scripts.append(args[-1])
+            return super().exec_out(args, timeout)
 
-    adb = HeadAdb(shell={"run-as": listing})
+    adb = HeadAdb(files={"databases/big.db": data, "databases/big.db-journal": b""})
     res = run("adb.sqlite_scan", make_ctx(android_target(), adb=adb), {"max_bytes": 4096})
-    assert res.status == "pass" and res.data["databases"] == ["big.db"]
-    assert adb.exec_args[:5] == ["run-as", PKG, "head", "-c", "4096"]
-    assert any(f"big.db: {len(data)} bytes (max_bytes 초과분 제외, 앞 4096 bytes 스캔)" in e for e in res.evidence)
-    assert db_entries(listing.split("\n", 1)[1]) == [("big.db", len(data))]
+    # 앞부분만 읽은 DB 는 나머지에 무엇이 있는지 알 수 없으므로 양호가 아니다
+    assert res.status == "review" and res.data["databases"] == ["big.db"]
+    assert scripts and all(re.search(r"xg \d+ 4097 (\./)?databases/big\.db(;|$)", script) for script in scripts)
+    assert any(e.startswith(f"big.db: {len(data)} bytes") and "max_bytes 초과분 제외, 앞 4096 bytes 만 검색" in e for e in res.evidence)
+    listing = (f"total 128\n-rw-rw---- 1 u0_a1 u0_a1 {len(data)} 2024-05-01 10:00 big.db\n"
+               "-rw-rw---- 1 u0_a1 u0_a1 0 2024-05-01 10:00 big.db-journal\n")
+    assert db_entries(listing) == [("big.db", len(data))]
     assert db_entries("app.db\napp.db-journal\nnotes\n") == [("app.db", None), ("notes", None)]
     assert db_entries("-rw-rw---- u0_a1 u0_a1 2048 2024-05-01 10:00 old.db\n") == [("old.db", 2048)]  # 구형 toolbox 형식
 
 
-def test_sqlite_read_falls_back_to_cat_when_head_unsupported(tmp_path):
-    class NoHead(FakeAdb):
-        def __init__(self):
-            super().__init__(shell={"run-as": f"{DATA_DIR_MARK}\nx.db\n"})
-            self.exec_calls: list[list[str]] = []
+def test_read_data_file_falls_back_to_cat_when_head_unsupported():
+    """단일 파일 읽기 도우미. 묶음 읽기 스크립트는 기기에서 head -c 를 시험해 없으면 dd 로 바꾼다."""
+    for refusal in (b"", b"head: invalid option -- c\n"):                       # 구형 toolbox: 무응답 또는 사용법 오류
+        class NoHead(FakeAdb):
+            def exec_out(self, args, timeout=60):
+                calls.append(list(args))
+                return refusal if "head" in args else b"content"
 
-        def exec_out(self, args, timeout=60):
-            self.exec_calls.append(list(args))
-            return b"" if "head" in args else b"\x13\x37garbage" * 4
-
-    adb = NoHead()
-    res = run("adb.sqlite_scan", make_ctx(android_target(), adb=adb))
-    assert res.status == "review" and "비 SQLite 형식" in res.summary
-    assert [c[2] for c in adb.exec_calls] == ["head", "cat"]
-    # toolbox head 가 -c 를 거부한 문구를 돌려줘도 cat 으로 재시도한다
-    class OptionError(NoHead):
-        def exec_out(self, args, timeout=60):
-            self.exec_calls.append(list(args))
-            return b"head: invalid option -- c\n" if "head" in args else b"SQLite format 3\x00" + b"\x00" * 64
-
-    adb = OptionError()
-    res = run("adb.sqlite_scan", make_ctx(android_target(), adb=adb))
-    assert res.status == "pass" and [c[2] for c in adb.exec_calls] == ["head", "cat"]
+        calls: list[list[str]] = []
+        assert read_data_file(NoHead(), PKG, ACCESS_RUN_AS, "databases/x.db", max_bytes=64) == b"content"
+        assert [c[2] for c in calls] == ["head", "cat"]
+    script = read_script("XG1", [("databases/x.db", 64)])
+    assert "head -c" in script and "dd " in script
 
 
 # ---------------------------------------------------------------------------
@@ -1552,7 +1691,8 @@ def test_apktool_manifest_reads_sdk_from_apktool_yml(tmp_path):
     assert res.status == "pass", res.summary  # exported 미지정 provider 는 targetSdk 34 에서 비노출
     res = run("manifest.target_sdk", make_ctx(t))
     assert res.status == "pass" and "targetSdkVersion=34" in res.summary
-    assert run("manifest.allow_backup", make_ctx(t)).status == "pass"
+    res = run("manifest.allow_backup", make_ctx(t))      # targetSdk 34: allowBackup=false 만으로는 기기 간 전송이 남는다
+    assert res.status == "review" and "targetSdk 34" in res.summary
 
 
 def test_apktool_manifest_without_sdk_info_never_assumes_zero(tmp_path):
@@ -1705,21 +1845,18 @@ def test_sqlite_scan_reads_db_through_magisk_su_c(demo_target):
 
 def test_sqlite_scan_treats_device_error_text_as_read_failure():
     """[2] exec-out 은 종료 코드 없이 stderr 를 합치므로 오류 문구를 데이터로 받으면 암호화 추정이 아니라 읽기 실패(error/review)."""
-    listing = f"{DATA_DIR_MARK}\nsecure.db\nother.db\n"
+    files = {"databases/secure.db": plain_db(), "databases/other.db": plain_db()}
     err = f"/system/bin/sh: head -c 5242880 /data/data/{PKG}/databases/secure.db: inaccessible or not found\n".encode()
-    adb = FakeAdb(shell={"run-as": AdbError("not debuggable"), "id -u": "2000\n", "su -c": listing}, exec_out={"su -c": err})
+    adb = FakeAdb(shell={"run-as": AdbError("not debuggable"), "id -u": "2000\n"}, exec_out={"su -c": err}, files=files)
     res = run("adb.sqlite_scan", make_ctx(android_target(), adb=adb))
     assert res.status == "error" and "모두 읽기 실패" in res.summary and "inaccessible or not found" in res.summary
-    assert res.data["read_failed"] == 2 and sum("읽기 실패 (기기 응답:" in e for e in res.evidence) == 2
-
-    class Mixed(FakeAdb):
-        def exec_out(self, args, timeout=60):
-            if "secure.db" in " ".join(args):
-                return b"head: databases/secure.db: Permission denied\n"
-            return b"SQLite format 3\x00" + b"\x00" * 64
-
-    res = run("adb.sqlite_scan", make_ctx(android_target(), adb=Mixed(shell={"run-as": listing})))
-    assert res.status == "review" and "1개 읽기 실패(head: databases/secure.db: Permission denied)" in res.summary
+    assert res.data["read_failed"] == 2
+    assert any(e.startswith("미판정 2개, 사유") and "secure.db" in e and "other.db" in e for e in res.evidence)
+    # 한 파일만 거부된 경우: 묶음 응답의 파일별 상태로 구분하고, 거부된 파일을 증적에 적는다
+    denied = FakeAdb(files=files, denied=(f"/data/data/{PKG}/databases/secure.db",))
+    res = run("adb.sqlite_scan", make_ctx(android_target(), adb=denied))
+    assert res.status == "review" and "1개 읽기 실패(읽기 거부)" in res.summary and res.data["read_failed"] == 1
+    assert any(e.startswith("미판정 1개, 사유 읽기 거부: databases/secure.db") for e in res.evidence)
     for text in (b"run-as: package not debuggable: x\n", b"cat: x.db: No such file or directory\n", b"su: invalid uid/gid '-c'\n",
                  b"/system/bin/sh: head: inaccessible or not found\n"):
         assert read_failure_text(text), text
@@ -1741,22 +1878,23 @@ def test_sqlite_scan_include_wal_scans_wal_frames(tmp_path):
     main_bytes = db.read_bytes()
     conn.close()
     assert b"hunter2" in wal and b"hunter2" not in main_bytes
-    listing = (f"{DATA_DIR_MARK}\n-rw-rw---- 1 u0_a1 u0_a1 {len(main_bytes)} 2024-05-01 10:00 notes.db\n"
+    listing = (f"-rw-rw---- 1 u0_a1 u0_a1 {len(main_bytes)} 2024-05-01 10:00 notes.db\n"
                f"-rw-rw---- 1 u0_a1 u0_a1 32768 2024-05-01 10:00 notes.db-shm\n"
                f"-rw-rw---- 1 u0_a1 u0_a1 {len(wal)} 2024-05-01 10:00 notes.db-wal\n")
-    adb = FakeAdb(shell={"run-as": listing}, exec_out={"notes.db-wal": wal, "notes.db": main_bytes})
+    files = {"databases/notes.db": main_bytes, "databases/notes.db-shm": b"\x00" * 32768, "databases/notes.db-wal": wal}
+    adb = FakeAdb(files=files)
     res = run("adb.sqlite_scan", make_ctx(android_target(), adb=adb))
     assert res.status == "fail", res.summary
     assert any("notes.db:" in e and f"wal 포함({len(wal)} bytes)" in e for e in res.evidence) and res.data["wal"] == ["notes.db-wal"]
-    assert any("[비밀번호]" in e for e in res.evidence) and "hunter2" not in "\n".join(res.evidence)
+    assert any("[비밀번호] password=hunter2-after-login" in e for e in res.evidence)
     res = run("adb.sqlite_scan", make_ctx(android_target(), adb=adb), {"include_wal": False})
-    assert res.status == "pass" and not any("wal" in e for e in res.evidence) and res.data["wal"] == []
-    assert wal_files(listing.split("\n", 1)[1]) == {"notes.db-wal": len(wal)}
-    assert db_entries(listing.split("\n", 1)[1]) == [("notes.db", len(main_bytes))]
-    # WAL 읽기 실패는 본문 판정에 영향 없이 증적에만 기록
-    broken = FakeAdb(shell={"run-as": listing}, exec_out={"notes.db-wal": b"head: notes.db-wal: Permission denied\n", "notes.db": main_bytes})
+    # 보지 않은 WAL 이 있으면 양호가 아니다: 설정으로 제외했거나 읽지 못한 경우 모두 미판정으로 남긴다
+    assert res.status == "review" and any("WAL 점검 제외" in e for e in res.evidence) and res.data["wal"] == []
+    assert wal_files(listing) == {"notes.db-wal": len(wal)}
+    assert db_entries(listing) == [("notes.db", len(main_bytes))]
+    broken = FakeAdb(files=files, denied=(f"/data/data/{PKG}/databases/notes.db-wal",))
     res = run("adb.sqlite_scan", make_ctx(android_target(), adb=broken))
-    assert res.status == "pass" and any("wal 읽기 실패" in e for e in res.evidence)
+    assert res.status == "review" and any("wal 읽기 실패" in e for e in res.evidence) and res.data["wal"] == []
     assert demo_wal_bytes()[:4] == b"\x37\x7f\x06\x82"
 
 
@@ -1786,6 +1924,20 @@ def test_proxy_settings_reports_per_network_proxy_and_root_state():
                             "cacerts-added": "ls: /data/misc/user/0/cacerts-added: Permission denied\n"})
     res = run("adb.proxy_settings", make_ctx(android_target(), adb=denied))
     assert res.data["user_ca"] == [] and any("확인 불가(권한 부족)" in e for e in res.evidence)
+    # 실기기 회귀: 사용자 CA 를 설치한 적이 없으면 디렉터리 자체가 없다 → 권한 부족이 아니라 0개
+    absent = FakeAdb(shell={"settings get global": "null\n", "which su": "/system/xbin/su\n", "id -u": "2000\n",
+                            "cacerts-added": "ls: /data/misc/user/0/cacerts-added: No such file or directory\n"})
+    res = run("adb.proxy_settings", make_ctx(android_target(), adb=absent))
+    assert res.data["user_ca"] == [] and any("0개 (디렉터리 없음)" in e for e in res.evidence) and not any("권한 부족" in e for e in res.evidence)
+
+
+def test_user_ca_listing_ignores_the_usage_error_of_aosp_su():
+    """에뮬레이터·userdebug 의 su 는 -c 를 모른다: 그 오류 문구를 CA 파일 이름으로 세지 않고 `su 0 ls` 로 넘어간다."""
+    for listing, expected in (("ls: /data/misc/user/0/cacerts-added: No such file or directory\n", []), ("9a5ba575.0\n", ["9a5ba575.0"])):
+        adb = FakeAdb(shell={"settings get global": "null\n", "which su": "/system/xbin/su\n", "id -u": "2000\n",
+                             "su -c 'ls /data/misc": "su: invalid uid/gid '-c'\n", "su 0 ls /data/misc": listing})
+        res = run("adb.proxy_settings", make_ctx(android_target(), adb=adb))
+        assert res.data["user_ca"] == expected and not any("invalid uid" in e for e in res.evidence), res.evidence
 
 
 def test_adb_subprocess_calls_decode_utf8_regardless_of_locale(monkeypatch):
@@ -1802,7 +1954,7 @@ def test_adb_subprocess_calls_decode_utf8_regardless_of_locale(monkeypatch):
             return Done("device\n" if cmd[-1] == "get-state" else "비밀번호=x\n")
         return Done(b"\x89PNG", b"")
 
-    monkeypatch.setattr("xraygun.checks.adb.subprocess.run", fake_run)
+    monkeypatch.setattr("xraygun.checks.adb.run_captured", fake_run)
     monkeypatch.setattr("xraygun.checks.adb.shutil.which", lambda name: "/usr/bin/adb")
     adb = Adb()
     assert adb.available() == (True, "ok")
@@ -1826,28 +1978,26 @@ def test_multi_user_paths_follow_target_extra_user(tmp_path):
             self.commands.append(cmd)
             if cmd.startswith("run-as"):
                 assert cmd.startswith(f"run-as {PKG} --user 10 sh -c '"), cmd
-                if "ls -l databases" in cmd:
-                    return f"{DATA_DIR_MARK}\n-rw-rw---- 1 u10_a123 u10_a123 4096 2024-05-01 10:00 work.db\n"
-                return f"{DATA_DIR_MARK}\n{DIRS_MARK}\n"
             if cmd.startswith("ps"):
                 return ("USER PID PPID VSZ RSS WCHAN ADDR S NAME\n"
                         f"u0_a123 100 1 1 1 0 0 S {PKG}\nu10_a123 200 1 1 1 0 0 S {PKG}\nu10_a123 201 1 1 1 0 0 S {PKG}:sync\n")
-            return ""
+            return super().shell(cmd, timeout)
 
         def exec_out(self, args, timeout=60):
             self.exec_args = list(args)
-            return b"SQLite format 3\x00" + b"\x00" * 32
+            return super().exec_out(args, timeout)
 
     t = Target(platform="android", package=PKG, extra={"user": 10})
-    adb = Work()
+    adb = Work(files={"databases/work.db": plain_db()}, user=10)
     res = run("adb.sqlite_scan", make_ctx(t, adb=adb))
     assert res.status == "pass" and res.data["user"] == 10
-    assert adb.exec_args == ["run-as", PKG, "--user", "10", "head", "-c", str(5 * 1024 * 1024), "databases/work.db"]
+    assert adb.exec_args[:-1] == ["run-as", PKG, "--user", "10", "sh", "-c"] and "databases/work.db" in adb.exec_args[-1]
+    assert any(f"xgl /data/user_de/10/{PKG};" in c for c in adb.commands)
     assert res.evidence[0] == f"접근 방식: {ACCESS_RUN_AS}, Android 사용자 10(target.extra.user)"
     assert not any(c.startswith("pm list") for c in adb.commands)  # 설정값이 있으면 탐지하지 않음
     assert app_pid(adb, PKG, 10) == 200 and app_pid(adb, PKG, 0) == 100 and app_pids(adb, PKG, 10) == [200, 201]
     res = run("adb.file_permissions", make_ctx(t, adb=adb))
-    assert res.status == "pass" and any(c.startswith(f"ls -la /storage/emulated/10/Android/data/{PKG}/files") for c in adb.commands)
+    assert res.status == "pass" and any(f"xgl /storage/emulated/10/Android/data/{PKG};" in c for c in adb.commands)
     assert not any("/sdcard/" in c for c in adb.commands)
     res = run("adb.logcat_sensitive", make_ctx(t, adb=adb))
     assert res.data["pids"] == [200, 201] and "Android 사용자 10(target.extra.user)" in res.evidence[1]
@@ -1881,7 +2031,8 @@ def test_user_detected_via_pm_list_packages_when_unset():
     """[6] extra.user 미지정: pm list users → pm list packages --user <u> <pkg> 로 설치 사용자를 탐지해 증적 첫 줄에 기록하고 캐시."""
     users = "Users:\n\tUserInfo{0:Owner:c13} running\n\tUserInfo{10:Work profile:1030} running\n"
     adb = FakeAdb(shell={"pm list users": users, f"pm list packages --user 0 {PKG}": "",
-                         f"pm list packages --user 10 {PKG}": f"package:{PKG}\n", "run-as": f"{DATA_DIR_MARK}\n"})
+                         f"pm list packages --user 10 {PKG}": f"package:{PKG}\n"},
+                  files={"databases/a.db": plain_db()}, user=10)
     state: dict = {}
     res = run("adb.sqlite_scan", make_ctx(android_target(), adb=adb, state=state))
     assert res.status == "pass" and res.data["user"] == 10
@@ -1891,7 +2042,7 @@ def test_user_detected_via_pm_list_packages_when_unset():
     before = len([c for c in adb.commands if c.startswith("pm list")])
     run("adb.sqlite_scan", make_ctx(android_target(), adb=adb, state=state))
     assert len([c for c in adb.commands if c.startswith("pm list")]) == before  # 캐시
-    plain = FakeAdb(shell={"run-as": f"{DATA_DIR_MARK}\n"})
+    plain = FakeAdb(files={"databases/a.db": plain_db()})
     res = run("adb.sqlite_scan", make_ctx(android_target(), adb=plain))
     assert "Android 사용자 0(기본값, pm list packages 로 설치 사용자 미탐지)" in res.evidence[0]
     assert [c for c in plain.commands if c.startswith("pm list packages")] == [f"pm list packages --user 0 {PKG} 2>/dev/null",
@@ -1922,14 +2073,14 @@ def test_clipboard_html_uri_items_hashed_and_reported():
     uri = "Clipboard for user 0:\n  mPrimaryClip=ClipData { text/uri-list {U:content://com.example/files/report.pdf} }\n"
     res = run("adb.clipboard", make_ctx(android_target(), adb=FakeAdb(shell={"dumpsys clipboard": uri})))
     assert res.status == "review" and "텍스트 외 항목" in res.summary and res.data["items"] == ["U"]
-    assert any("텍스트 외 항목: U:" in e and "report.pdf" not in e for e in res.evidence)
-    html = 'ClipData { text/html {H:<b>4111-1111-1111-1111</b>} }\n'
+    assert any("텍스트 외 항목: U:content://com.example/files/report.pdf" in e for e in res.evidence)
+    html = 'ClipData { text/html {H:<b>4111-1111-1111-1111</b>} }\n' + CLIP_OWNER
     res = run("adb.clipboard", make_ctx(android_target(), adb=FakeAdb(shell={"dumpsys clipboard": html})))
-    assert res.status == "fail" and "4111-1111-1111-1111" not in "\n".join(res.evidence)
+    assert res.status == "fail" and "4111-1111-1111-1111" in "\n".join(res.evidence)
     state: dict = {}
-    adb = FakeAdb(shell={"dumpsys clipboard": "ClipData { text/plain {T:4111-1111-1111-1111 U:content://a} }\n"})
+    adb = FakeAdb(shell={"dumpsys clipboard": "ClipData { text/plain {T:4111-1111-1111-1111 U:content://a} }\n" + CLIP_OWNER})
     run("adb.clipboard", make_ctx(android_target(), adb=adb, state=state))
-    adb.shell_map = [("dumpsys clipboard", "ClipData { text/plain {T:4111-1111-1111-1111 U:content://b} }\n")]
+    adb.shell_map = [("dumpsys clipboard", "ClipData { text/plain {T:4111-1111-1111-1111 U:content://b} }\n" + CLIP_OWNER)]
     res = run("adb.clipboard", make_ctx(android_target(), adb=adb, state=state))
     assert res.data["total"] == 2 and res.data["items"] == ["T", "U"]
     assert clip_items("ClipData { text/plain {T:4111 U:content://a} }") == [("T", "4111"), ("U", "content://a")]
@@ -1944,28 +2095,26 @@ def test_prefs_datastore_pb_is_collected_and_scanned(demo_target, demo_adb):
     assert res.status == "fail" and "files/datastore/session.preferences_pb" in res.data["device_files"]
     assert res.data["datastore"] == ["files/datastore/session.preferences_pb"] and "databases" not in res.data["device_files"]
     assert "files" not in res.data  # 기기 측 파일명은 증적 파일 목록(data["files"] → /evidence/ 링크)이 아님
-    assert any(e.startswith("민감 키: files/datastore/session.preferences_pb: refresh_token = rt_9") for e in res.evidence)
-    assert "rt_9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1" not in "\n".join(res.evidence)
-    assert res.evidence[1].startswith("파일 3개(최대 40개, DataStore 1개): shared_prefs/auth.xml")
-    assert any("[토큰/키] refresh_token=rt_9" in e for e in res.evidence)  # protobuf 해석 후 key=value 형태로 값 패턴 스캔
-    content = f"{DATA_DIR_MARK}\n== files/datastore/user.preferences_pb\n" + DATASTORE_PB.decode("utf-8", "replace") + "\n"
-    binary = FakeAdb(shell={"run-as": content}, exec_out={"user.preferences_pb": DATASTORE_PB})
-    res = run("adb.prefs_plaintext", make_ctx(android_target(), adb=binary))
+    assert any(e.startswith("민감 키: files/datastore/session.preferences_pb: refresh_token = rt_9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1") for e in res.evidence)
+    assert res.evidence[1].startswith("파일 7개(") and "DataStore 1개): shared_prefs/auth.xml" in res.evidence[1]   # DB 를 포함한 전체 목록
+    assert any("[토큰/키] refresh_token=rt_9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1" in e for e in res.evidence)  # protobuf 해석 후 key=value 형태로 값 패턴 스캔
+    adb = FakeAdb(files={"files/datastore/user.preferences_pb": DATASTORE_PB})
+    res = run("adb.prefs_plaintext", make_ctx(android_target(), adb=adb))
     assert res.status == "fail" and res.data["keys"] == 1 and res.data["hits"] == 1
-    assert any(e == "민감 키: files/datastore/user.preferences_pb: refresh_token = rt_9" + "*" * 32 + "b2a1" for e in res.evidence)
-    # exec-out 으로 읽지 못하면(구형 기기 등) 텍스트 출력의 평문 토큰에서 추정 (길이 바이트 접두 제거)
-    res = run("adb.prefs_plaintext", make_ctx(android_target(), adb=FakeAdb(shell={"run-as": content})))
-    assert res.status == "fail" and res.data["keys"] == 1
-    assert any(e.startswith("민감 키: files/datastore/user.preferences_pb: refresh_token = rt_9") for e in res.evidence)
+    assert any(e == "민감 키: files/datastore/user.preferences_pb: refresh_token = rt_9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1" for e in res.evidence)
+    # 손상된 DataStore 는 해석되는 부분으로 판정하고 나머지는 미판정으로 남긴다
+    damaged = FakeAdb(files={"files/datastore/user.preferences_pb": DATASTORE_PB[:-6]})
+    res = run("adb.prefs_plaintext", make_ctx(android_target(), adb=damaged))
+    assert res.status == "fail" and res.data["unread"] == 1, (res.summary, res.evidence)
     assert parse_datastore_preferences(DATASTORE_PB) == [("refresh_token", "rt_9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1"), ("last_screen", "home")]
     assert parse_datastore_preferences(b"\x0a\x0f\x0a\x09dark_mode\x12\x02\x08\x01") == [("dark_mode", "true")]
     assert parse_datastore_preferences(b"\x0a\x0e\x0a\x05count\x12\x05\x1a\x03\x2a\x01\x07") == [("count", "")]  # 손상 길이도 예외 없음
     assert parse_datastore_preferences(b"\x0a\xff\xff") == [] and parse_datastore_preferences(b"") == []
-    benign = f"{DATA_DIR_MARK}\n== files/datastore/ui.preferences_pb\n\x0a\x0f\x0a\x09dark_mode\x12\x02\x08\x01\n"
-    res = run("adb.prefs_plaintext", make_ctx(android_target(), adb=FakeAdb(shell={"run-as": benign})))
+    benign = FakeAdb(files={"files/datastore/ui.preferences_pb": b"\x0a\x0f\x0a\x09dark_mode\x12\x02\x08\x01"})
+    res = run("adb.prefs_plaintext", make_ctx(android_target(), adb=benign))
     assert res.status == "pass" and res.evidence[1].startswith("파일 1개")
-    res = run("adb.prefs_plaintext", make_ctx(android_target(), adb=FakeAdb(shell={"run-as": f"{DATA_DIR_MARK}\n"})))
-    assert res.status == "pass" and "파일 0개" in res.evidence[1] and res.data["device_files"] == []
+    res = run("adb.prefs_plaintext", make_ctx(android_target(), adb=FakeAdb(files={})))      # 저장된 것이 없으면 판정할 것도 없음
+    assert res.status == "review" and "파일 0개" in res.evidence[1] and res.data["device_files"] == []
 
 
 def test_flag_secure_judges_focused_and_base_windows_only(demo_target, demo_adb):
@@ -1973,7 +2122,7 @@ def test_flag_secure_judges_focused_and_base_windows_only(demo_target, demo_adb)
     demo_adb._tick = lambda: 3  # 앱 BASE_APPLICATION 창에 SECURE, Splash Screen 창에는 없음
     res = run("adb.flag_secure", make_ctx(demo_target, adb=demo_adb))
     assert res.status == "pass", res.summary
-    assert res.data == {"windows": 2, "judged": 1, "secure": 1, "insecure": 0, "unparsed": 0, "strict": False}
+    assert res.data == {"windows": 2, "judged": 1, "secure": 1, "insecure": 0, "unparsed": 0, "hidden": 0, "strict": False, "support_only": True}     # 현재 화면만 본 보조 근거
     assert any(e.startswith("정보(판정 제외): ") and "Splash Screen" in e and "FLAG_SECURE 없음" in e for e in res.evidence)
     assert any(e.startswith("판정 기준: 포커스 창·BASE_APPLICATION 창") for e in res.evidence)
     res = run("adb.flag_secure", make_ctx(demo_target, adb=demo_adb), {"strict_windows": True})
@@ -2056,11 +2205,11 @@ def test_manifest_extra_manifests_merge_feature_split(tmp_path):
     assert run("manifest.debuggable", make_ctx(t)).status == "error"
 
 
-def test_webview_debug_demo_fails_with_socket_and_pages(demo_target, demo_adb):
-    """[12] /proc/net/unix 의 @webview_devtools_remote_<앱 pid> → 취약, adb forward 로 DevTools /json 페이지 목록을 증적에 남기고 forward 제거."""
+def test_webview_debug_demo_reports_socket_and_pages(demo_target, demo_adb):
+    """[12] /proc/net/unix 의 @webview_devtools_remote_<앱 pid> → 데모 기기는 debuggable 빌드라 확인필요, adb forward 로 DevTools /json 페이지 목록을 증적에 남기고 forward 제거."""
     res = run("adb.webview_debug", make_ctx(demo_target, adb=demo_adb))
-    assert res.status == "fail", (res.summary, res.evidence)
-    assert "@webview_devtools_remote_12345" in res.summary and "chrome://inspect" in res.summary
+    assert res.status == "review" and res.data["device_debuggable"] is True, (res.summary, res.evidence)
+    assert "@webview_devtools_remote_12345" in res.summary and "user 빌드 기기에서 재점검" in res.summary
     joined = "\n".join(res.evidence)
     assert "DevTools 소켓: @webview_devtools_remote_12345 (앱 pid 12345)" in joined
     assert "페이지: 계좌 조회 (https://bank.example.com/accounts) [page]" in joined
@@ -2093,7 +2242,7 @@ def test_webview_debug_real_path_forwards_fetches_and_removes(monkeypatch):
     """[12] 실제 adb 경로: forward tcp:<빈 포트> localabstract:<소켓> → /json 조회 → forward --remove (조회 실패해도 제거·판정 유지)."""
     class Fwd(FakeAdb):
         def __init__(self):
-            super().__init__(shell={"ps": f"USER PID PPID VSZ RSS WCHAN ADDR S NAME\nu0_a1 100 1 1 1 0 0 S {PKG}\n",
+            super().__init__(shell={"getprop ro.debuggable": "0\n", "ps": f"USER PID PPID VSZ RSS WCHAN ADDR S NAME\nu0_a1 100 1 1 1 0 0 S {PKG}\n",
                                     "/proc/net/unix": "0: 00000002 00000000 00010000 0001 01 1 @webview_devtools_remote_100\n"})
             self.runs: list[list[str]] = []
 

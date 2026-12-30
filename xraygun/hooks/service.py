@@ -1,8 +1,8 @@
 """Frida 세션 서비스 HookService (DESIGN §4): 상태 기계(idle → connecting → waiting/spawned/attached → detached/error), 기기·프로세스 선택,
-스크립트 순차 로드(load_budget·resume_grace), 메시지 수집·마스킹·버퍼·증적, 재부착·크래시 처리, 복원, 명령 직렬화, 상태 발행.
+스크립트 순차 로드(load_budget·resume_grace), 메시지 수집·정리(mask_mode)·버퍼·증적, 재부착·크래시 처리, 복원, 명령 직렬화, 상태 발행.
 
 스레드 규칙 (§4.9): 서비스는 엔진 루프에서 산다. frida.aio 콜백은 루프 스레드에서 오고(드라이버가 보장) 핸들러는 동기·비차단 작업만 한다
-(브리지 응답 post → 해석 → 마스킹 → 버퍼 → WS 배치 → 라우팅). 플러그인(워커 스레드)은 status/snapshot/events/ensure_loaded/
+(브리지 응답 post → 해석 → 정리(mask_event) → 버퍼 → WS 배치 → 라우팅). 플러그인(워커 스레드)은 status/snapshot/events/ensure_loaded/
 resolve_scripts 만 호출하며 모두 잠금으로 보호되거나 루프로 넘긴다. 콜백 안에서 frida 를 기다리는 일은 없다.
 
 시간은 clock(now()=epoch 초, monotonic()) 과 sleep(비동기) 으로 주입할 수 있어 테스트가 실시간 대기 없이 상태 기계를 돈다.
@@ -28,16 +28,16 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Iterable, NamedTuple
+from typing import Any, AsyncIterator, Callable, Iterable, NamedTuple
 
 from .bridges import BRIDGE_GLOBALS, GLOBAL_TO_BRIDGE, BridgeBundles, assemble_source, bridge_names_for, script_resource_name
 from .driver import FridaDriver, FridaUnavailable, exception_name
-from .bridges import LOAD_BRIDGE_TYPE
+from .bridges import HOOKS_RELEASED_TYPE, HOOKS_STARTED_TYPE, LOAD_BRIDGE_TYPE, RELEASE_HOOKS_TYPE
 from ..models import escape_controls
-from .protocol import (FILES_MAX_BYTES, HOOK_EVENT_RATE, HOOK_SESSIONS_KEEP, JSONL_MAX_BYTES, INIT_POST_TYPE, SKEW_WARN_MS, TEXT_MIME_RX,
+from .protocol import (DROPPED_TYPE, FILES_MAX_BYTES, HOOK_EVENT_RATE, HOOK_SESSIONS_KEEP, JSONL_MAX_BYTES, INIT_POST_TYPE, SCHEMA, SKEW_WARN_MS, TEXT_MIME_RX,
                        TEXT_UNSAFE_RX, BufferSet, BufferSnapshot, HookEvent, RateGate, Router, SessionSignals, SessionWriter, compute_skew_ms,
                        evidence_session_id, file_evidence_sessions, has_file_evidence, is_session_id, iter_jsonl_events, list_sessions,
-                       mask_event, mask_text, parse_message, prune_sessions, read_session_info, referenced_sessions, replay_session,
+                       mask_event, mask_text, parse_message, payload_dropped, prune_sessions, read_session_info, referenced_sessions, replay_session,
                        session_age_hours, session_dir, session_id_for, session_started, unique_session_id)
 from .scripts import (LINT_RULES_VERSION, ScriptMeta, LintIssue, LintResult, LintCache, builtin_catalog, builtin_names, complete_platform_suffix,
                       count_issues, frida_requirement_ok, lint_result, lint_script, load_script_file, resolve_ref, scan_scripts)
@@ -66,6 +66,7 @@ REACHABLE_STATES = (HookState.ATTACHED, HookState.SPAWNED, HookState.WAITING)
 WAIT_POLL_SECONDS = 3
 PROBE_GRACE_DEFAULT = 20
 STARTUP_TERMINATED_SECONDS = 5
+TERMINATIONS_MAX = 50
 PROCESS_RETRY_MAX = 3
 STATUS_PUBLISH_SECONDS = 10
 EVENT_BATCH_SECONDS = 0.25
@@ -73,23 +74,26 @@ EVENT_BATCH_MAX = 100
 LOG_RATE_PER_SECOND = 20
 INVALID_LOG_LIMIT = 3
 UNLOAD_TIMEOUT = 5
+HOOK_RELEASE_TIMEOUT = 3.0                 # 해제 전 훅 되돌림 응답을 기다리는 상한(초). 스크립트가 훅 안의 앱 스레드를 기다리는 상한(2초)보다 길어야 한다
+HOOK_RELEASE_GRACE = 0.3                   # 되돌린 훅 안에 있던 앱 스레드가 빠져나올 시간(초)
 RELEASE_TIMEOUT = 4.0                      # 일시 정지된 앱의 재개·종료 요청 각각의 상한(초)
 STOP_APP_TIMEOUT = 5.0                     # stop() 이 진행 중인 앱 기동·재개를 기다리는 상한(초)
 SPAWN_SETTLE_SECONDS = 30                  # 응답을 잃은 기동 요청이 기기에서 끝날 수 있는 기간(초). 기기 측 기동 제한(20초)보다 길어야 한다
 LOST_SPAWN_POLL = 0.3                      # stop() 이 그 앱을 찾는 간격(초)
 LOOKUP_TIMEOUT = 1.0                       # 재개하지 못한 앱의 기기를 다시 찾는 상한(초)
 LEFTOVER_POLL_SECONDS = 5                  # 재접속하지 않는 상태에서 재개하지 못한 앱을 다시 확인하는 주기
+STOP_UNLOAD_BUDGET = 2.5                   # stop() 이 스크립트 해제 전체에 쓰는 시간(초). 지나면 요청만 하고 넘어가 세션 분리까지 STOP_SESSION_LIMIT 안에 마친다
 STOP_SESSION_LIMIT = 6.5                   # stop() 이 세션 분리까지 마칠 상한(초, 시작 기준). 엔진의 서비스 종료 상한(8초)보다 짧아야 한다
 DEVICE_HINT_SECONDS = 3
 RECONNECT_BACKOFF_CAP = 60
 LOAD_BUDGET_LOG = "적용 지연 스크립트 {n}개 → 백그라운드 계속"
-UNLOAD_REFUSED = "관측 스크립트 해제·재적용은 세션 재시작으로 수행 → xraygun hooks restart"
+UNLOAD_REFUSED = "관측 스크립트는 마지막에 적용한 것만 해제할 수 있음 → 다시 적용은 xraygun hooks restart, 빼려면 hooks.disabled 에 적고 서버 재시작"
 BUSY_DETAIL = "전환 진행 중 → 완료 후 재요청"
 SPAWN_BUSY = "already in progress"          # 같은 앱의 이전 기동이 끝나지 않아 frida-server 가 거절한 요청 (InvalidOperationError)
 STUCK_HINT = "앱이 멈춰 있으면 기기에서 강제 종료 후 재실행"
 STOPPING_DETAIL = "후킹 서비스 종료 중 → 서버 재시작 후 재요청"
 ALREADY_ATTACHED = "이미 부착된 세션 → 분리 후 재시도"
-FRIDA_MISSING = "frida 패키지 미설치 → pip install 'xraygun[hooks]' (frida 17.x, 기기 frida-server 와 동일 버전)"
+FRIDA_MISSING = "frida 패키지 미설치 → x-raygun 폴더에서 pip install -e '.[hooks]' (frida 17.x, 기기 frida-server 와 동일 버전)"
 JAILED_TEXT = ("비탈옥/비루팅 상태(access=jailed) 또는 frida-server 미응답 → 기기에서 frida-server(root) 실행 확인, Gadget 없이는 계측 불가 "
                "(Gadget 재패키징은 범위 밖)")
 DEVICE_LOST_TEXT = "기기 연결 끊김 (device-lost) → USB 연결·adb/usbmuxd 상태 확인 후 자동 재부착 대기"
@@ -97,6 +101,8 @@ CANCELLED_TEXT = "후킹 작업 취소 (요청)"
 BRIDGES_MISSING = "브리지 번들 없음 → 패키지 재설치 또는 hooks.bridges_dir 지정"
 SKIPPED_SYNTAX_PREFIX = "구문 검사 생략"
 RUN_LAST_POLL_SECONDS = 1.0
+ASLEEP_RETRY_SECONDS = 10.0
+APP_ASLEEP_TEXT = "앱이 응답하지 않음 (화면 밖의 앱은 운영체제가 멈춤) → 기기 화면을 켜고 앱을 화면에 띄우면 이어서 적용"
 JSONL_MAX_MIB = JSONL_MAX_BYTES // (1024 * 1024)
 FILES_MAX_MIB = FILES_MAX_BYTES // (1024 * 1024)
 DRIVER_CLOSE_TIMEOUT = 2.0
@@ -123,7 +129,7 @@ APP_NOT_RUNNING_BACKOFF_TEXT = ("대상 앱 미실행 ({package}) → 앱 실행
 RECONNECT_DISABLED_TEXT = "재부착 비활성 (hooks.reconnect_max: 0) → 수동 재시작 필요 (xraygun hooks attach)"
 # spawn 모드는 항상 패키지를 기동한다: target.extra.process 는 attach 모드의 프로세스 선택자일 뿐이다 (RT-05)
 SPAWN_SELECTOR_TEXT = "target.extra.process ({process}) 는 attach 모드 선택자 → spawn 모드는 패키지 {package} 기동"
-FILE_MASK_INLINE_BYTES = 64 * 1024         # 이보다 큰 텍스트 file 증적의 마스킹·저장은 워커 스레드에서 (루프 정지 방지, SEC-G3)
+FILE_MASK_INLINE_BYTES = 64 * 1024         # 이보다 큰 텍스트 file 증적의 처리·저장은 워커 스레드에서 (루프 정지 방지, SEC-G3)
 LOG_LIMIT_SECONDS = 10.0                   # 메시지마다 나올 수 있는 경고(처리 오류·용량 초과)의 키별 최소 간격, 생략분은 다음 줄에 합산 (SEC-G10)
 KEEP_SESSIONS_RANGE = (1, 1000)
 FILE_CARRY_BATCH = 20                      # 파일 증적 이월 단위: 종료 요청이 남은 파일 전부를 기다리지 않게 한다
@@ -171,6 +177,19 @@ def _iso(ts: float | None = None) -> str:
     return datetime.fromtimestamp(ts if ts is not None else time.time()).astimezone().isoformat(timespec="seconds")
 
 
+def connection_lost(exc: BaseException) -> bool:
+    """대상·frida-server 와의 연결이 끊긴 실패인지. 부착하는 동안 앱이 종료되면 frida 는 TransportError 대신 ProtocolError(the connection is closed)
+    를 내기도 한다 (실기기 확인): 버전 불일치(Unable to communicate with remote frida-server …)와 문구로 구분한다."""
+    name = exception_name(exc)
+    return name == "TransportError" or (name == "ProtocolError" and "connection is closed" in str(exc).lower())
+
+
+def app_asleep(exc: BaseException) -> bool:
+    """부착한 앱이 화면 밖에서 멈춘 실패인지. 연결은 살아 있고 요청만 25초 뒤 TransportError(timeout was reached)로 끝나며, 앱을 화면에 띄우면
+    같은 세션에서 다시 된다 (실기기 확인). 끊긴 연결은 다른 문구(the connection is closed 등)를 낸다."""
+    return exception_name(exc) in ("TransportError", "TimedOutError") and "timeout was reached" in str(exc).lower()
+
+
 def diagnose(exc: BaseException, **ctx: Any) -> str:
     """예외 → 한국어 진단 문구 (§4.11). 클래스 이름으로 판별하므로 실제 frida 예외와 가짜 대역 모두 처리한다.
 
@@ -187,7 +206,7 @@ def diagnose(exc: BaseException, **ctx: Any) -> str:
         return f"훅 스크립트 구문 오류 {ctx.get('file') or ''} → {text}"
     if name == "ServerNotRunningError":
         return "frida-server 연결 실패 → 기기에서 frida-server(root) 실행 상태·버전 확인 (기본 tcp:27042, 원격: hooks.remote 확인)"
-    if name == "ProtocolError":
+    if name == "ProtocolError" and not connection_lost(exc):
         return f"frida-server 프로토콜 불일치 → 호스트 frida {host} 와 동일 버전의 frida-server 설치 필요"
     if (name == "NotSupportedError" and "jailed" in text.lower()) or name == "JailedDeviceError":
         return JAILED_TEXT
@@ -203,12 +222,14 @@ def diagnose(exc: BaseException, **ctx: Any) -> str:
             return f"앱 재개 시간 초과 ({ctx.get('attach_timeout', '?')}초) → 기기·frida-server 상태 확인"
         if ctx.get("phase") == "spawn":
             return f"앱 기동 대기 시간 초과 ({ctx.get('attach_timeout', '?')}초, 기기 측 20초 제한) → 패키지명·기기 상태 확인"
-        return f"부착 시간 초과 ({ctx.get('attach_timeout', '?')}초) → 기기·frida-server 상태 확인"
+        return f"부착 시간 초과 ({ctx.get('attach_timeout', '?')}초) → 기기 화면을 켜고 앱을 화면에 띄운 뒤 재시도, frida-server 상태 확인"
+    if name == "ProcessNotRespondingError":
+        return "앱 프로세스 무응답 → 기기 화면을 켜고 앱을 화면에 띄운 뒤 재시도, 계속되면 앱 재실행 (Android 는 화면 밖의 앱을 동결)"
     if name == "ExecutableNotFoundError":
         return f"앱 기동 실패 ({ctx.get('package') or '?'}) → 패키지 설치 여부 확인"
     if name == "PermissionDeniedError":
         return "계측 권한 거부 → frida-server root 실행·SELinux(--policy-softener) 확인"
-    if name == "TransportError":
+    if connection_lost(exc):
         return (f"frida 연결 끊김 (reason={ctx.get('reason') or 'transport'}) → USB 연결·frida-server 상태 확인 후 자동 재접속 "
                 f"{ctx.get('attempt', 0)}/{ctx.get('attempts_max', 0)}")
     if name == "InvalidOperationError":
@@ -263,9 +284,9 @@ def failure_disposition(exc: BaseException) -> str:
         return "server-wait"
     if name == "InvalidArgumentError" and "device not found" in text:
         return "detached"
-    if name in ("TimedOutError", "TimeoutError") or isinstance(exc, asyncio.TimeoutError):
-        return "detached"
-    if name == "TransportError":
+    if name in ("TimedOutError", "TimeoutError", "ProcessNotRespondingError") or isinstance(exc, asyncio.TimeoutError):
+        return "detached"                                  # 화면 밖에서 동결된 앱은 첫 부착에 시간 초과, 이후 부착에 무응답으로 답한다
+    if connection_lost(exc):
         return "detached"
     if name == "ProcessNotFoundError" and "ambiguous" not in text:
         return "retry"
@@ -274,6 +295,45 @@ def failure_disposition(exc: BaseException) -> str:
     if name == "OperationCancelledError" or isinstance(exc, asyncio.CancelledError):
         return "ignore"
     return "error"
+
+
+class ScriptGate:
+    """스크립트 적용·해제의 순서. 적용끼리는 겹칠 수 있고(오래 걸리는 스크립트가 다른 요청을 막지 않는다) 해제는 단독으로 진행한다: 진행 중인 적용이
+    끝나기를 기다리고, 그 뒤에 들어온 적용은 해제가 끝난 다음 진행한다."""
+
+    def __init__(self) -> None:
+        self._turn = asyncio.Lock()                       # 해제끼리의 순서
+        self._idle, self._open = asyncio.Event(), asyncio.Event()
+        self._idle.set()
+        self._open.set()
+        self._applying = self._unloading = 0
+
+    @contextlib.asynccontextmanager
+    async def applying(self) -> AsyncIterator[None]:
+        while self._unloading:
+            await self._open.wait()
+        self._applying += 1
+        self._idle.clear()
+        try:
+            yield
+        finally:
+            self._applying -= 1
+            if not self._applying:
+                self._idle.set()
+
+    @contextlib.asynccontextmanager
+    async def unloading(self) -> AsyncIterator[None]:
+        self._unloading += 1
+        self._open.clear()
+        try:
+            async with self._turn:
+                while self._applying:
+                    await self._idle.wait()
+                yield
+        finally:
+            self._unloading -= 1
+            if not self._unloading:
+                self._open.set()
 
 
 @dataclass
@@ -288,6 +348,7 @@ class ScriptRuntime:
     loaded_at: str | None = None
     loaded_mono: float | None = None
     load_seq: int = 0                 # 로드 순서 (공유 훅 대상 규칙: 마지막으로 로드된 스크립트 판별, 같은 시각에 로드돼도 구분)
+    hook_seq: int = 0                 # 훅이 실제로 걸린 순서 (되돌리기는 이 역순). spawn 은 앱 재개 뒤에 걸리므로 load_seq 와 다를 수 있다
     line_offset: int = 0
     stale: bool = False
     progress: dict[str, Any] | None = None
@@ -299,7 +360,25 @@ class ScriptRuntime:
     issues: list[LintIssue] = field(default_factory=list)
     stage: str | None = None
     hello_seen: bool = False
+    load_hung: bool = False           # 적용 시간이 지나도 응답이 없는 인스턴스가 기기에 남아 있음 → 해제 차례에 내린다
+    asleep: bool = False              # 앱이 멈춰 적용하지 못함 → 대기로 두고 앱이 깨어나면 이어서 적용 (_retry_asleep)
     manual_unloaded: bool = False     # 운영자 hooks unload → 명시적 load/restart 전까지 자동 재적용(ensure_loaded·재부착) 안 함
+    covered_mono: float | None = None   # 훅 적용 결과(progress hooked, partial 아님)를 받아 빠짐없이 관측하기 시작한 시각, 아니면 None
+    observed_s: int = 0                 # 끊김 없이 관측한 가장 긴 구간(초). 재부착 구간은 더하지 않는다 (부재 판정 근거)
+
+    def cover(self, now: float) -> None:
+        """새 progress 반영: 훅이 모두 걸렸으면 관측 구간을 시작하고, 부분 관측·미적용이면 끝낸다."""
+        p = self.progress or {}
+        if p.get("phase") not in ("hooked", "idle") or p.get("hooked") == 0 or p.get("partial"):
+            self.end_coverage(now)
+        elif self.covered_mono is None:
+            self.covered_mono = now
+
+    def end_coverage(self, now: float) -> None:
+        self.observed_s, self.covered_mono = max(self.observed_s, self.observing_seconds(now)), None
+
+    def observing_seconds(self, now: float) -> int:
+        return int(now - self.covered_mono) if self.covered_mono is not None and self.state == "loaded" else 0
 
     def to_dict(self) -> dict[str, Any]:
         d = self.meta.to_dict()
@@ -321,7 +400,7 @@ class HookService:
     def __init__(self, target: Any, config: Any, *, driver: FridaDriver | None = None, evidence_dir: str | None = None,
                  project_dir: Path | str | None = None, clock: Any = None, sleep: Callable[[float], Any] | None = None,
                  markers: Iterable[str] | None = None, description: str | None = None,
-                 schedule: Callable[[float, Callable[[], None]], Any] | None = None) -> None:
+                 schedule: Callable[[float, Callable[[], None]], Any] | None = None, mask_mode: str = "off") -> None:
         self.target = target
         self._schedule_override = schedule
         self.config = config
@@ -335,6 +414,7 @@ class HookService:
         self.clock = clock or _SystemClock()
         self._sleep = sleep or asyncio.sleep
         self.markers = list(markers or [])
+        self.mask_mode = str(mask_mode or "off")        # traffic.mask_mode: off(원문 유지) | partial | full (후킹에서 partial 은 full 과 같다)
         self.platform = str(getattr(target, "platform", "android"))
         self.package = str(getattr(target, "package", "") or "")
         self.mode = str(getattr(config, "mode", "attach") or "attach")
@@ -346,7 +426,8 @@ class HookService:
         self.loop: asyncio.AbstractEventLoop | None = None
         self._explicit_description = description
         self.session_id: str | None = None
-        self.buffers = BufferSet(int(getattr(config, "max_events", 5000)))
+        self.restarted = False                    # 이 서버 실행에서 점검자가 hooks restart 로 새 회차를 시작했는지 (hook.* 의 대기 판단)
+        self.buffers = BufferSet(int(getattr(config, "max_events", 5000)), self.package)
         self.writer: SessionWriter | None = None
         self.signals = SessionSignals()
         self.router = Router(trigger=self._trigger, log=self._router_log, is_locked=self._is_locked, item_status=self._item_status,
@@ -387,6 +468,7 @@ class HookService:
         self._attached_mono: float | None = None
         self._attached_wall: float | None = None
         self._live_seconds_before = 0          # 같은 세션의 이전 부착 구간 누적(초)
+        self.terminations: list[dict[str, Any]] = []   # 앱 프로세스 종료로 끝난 부착 구간 {seconds, probe(프로브 유예 안의 종료), crash(크래시 요약)}
         self.reconnects = 0
         self._attempt = 0
         self._reachable_last: bool | None = None
@@ -412,6 +494,8 @@ class HookService:
         self._log_rate: dict[str, list[float]] = {}
         self._log_skipped: dict[str, int] = {}
         self._invalid_logged: dict[str, int] = {}
+        self._hook_release: dict[str, asyncio.Future[tuple[int, int]]] = {}   # 훅 되돌림 응답을 기다리는 스크립트
+        self._script_gate = ScriptGate()                          # 스크립트 적용·해제 순서 (_bind_session 이 세션마다 새로 만든다)
         self._once: set[str] = set()
         self._first_evidence_mono: float | None = None
         self._attachments: list[dict[str, Any]] = []
@@ -426,6 +510,8 @@ class HookService:
         self._used_session_ids: set[str] = set()  # 이 프로세스에서 만든 세션 id (같은 초 재시작의 id 재사용 방지)
         self._spec_args: dict[str, dict[str, Any]] = {}   # 스크립트 → 체크리스트 hook.* 스펙 args 병합 (항목 id 순, 충돌 시 앞 항목 우선)
         self._run_last_task: asyncio.Task | None = None
+        self._asleep_task: asyncio.Task | None = None
+        self._app_asleep = False                         # 앱이 멈춰 스크립트 적용을 기다리는 중 (상태의 diagnostic 으로 이유를 알린다)
         self._device_attach_task: asyncio.Task | None = None
         self._probe_token = 0
         self._probe_grace = float(PROBE_GRACE_DEFAULT)
@@ -488,17 +574,19 @@ class HookService:
             "restored_from": self.restored_from, "restored_events": self.restored_events,
             "detached": copy.deepcopy(self.detached_info) if self.detached_info else None,
             "scripts": scripts, "bypass_active": list(self.bypass_active), "probe_active": self.probe_active,
-            "counts": counts, "signals": self.signals.to_dict(), "diagnostic": self.diagnostic,
-            "evidence_dir": f"hooks/{self.session_id}" if self.session_id else None, "message": message,
+            "counts": counts, "signals": self.signals.to_dict(), "terminations": [dict(t) for t in self.terminations],
+            "diagnostic": self.diagnostic or (APP_ASLEEP_TEXT if self._app_asleep else None), "evidence_dir": f"hooks/{self.session_id}" if self.session_id else None, "message": message,
         }
 
     def scripts(self) -> list[dict[str, Any]]:
-        """카탈로그 목록 (ScriptRuntime.to_dict). run() 전에 호출되면(엔진 start 의 자동 연결) 카탈로그를 먼저 구성한다."""
+        """카탈로그 목록 (ScriptRuntime.to_dict + 끊김 없는 관측 시간). run() 전에 호출되면(엔진 start 의 자동 연결) 카탈로그를 먼저 구성한다."""
         if not self._catalogue_built:
             self.build_catalogue()
-        out = []
+        out, now = [], self.clock.monotonic()
         for name in sorted(self.runtimes):
-            out.append(self.runtimes[name].to_dict())
+            rt = self.runtimes[name]
+            live = rt.observing_seconds(now)
+            out.append({**rt.to_dict(), "observing_s": live, "observed_s": max(rt.observed_s, live)})
         return out
 
     def events(self, scripts: list[str] | None = None, since_seq: int = 0, *, kinds: tuple[str, ...] | None = None,
@@ -596,7 +684,8 @@ class HookService:
                               attached_seconds=self.attached_seconds(), events_total=self.buffers.app_events(),
                               bypass_active=list(self.bypass_active), probe_active=self.probe_active, session_id=self.session_id,
                               restored_from=self.restored_from, skew_ms=self.skew_ms, files=files, script_states=states,
-                              dropped=self.buffers.dropped(names), evicted=self.buffers.evicted(names))
+                              dropped=self.buffers.dropped(names), evicted=self.buffers.evicted(names),
+                              host_dropped=self.buffers.host_dropped(names))
 
     def probe_gate(self) -> bool:
         """부착됨 + autorun 관측 스크립트(run_last 제외) 전부 로드 시도 완료 → 프로브·run_last 스크립트 적용 가능."""
@@ -688,7 +777,7 @@ class HookService:
 
     def _request_load(self, name: str) -> None:
         rt = self.runtimes.get(name)
-        if rt is None or rt.state in ("loaded", "loading") or rt.manual_unloaded or self._session is None:
+        if rt is None or rt.state in ("loaded", "loading", "error") or rt.asleep or rt.manual_unloaded or self._session is None:
             return
         if rt.meta.run_last and not self.probe_gate():     # run_last: 관측 스크립트 적용 완료(probe_gate) 뒤 run_last 로더가 적용
             self._start_run_last("late")
@@ -723,11 +812,11 @@ class HookService:
         if isinstance(selection, list):
             chosen = set(selection)
             return lambda meta: meta.name in chosen
-        # auto: 체크리스트 hook.* 스펙이 참조하는 이름 (bridge.hook_specs) + 머리말 items 가 있는 것. bridge 가 없으면 전부
+        # auto: 체크리스트 hook.* 스펙이 참조하는 이름 (bridge.hook_specs) + 우회 스크립트(수동 적용 목록에 표시). bridge 가 없으면 전부
         wanted = self._auto_builtin_names()
         if wanted is None:
             return lambda meta: True
-        return lambda meta: meta.name in wanted
+        return lambda meta: meta.name in wanted or meta.mode == "technique"
 
     def _auto_builtin_names(self) -> set[str] | None:
         if self.bridge is None or not callable(getattr(self.bridge, "hook_specs", None)):
@@ -1293,7 +1382,8 @@ class HookService:
     async def _stop(self) -> None:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + STOP_SESSION_LIMIT
-        for task in (self._wait_task, self._reconnect_task, self._load_task, self._run_last_task, self._device_attach_task, self._leftover_task):
+        for task in (self._wait_task, self._reconnect_task, self._load_task, self._run_last_task, self._asleep_task, self._device_attach_task,
+                     self._leftover_task):
             if task is not None and not task.done():
                 task.cancel()
         try:
@@ -1596,10 +1686,13 @@ class HookService:
         self._carry_events(writer, events)
 
     def _carry_events(self, writer: SessionWriter, events: list[HookEvent]) -> None:
-        """복원·병합한 이벤트를 현재 세션에 순서대로 기록하고, 다른 세션의 파일을 가리키는 file 증적은 배경 작업으로 이월한다 (부착과 앱
-        재개가 파일 수만큼 늦어지지 않게)."""
+        """복원·병합한 이벤트와 누적 폐기 수를 현재 세션에 순서대로 기록하고, 다른 세션의 파일을 가리키는 file 증적은 배경 작업으로 이월한다
+        (부착과 앱 재개가 파일 수만큼 늦어지지 않게)."""
         for ev in events:
             writer.append(ev)
+        for script in list(self.buffers.buffers):
+            self._record_drops(writer, script)
+        writer.flush_counts()
         writer.flush(force=True)
         files = [ev for ev in events if ev.kind == "file" and evidence_session_id(ev.path) not in (None, writer.session_id)]
         if files:
@@ -1748,6 +1841,13 @@ class HookService:
     def _bind_session(self, session: Any, pid: int, name: str) -> None:
         assert self.driver is not None
         self._session = session
+        if self._asleep_task is not None:                # 이전 세션에서 앱이 깨어나기를 기다리던 작업: 새 세션은 처음부터 다시 적용한다
+            self._asleep_task.cancel()
+            self._asleep_task = None
+        self._app_asleep = False
+        for rt in self.runtimes.values():
+            rt.asleep = False
+        self._script_gate = ScriptGate()                 # 닫힌 세션에서 응답 없는 적용이 새 세션의 해제를 막지 않는다
         self.pid = pid
         self.process = name
         self._attached_mono = self.clock.monotonic()
@@ -1800,7 +1900,7 @@ class HookService:
                 raise
             except Exception as e:
                 # 이전 기동이 아직 끝나지 않아 거절된 요청(already in progress)은 응답을 받은 것이다: 이전 요청이 앱을 맡는다
-                if exception_name(e) in ("TransportError", "InvalidOperationError") and SPAWN_BUSY not in str(e):
+                if (connection_lost(e) or exception_name(e) == "InvalidOperationError") and SPAWN_BUSY not in str(e):
                     self._lost_spawns[here] = LostSpawn(self.clock.monotonic(), before)
                     self._watch_leftover()
                     self._log(f"앱 기동 응답 유실 (연결 끊김) → 재연결 시 재개, {STUCK_HINT}", "warn")
@@ -1850,7 +1950,7 @@ class HookService:
         self._attachments.append({"pid": pid, "process": program, "stage": "early", "ts": _iso(self.clock.now()), "mode": "spawn"})
         autorun = self._autorun_scripts("early")
         self._set_state(HookState.SPAWNED, f"{program} pid {pid} (spawn)", log=f"앱 기동(일시 정지): pid {pid} → 초기화 전 스크립트 {len(autorun)}개 적용")
-        grace = float(getattr(self.config, "resume_grace", 10))
+        grace = float(getattr(self.config, "resume_grace", 7))
         started = self.clock.monotonic()
         loaded = await self._load_batch(autorun, "early", budget=grace, resume_pid=pid)
         if self._session is not session or self._stopping:
@@ -2195,6 +2295,11 @@ class HookService:
                     return
                 await self._load_script(rt, stage)
                 progress["done"] += 1
+                if rt.asleep:                             # 멈춘 앱에는 나머지도 넣지 못한다: 하나씩 25초를 기다리지 않고 함께 대기
+                    for other in runtimes[progress["done"]:]:
+                        if other.state not in ("loaded", "loading"):
+                            self._wait_for_app(other)
+                    break
             self._publish_status()
 
         task = self._spawn(loader(), loop_task=True)
@@ -2215,6 +2320,41 @@ class HookService:
                 self._log(LOAD_BUDGET_LOG.format(n=len(pending)), "warn")
         return progress["done"]
 
+    def _wait_for_app(self, rt: ScriptRuntime) -> bool:
+        """멈춘 앱에 적용하지 못한 스크립트를 대기로 둔다. 반환값은 적용 여부(항상 False)."""
+        rt.state, rt.error, rt.asleep = "pending", APP_ASLEEP_TEXT, True
+        self._app_asleep = True
+        if self._asleep_task is None or self._asleep_task.done():
+            self._log(APP_ASLEEP_TEXT, "warn")
+            self._asleep_task = self._spawn(self._retry_asleep(), loop_task=True)
+        return False
+
+    async def _retry_asleep(self) -> None:
+        """앱이 응답할 때까지 하나만 다시 시도하고, 응답하면 대기 중인 나머지를 이어서 적용한다."""
+        session, applied = self._session, 0
+        try:
+            while not self._stopping:
+                await self._sleep(ASLEEP_RETRY_SECONDS)
+                waiting = [rt for rt in self.runtimes.values() if rt.asleep and rt.state == "pending" and not rt.manual_unloaded]
+                for rt in sorted(waiting, key=lambda r: (r.meta.priority, r.meta.name)):
+                    if self._session is not session or self._stopping:
+                        return
+                    if rt.state != "pending":             # 기다리는 사이 다른 요청이 적용함
+                        continue
+                    applied += await self._load_script(rt, "late")
+                    if rt.asleep:
+                        break
+                    if self._session is session:
+                        self._app_asleep = False
+                else:
+                    if applied:
+                        self._log(f"앱 응답 확인 → 대기하던 스크립트 {applied}개 적용")
+                    return
+        finally:
+            if self._asleep_task in (None, asyncio.current_task()):
+                self._app_asleep = False
+                self._publish_status()
+
     def _merged_params(self, rt: ScriptRuntime) -> dict[str, Any]:
         """머리말 params < hooks.params[name] < 체크리스트 스펙 args(결정적 병합) < 운영자·플러그인 지정 params."""
         merged: dict[str, Any] = dict(rt.meta.params)
@@ -2224,7 +2364,7 @@ class HookService:
         merged.update(self._spec_args.get(rt.meta.name) or {})
         merged.update(rt.params or {})
         # 머리말 params 가 pii_markers 를 선언한 스크립트(sdk_data_*)에는 traffic.pii_markers(서비스 markers)를 넘긴다:
-        # hooks.params·스펙 args 가 값을 주지 않았을 때만. 호스트 측 마스킹은 값을 가릴 뿐 marker 태그를 붙이지 못하므로 값 자체가 필요하다
+        # hooks.params·스펙 args 가 값을 주지 않았을 때만. 호스트 측 처리는 marker 태그를 붙이지 못하므로 값 자체가 필요하다
         if "pii_markers" in rt.meta.params and self.markers and not merged.get("pii_markers"):
             merged["pii_markers"] = list(self.markers)
         return merged
@@ -2232,20 +2372,50 @@ class HookService:
     def _init_const(self, rt: ScriptRuntime, stage: str) -> dict[str, Any]:
         return {"params": self._merged_params(rt), "script": rt.meta.name, "session": self.session_id, "stage": stage,
                 "platform": self.platform, "package": self.package, "apiLevel": self.signals.api_level, "osVersion": self.signals.os_version,
-                "frida": self._host_version(), "maxEvents": int(getattr(self.config, "max_events", 5000))}
+                "frida": self._host_version(), "maxEvents": int(getattr(self.config, "max_events", 5000)),
+                "mask": "off" if self.mask_mode == "off" else "full"}
 
-    async def _load_script(self, rt: ScriptRuntime, stage: str, *, deadline: float | None = None, bridge_mode: str | None = None) -> bool:
-        """스크립트 1개 create → load → init. 실패는 rt.state=error 와 로그로 남기고 False.
+    async def _load_script(self, rt: ScriptRuntime, stage: str, *, deadline: float | None = None, bridge_mode: str | None = None,
+                           reload: bool = False) -> bool:
+        """스크립트 1개 적용. reload=True 는 적용된 스크립트를 내리고 다시 적용한다.
 
         이미 로드 중·로드됨이면 바로 돌아간다 (첫 await 전에 동기적으로 loading 을 선점하므로 백그라운드 로더·플러그인 요청·명령이 같은
-        스크립트를 두 번 만들지 않는다). 재적용은 호출자가 먼저 해제(unloaded)한다.
+        스크립트를 두 번 만들지 않는다). 해제와는 겹치지 않는다: 해제는 뒤에 적용한 스크립트를 내렸다가 다시 적용하므로 그 사이에 다른
+        적용이 끼어들면 훅 순서가 어긋나 앱이 종료된다. 오류 상태로 남은 이전 인스턴스는 훅을 쥐고 있을 수 있어 먼저 내린다.
         """
-        assert self.driver is not None
-        session = self._session
+        session, gate = self._session, self._script_gate
         if session is None:
             return False
-        if rt.state in ("loading", "loaded"):
+        if not reload and rt.state in ("loading", "loaded"):
             return rt.state == "loaded"
+        rt.state = "loading"
+        async with gate.applying() if rt.handle is None else gate.unloading():
+            if self._session is session and rt.handle is not None:
+                await self._take_down(rt, "loading")
+            if self._session is not session:              # 차례를 기다리는 사이 세션이 닫힘: 상태는 닫은 쪽이 정한다
+                return False
+            applied = await self._apply_script(rt, stage, deadline=deadline, bridge_mode=bridge_mode)
+        if rt.load_hung:
+            async with gate.unloading():
+                if self._session is session and rt.load_hung and rt.handle is not None:
+                    await self._take_down(rt, "error")
+        return applied
+
+    async def _apply_script(self, rt: ScriptRuntime, stage: str, *, deadline: float | None = None, bridge_mode: str | None = None) -> bool:
+        """(_script_gate 안에서) create → load → init. 실패는 rt.state=error 와 로그로 남기고, 우회 스크립트이면 판정 보류 표시도 거둔다."""
+        session = self._session
+        applied = await self._create_and_load(rt, stage, deadline=deadline, bridge_mode=bridge_mode)
+        if not applied and self._session is session:
+            self._drop_bypass(rt)
+        return applied
+
+    def _drop_bypass(self, rt: ScriptRuntime) -> None:
+        if rt.meta.name in self.bypass_active:
+            self.bypass_active.remove(rt.meta.name)
+
+    async def _create_and_load(self, rt: ScriptRuntime, stage: str, *, deadline: float | None, bridge_mode: str | None) -> bool:
+        assert self.driver is not None
+        session = self._session
         meta = rt.meta
         host = self._host_version()
         if host != "?" and not frida_requirement_ok(meta.frida, host):
@@ -2262,9 +2432,11 @@ class HookService:
         timeout = float(meta.timeout or getattr(self.config, "script_timeout", 30))
         if deadline is not None:
             timeout = max(0.05, min(timeout, float(deadline)))
-        rt.state, rt.error, rt.stage, rt.hello_seen = "loading", None, stage, False
-        rt.bridges_loaded = []
-        mode = bridge_mode or getattr(self.config, "bridges", "lazy")
+        rt.state, rt.error, rt.stage, rt.hello_seen, rt.asleep = "loading", None, stage, False, False
+        rt.progress, rt.covered_mono = None, None            # 이전 적용의 훅 결과를 새 적용의 관측 근거로 쓰지 않는다
+        rt.bridges_loaded, rt.load_hung = [], False
+        # 브리지 없이 적용했다가 자동 주입으로 바꾼 스크립트는 이후 재적용에서도 브리지를 받는다
+        mode = bridge_mode or ("lazy" if rt.bridge_retry_done else getattr(self.config, "bridges", "lazy"))
         if mode in ("lazy", "prepend") and not self._bridges.available:
             mode = "none"                                   # 번들 없음 (§4.6 3단계): 접근 시 ReferenceError → 번들 없음 오류로 표시
         rt.bridge_mode = mode
@@ -2296,6 +2468,8 @@ class HookService:
             elif exception_name(e) == "InvalidOperationError":
                 rt.state = "destroyed"
                 return False
+            elif app_asleep(e):
+                return self._wait_for_app(rt)
             else:
                 rt.error = f"스크립트 생성 실패: {diagnose(e) or text}"
             rt.state = "error"
@@ -2304,6 +2478,7 @@ class HookService:
         if self._session is not session:                  # 만드는 사이 세션이 닫힘: 상태는 닫은 쪽이 정한다
             return False
         rt.handle = script
+        rt.load_seq = rt.hook_seq = next(self._load_counter)      # 적용에 실패해도 훅은 남을 수 있어 먼저 정하고 끝나면 다시 정한다
         self.driver.on_message(script, self._message_handler(rt))
         self.driver.on_log(script, self._log_handler(rt))
         try:
@@ -2311,14 +2486,10 @@ class HookService:
         except asyncio.TimeoutError:
             if self._session is not session:
                 return self._load_outdated(rt, script)
-            rt.state = "error"
+            rt.state, rt.load_hung = "error", True        # 훅을 걸었을 수 있어 여기서 바로 내리지 않고 부른 쪽이 해제 차례에 순서대로 내린다
             rt.error = (f"스크립트 로드 시간 초과 ({timeout}초): {meta.name} → 초기화 코드의 동기 대기(enumerateLoadedClasses, "
                         f"recv().wait) 확인")
             self._log(rt.error, "warn")
-            try:
-                await asyncio.wait_for(self.driver.unload(script), UNLOAD_TIMEOUT)
-            except Exception:  # noqa: BLE001
-                pass
             return False
         except Exception as e:  # noqa: BLE001
             if self._session is not session:
@@ -2326,6 +2497,8 @@ class HookService:
             if exception_name(e) == "InvalidOperationError":
                 rt.state = "destroyed"
                 return False
+            if app_asleep(e):                             # 앱이 깨어나 뒤늦게 훅을 걸 수 있다: 다시 적용할 때 _load_script 가 먼저 내린다
+                return self._wait_for_app(rt)
             rt.state, rt.error = "error", f"스크립트 로드 실패: {diagnose(e) or str(e)}"
             self._log(f"{rt.error}: {meta.name}", "warn")
             return False
@@ -2352,7 +2525,7 @@ class HookService:
         if rt.state == "error":
             return False
         rt.state, rt.loaded_at, rt.loaded_mono = "loaded", _iso(self.clock.now()), self.clock.monotonic()
-        rt.load_seq = next(self._load_counter)
+        rt.load_seq = rt.hook_seq = next(self._load_counter)      # 겹쳐 적용하면 나중에 끝난 쪽의 훅이 위에 있다
         rt.stale = False
         if meta.mode == "technique" and meta.name not in self.bypass_active:
             self.bypass_active.append(meta.name)
@@ -2368,7 +2541,7 @@ class HookService:
             token = self._probe_token
             self._schedule_later(self._probe_grace, lambda: self._probe_grace_elapsed(token))
         if meta.timeout and meta.mode in ("probe", "technique") and "timeout" in (self._header_keys(meta)):
-            self._spawn(self._auto_unload(rt, int(meta.timeout)), loop_task=True)
+            self._spawn(self._auto_unload(rt, rt.load_seq, int(meta.timeout)), loop_task=True)
         return True
 
     def _load_outdated(self, rt: ScriptRuntime, script: Any) -> bool:
@@ -2405,16 +2578,17 @@ class HookService:
             return set()
         return {k for _, k, _v in found}
 
-    async def _auto_unload(self, rt: ScriptRuntime, seconds: int) -> None:
+    async def _auto_unload(self, rt: ScriptRuntime, load_seq: int, seconds: int) -> None:
+        """적용 1회의 자동 해제 타이머. 그사이 다시 적용했으면(load_seq 가 다름) 새 적용의 타이머에 맡긴다."""
         await self._sleep(seconds)
-        if rt.state == "loaded" and self._session is not None and not self._stopping:
+        if rt.state == "loaded" and rt.load_seq == load_seq and self._session is not None and not self._stopping:
             self._log(f"자동 해제 ({seconds}초 timeout): {rt.meta.name}")
             await self._unload_runtime(rt)
 
     def _after_loaded_all(self) -> None:
         loaded = [rt for rt in self.runtimes.values() if rt.state == "loaded"]
         attempted = [rt for rt in self.runtimes.values() if rt.state in ("loaded", "error")]
-        if attempted and not loaded:
+        if attempted and not loaded and not self._app_asleep:
             self.diagnostic = "로드된 스크립트 없음 → xraygun hooks lint 로 구문 확인"
             self._log(self.diagnostic, "error")
             self._publish_status()
@@ -2439,8 +2613,8 @@ class HookService:
 
     @staticmethod
     def _is_bulk_message(message: Any) -> bool:
-        """수집 상한(초당 건수)을 적용할 메시지: evidence·log·file·legacy(스키마 없는 send)·console 로그. 브리지 요청·hello·progress·
-        finding·verdict·스크립트 오류는 항상 처리한다 (브리지 요청을 버리면 스크립트가 recv().wait() 에서 멈춘다)."""
+        """수집 상한(초당 건수)을 적용할 메시지: evidence·log·file·legacy(스키마 없는 send)·console 로그. 브리지 요청·훅 되돌림 응답·폐기 건수·hello·
+        progress·finding·verdict·스크립트 오류는 항상 처리한다 (브리지 요청을 버리면 스크립트가 recv().wait() 에서 멈춘다)."""
         if not isinstance(message, dict):
             return False
         mtype = message.get("type")
@@ -2453,16 +2627,34 @@ class HookService:
             return not (payload[:1] == ["frida:rpc"])
         if not isinstance(payload, dict):
             return True
-        if payload.get("type") == LOAD_BRIDGE_TYPE:
+        if payload.get("type") in (LOAD_BRIDGE_TYPE, HOOKS_STARTED_TYPE, HOOKS_RELEASED_TYPE, DROPPED_TYPE):
             return False
         if "schema" not in payload:
             return True
         return payload.get("kind") in ("evidence", "log", "file")
 
+    def _record_drops(self, writer: SessionWriter | None, script: str) -> None:
+        """누적 폐기 수를 기록기에 넘긴다 (복원한 세션도 같은 수를 보이게)."""
+        if writer is not None:
+            writer.drop_update(script, self.buffers.dropped([script]), self.buffers.host_dropped([script]))
+
+    def _note_dropped(self, script: str, n: int, host: int = 0) -> None:
+        if n:
+            self.buffers.note_dropped(script, n, host=host)
+            self._record_drops(self.writer, script)
+
+    @staticmethod
+    def _carried_drops(message: dict[str, Any]) -> int:
+        """이벤트로 저장하지 않는 메시지가 싣고 온 스크립트 측 폐기 수. 스키마 없는 send 의 dropped 는 다른 뜻일 수 있어 읽지 않는다."""
+        payload = message.get("payload")
+        return payload_dropped(payload) if isinstance(payload, dict) and payload.get("schema") == SCHEMA else 0
+
     def _handle_message(self, rt: ScriptRuntime, message: dict[str, Any], data: bytes | None) -> None:
         assert self.driver is not None
         if self._is_bulk_message(message) and not self._rate_gate.allow(rt.meta.name, self.clock.monotonic()):
-            self.buffers.note_dropped(rt.meta.name)
+            payload = message.get("payload")
+            log = message.get("type") == "log" or (isinstance(payload, dict) and "schema" in payload and payload.get("kind") == "log")
+            self._note_dropped(rt.meta.name, 1 + self._carried_drops(message), host=0 if log else 1)       # 로그 출력에는 찾던 호출이 없다
             self._log_once(f"flood:{rt.meta.name}", f"후킹 이벤트 유입 과다 ({rt.meta.name}: 초당 {HOOK_EVENT_RATE}건 초과) → 초과분 폐기, "
                                                     f"폐기 건수 집계", "warn")
             return
@@ -2476,10 +2668,23 @@ class HookService:
             if global_name not in rt.bridges_loaded:
                 rt.bridges_loaded.append(global_name)
             return
+        if parsed.kind == "hooking":
+            rt.hook_seq = next(self._load_counter)
+            return
+        if parsed.kind == "released":
+            waiter = self._hook_release.get(rt.meta.name)
+            if waiter is not None and not waiter.done():
+                count, busy = ((parsed.payload or {}).get(key) for key in ("count", "busy"))
+                waiter.set_result((count if isinstance(count, int) else 0, busy if isinstance(busy, int) else 0))
+            return
+        if parsed.kind == "dropped":                        # 건수만 센다: 이벤트로 저장하면 링 버퍼의 증적을 밀어낸다
+            self._note_dropped(rt.meta.name, payload_dropped(parsed.payload))
+            return
         if parsed.kind == "ignored":
             return
         if parsed.kind == "invalid":
             self.buffers.invalid += 1
+            self._note_dropped(rt.meta.name, self._carried_drops(message))
             n = self._invalid_logged.get(rt.meta.name, 0)
             if n < INVALID_LOG_LIMIT:
                 self._invalid_logged[rt.meta.name] = n + 1
@@ -2498,15 +2703,15 @@ class HookService:
         if event.kind == "finding" and rt.meta.mode == "observe":
             self._log_once(f"finding-observe:{rt.meta.name}", f"관측 스크립트의 finding 메시지 무시 → mode=custom 으로 선언 ({rt.meta.name})", "warn")
             event = HookEvent(seq=0, ts=event.ts, script=event.script, kind="log", level="warn",
-                              msg=f"finding 무시 (mode=observe): {event.summary}")
-        if event.kind == "verdict":
+                              msg=f"finding 무시 (mode=observe): {event.summary}", extra={k: v for k, v in event.extra.items() if k == "dropped"})
+        if event.kind == "verdict" and (rt.meta.mode != "custom" or event.item not in rt.meta.items):
+            self._note_dropped(rt.meta.name, self._carried_drops(message))
             if rt.meta.mode != "custom":
                 self._log_once(f"verdict-mode:{rt.meta.name}", f"verdict 메시지는 custom 스크립트만 허용 → 무시 ({rt.meta.name}, mode={rt.meta.mode})", "warn")
-                return
-            if event.item not in rt.meta.items:
+            else:
                 self._log_once(f"verdict-item:{rt.meta.name}:{event.item}", f"verdict 대상 항목이 머리말 items 에 없음: {event.item} ({rt.meta.name})", "warn")
-                return
-        mask_event(event, self.markers)
+            return
+        mask_event(event, self.markers, self.mask_mode)
         if event.kind == "evidence" and self._first_evidence_mono is None:
             self._first_evidence_mono = self.clock.monotonic()
             if self.signals.startup_terminated:         # 이전 부착의 '시작 직후 종료' 뒤 재부착에서 관측이 온다 → 지속적 대응이 아니었다
@@ -2514,9 +2719,11 @@ class HookService:
                 self._log("재부착 뒤 관측 수신 → 앱 시작 직후 종료 표시 해제 (일회성 종료)")
         stored, merged = self.buffers.add(event, session=self.session_id)
         rt.events += 1
+        if event.extra.get("dropped"):
+            self._record_drops(self.writer, rt.meta.name)
         if stored.kind == "file" and not merged:
             if self.writer is not None and parsed.data is not None and self._offload_file(stored, parsed.data):
-                # 큰 텍스트 파일 증적: 마스킹(정규식)·기록을 워커 스레드로 넘긴다. jsonl 줄·WS 이벤트는 저장 경로가 정해진 뒤 작업이 남긴다 (SEC-G3)
+                # 큰 텍스트 파일 증적: 텍스트 처리(mask_text)·기록을 워커 스레드로 넘긴다. jsonl 줄·WS 이벤트는 저장 경로가 정해진 뒤 작업이 남긴다 (SEC-G3)
                 if self._spawn(self._store_file_async(rt, stored, parsed.data), loop_task=True) is not None:
                     return
             self._store_file(rt, stored, parsed.data)
@@ -2531,6 +2738,7 @@ class HookService:
             self._engine_log_rate_limited(rt.meta.name, stored)
         if stored.kind == "progress":
             rt.progress = dict(stored.extra)
+            rt.cover(self.clock.monotonic())
         if stored.kind == "finding" and rt.meta.mode == "probe":
             self.signals.probe_outcome = "callbacks"
         if not merged:
@@ -2546,7 +2754,7 @@ class HookService:
         saved = None
         limit = int(getattr(self.config, "max_file_bytes", 5242880))
         if self.writer is not None and data is not None:
-            saved = self.writer.save_file(stored, data, max_bytes=limit, markers=self.markers)
+            saved = self.writer.save_file(stored, data, max_bytes=limit, markers=self.markers, mode=self.mask_mode)
         if saved is None:
             if data is not None and len(data) > limit:
                 self._log_limited(f"file-cap:{rt.meta.name}", f"파일 증적 용량 상한 초과 → 저장 생략: {stored.name}", "warn")
@@ -2555,14 +2763,14 @@ class HookService:
             self.buffers.buffer(rt.meta.name).touch()        # 스냅샷 사본에 경로 반영
 
     async def _store_file_async(self, rt: ScriptRuntime, stored: HookEvent, data: bytes) -> None:
-        """큰 텍스트 file 증적: 워커 스레드에서 마스킹·저장하고 jsonl 줄까지 남긴 뒤 WS 이벤트를 보낸다 (루프 스레드는 막히지 않는다). 도중에
+        """큰 텍스트 file 증적: 워커 스레드에서 처리(mask_text)·저장하고 jsonl 줄까지 남긴 뒤 WS 이벤트를 보낸다 (루프 스레드는 막히지 않는다). 도중에
         서비스가 종료되거나 hooks restart 로 세션이 바뀌어도 파일과 이벤트 줄은 받은 세션에 함께 남는다."""
         limit = int(getattr(self.config, "max_file_bytes", 5242880))
         writer = self.writer
 
         def store(writer: SessionWriter) -> None:
             try:
-                stored.path = writer.save_file(stored, data, max_bytes=limit, markers=self.markers)
+                stored.path = writer.save_file(stored, data, max_bytes=limit, markers=self.markers, mode=self.mask_mode)
             finally:
                 writer.append(stored)
                 writer.flush(force=True)                # 이미 닫힌 기록기일 수 있다
@@ -2638,8 +2846,7 @@ class HookService:
         self._log(rt.error, "warn")
 
     async def _reload_with_lazy(self, rt: ScriptRuntime) -> None:
-        await self._unload_runtime(rt, quiet=True)
-        await self._load_script(rt, rt.stage or "late", bridge_mode="lazy")
+        await self._load_script(rt, rt.stage or "late", bridge_mode="lazy", reload=True)
         self._publish_status()
 
     def _engine_log_rate_limited(self, script: str, event: HookEvent) -> None:
@@ -2714,6 +2921,7 @@ class HookService:
         if self._attached_mono is not None:
             self._live_seconds_before += int(now_mono - self._attached_mono)
         for rt in self.runtimes.values():
+            rt.end_coverage(now_mono)
             if rt.state in ("loaded", "loading"):
                 rt.state = "destroyed"
             rt.handle = None
@@ -2721,12 +2929,17 @@ class HookService:
         crash_summary = getattr(crash, "summary", None) if crash is not None else None
         report_file = None
         if crash is not None and self.writer is not None:
-            report_file = self.writer.save_crash(crash_summary, getattr(crash, "report", None), self.clock.now(), markers=self.markers)
+            report_file = self.writer.save_crash(crash_summary, getattr(crash, "report", None), self.clock.now(), markers=self.markers,
+                                                 mode=self.mask_mode)
         if reason == "process-terminated":
             if self._attached_mono is not None and (now_mono - self._attached_mono) < STARTUP_TERMINATED_SECONDS and self._first_evidence_mono is None:
                 self.signals.startup_terminated = True
-            if self._probe_loaded_mono is not None and (now_mono - self._probe_loaded_mono) <= self._probe_grace:
+            by_probe = self._probe_loaded_mono is not None and (now_mono - self._probe_loaded_mono) <= self._probe_grace
+            if by_probe:
                 self.signals.probe_outcome = "terminated"
+            if self._attached_mono is not None:
+                self.terminations = [*self.terminations, {"seconds": int(now_mono - self._attached_mono), "probe": by_probe,
+                                                             "crash": crash_summary}][-TERMINATIONS_MAX:]
         self._attached_mono = None
         ts = _iso(self.clock.now())
         reason_ko = DETACH_REASON_KO.get(reason, reason)
@@ -2766,7 +2979,7 @@ class HookService:
         if crash is None or getattr(crash, "pid", None) not in (None, self.pid):
             return
         summary = getattr(crash, "summary", None)
-        path = (self.writer.save_crash(summary, getattr(crash, "report", None), self.clock.now(), markers=self.markers)
+        path = (self.writer.save_crash(summary, getattr(crash, "report", None), self.clock.now(), markers=self.markers, mode=self.mask_mode)
                 if self.writer is not None else None)
         self._log(f"대상 프로세스 크래시 보고: {summary or '-'} → 증적 {path or '저장 없음'}", "warn")
         if self.detached_info is not None and self.detached_info.get("crash") is None:
@@ -2866,7 +3079,7 @@ class HookService:
                     self._set_state(HookState.DETACHED, text, diagnostic=f"{text}, {wait_text}",
                                     log=None if quiet else f"{text}, {wait_text}", level="warn")
                     continue
-                if attaching or count_attempt or exception_name(e) == "TransportError":   # attach() 자체의 실패는 항상 시도를 소모한다
+                if attaching or count_attempt or connection_lost(e):   # attach() 자체의 실패는 항상 시도를 소모한다
                     self._attempt += not reattach         # 재부착은 요청하기 전에 이미 셌다
                     if self._attempt > attempts_max:
                         self._set_state(HookState.ERROR, "재부착 실패", diagnostic=exhausted, log=exhausted, level="error")
@@ -2884,14 +3097,25 @@ class HookService:
                 task.cancel()
         await self._release_suspended("기동 후 세션 종료")
         if session is not None and self.driver is not None:
+            # 적용의 역순으로 해제: 같은 Java 메서드를 후킹한 스크립트를 먼저 적용한 것부터 내리면 나중 스크립트의 훅이 해제된 메모리를 가리켜
+            # 앱이 종료된다 (실기기 확인). 오류 상태로 남은 스크립트의 훅도 같은 순서로 내린다
+            ordered = sorted(self.runtimes.values(), key=lambda r: r.load_seq, reverse=True)
+            await self._release_java_hooks(ordered)
+            clock = asyncio.get_running_loop().time
+            until = clock() + STOP_UNLOAD_BUDGET
+            answers = True                               # 응답이 한 번 끊긴 앱(화면이 꺼져 동결된 앱 등)에는 나머지 해제를 요청만 한다
             for rt in self.runtimes.values():
-                if rt.state == "loaded" and rt.handle is not None:
+                rt.end_coverage(self.clock.monotonic())
+            for rt in ordered:
+                if rt.state != "destroyed" and rt.handle is not None:
                     try:
-                        await asyncio.wait_for(self.driver.unload(rt.handle), UNLOAD_TIMEOUT)
+                        limit = max(0.05, until - clock()) if self._stopping else UNLOAD_TIMEOUT if answers else 0.05
+                        await asyncio.wait_for(self.driver.unload(rt.handle), limit)
+                    except asyncio.TimeoutError:
+                        answers = False
                     except Exception:  # noqa: BLE001 - InvalidOperationError(이미 소멸) 포함
                         pass
-                    rt.state = "unloaded"
-                elif rt.state == "loading":              # 적용 작업이 취소됨: 다음 부착에서 다시 적용
+                if rt.state in ("loaded", "loading"):    # loading: 적용 작업이 취소됨 → 다음 부착에서 다시 적용
                     rt.state = "unloaded"
                 rt.handle = None
             try:
@@ -2940,18 +3164,20 @@ class HookService:
             for rt in list(self.runtimes.values()):
                 rt.state, rt.events, rt.errors, rt.progress, rt.bridges_loaded, rt.handle = "pending", 0, 0, None, [], None
                 rt.manual_unloaded = False
+                rt.covered_mono, rt.observed_s = None, 0
             self.restored_from, self.restored_events = None, 0
             self._merged_sessions = set()
             self._rate_gate.reset()
             self._restore_done = True
             self.signals = SessionSignals(api_level=self.signals.api_level, os_version=self.signals.os_version)
             self._live_seconds_before = 0
+            self.terminations = []
             self._attempt = 0
             self.reconnects = 0
             self.skew_ms, self.frida_server, self.version_match = None, None, None
             self._attachments, self._timeline = [], []
             self._invalid_logged, self._log_skipped, self._log_rate = {}, {}, {}
-            self.session_id, self.writer = None, None
+            self.session_id, self.writer, self.restarted = None, None, True
             placeholder = session_id_for(0, self.clock.now())
             self._log(f"후킹 세션 재시작: 새 세션 {placeholder.rsplit('-', 1)[0]}-<pid> (이전 관측 버퍼 초기화, 증적은 hooks/{old or '-'}/ 에 보존)")
         finally:
@@ -3027,34 +3253,127 @@ class HookService:
         if rt.state == "loaded":
             self._check_unload_allowed(rt)
             self._log(f"스크립트 재적용: {rt.meta.name} (관측 버퍼 유지)")
-            await self._unload_runtime(rt, quiet=True)
-        await self._load_script(rt, "late")
+        await self._load_script(rt, "late", reload=rt.state == "loaded")
         self._publish_status()
         return rt.to_dict()
 
-    async def _unload_runtime(self, rt: ScriptRuntime, *, quiet: bool = False) -> None:
+    def _uses_java_hooks(self, rt: ScriptRuntime) -> bool:
+        return rt.meta.is_bundle or "Java" in rt.bridges_loaded or \
+            (rt.bridge_mode == "prepend" and "java" in bridge_names_for(rt.meta.bridges, self.platform))
+
+    async def _release_java_hooks(self, targets: Iterable[ScriptRuntime]) -> None:
+        """해제할 스크립트의 Java 훅을 실제로 걸린 순서의 역순으로 먼저 되돌리고, 훅 안에 있던 앱 스레드가 빠져나올 시간을 준다. 앱이 훅을 실행하는
+        중에 바로 해제하면 해제된 대체 메서드로 복귀해 앱이 종료된다 (실기기 확인). 응답이 없으면 상한까지만 기다린다."""
         assert self.driver is not None
-        handle, rt.handle = rt.handle, None
-        if handle is not None:
+        if self.platform != "android" or not self._bridges.releases_java_hooks:
+            return
+        waiters: dict[str, asyncio.Future[tuple[int, int]]] = {}              # 이름 → (되돌린 훅 수, 앱 스레드가 아직 실행 중인 훅 수)
+        for rt in sorted(targets, key=lambda r: r.hook_seq, reverse=True):
+            if rt.handle is None or rt.state == "destroyed" or rt.meta.is_bundle or not self._uses_java_hooks(rt):
+                continue                                  # 번들(ESM)은 자체 브리지를 쓰므로 요청을 받지 못한다
+            waiters[rt.meta.name] = self._hook_release[rt.meta.name] = asyncio.get_running_loop().create_future()
             try:
-                await asyncio.wait_for(self.driver.unload(handle), UNLOAD_TIMEOUT)
-            except Exception:  # noqa: BLE001
-                pass
-        rt.state = "unloaded"
-        if rt.meta.name in self.bypass_active:
-            self.bypass_active.remove(rt.meta.name)
+                self.driver.post(rt.handle, {"type": RELEASE_HOOKS_TYPE})
+            except Exception:  # noqa: BLE001 - InvalidOperationError(이미 소멸) 포함
+                waiters.pop(rt.meta.name).cancel()
+        try:
+            if waiters:
+                done, _ = await asyncio.wait(waiters.values(), timeout=HOOK_RELEASE_TIMEOUT)
+                if any(w.result()[0] for w in done):
+                    await asyncio.sleep(HOOK_RELEASE_GRACE)
+                busy = {name: w.result()[1] for name, w in waiters.items() if w in done and w.result()[1]}
+                if busy:
+                    self._log(f"실행 중인 훅 {sum(busy.values())}개 ({', '.join(busy)}) → 해제하면 앱이 종료될 수 있음, 종료 시 앱 재실행", "warn")
+        finally:
+            for name, waiter in waiters.items():
+                waiter.cancel()
+                if self._hook_release.get(name) is waiter:
+                    del self._hook_release[name]
+
+    async def _release_handle(self, rt: ScriptRuntime, state: str) -> None:
+        """인스턴스 해제. 상태는 기다리기 전에 정하고, 세션이 닫혀 이미 정리된 스크립트는 건드리지 않는다 (상태는 닫은 쪽이 정한다)."""
+        assert self.driver is not None
+        if rt.handle is None:
+            return
+        rt.end_coverage(self.clock.monotonic())
+        handle, rt.handle, rt.state = rt.handle, None, state
+        try:
+            await asyncio.wait_for(self.driver.unload(handle), UNLOAD_TIMEOUT)
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _unload_runtime(self, rt: ScriptRuntime) -> None:
+        """스크립트 1개 해제 (진행 중인 적용·해제가 끝난 뒤)."""
+        session = self._session
+        async with self._script_gate.unloading():
+            if session is not None and self._session is session and rt.handle is not None:
+                await self._take_down(rt, "unloaded")
+
+    def _taken_down_with(self, rt: ScriptRuntime) -> list[ScriptRuntime]:
+        """rt 를 내릴 때 함께 내릴 스크립트(rt 포함)를 내리는 순서(적용의 역순)로 돌려준다. rt 보다 나중에 훅이 걸렸거나 나중에 적용한 Java 훅 스크립트가 대상이다.
+        두 순서가 다르면(spawn 의 첫 스크립트는 훅이 맨 나중에 걸린다) 새로 든 스크립트에도 같은 조건을 적용한다."""
+        group = [rt]
+        if self.platform == "android" and self._uses_java_hooks(rt):
+            rest = [r for r in self.runtimes.values() if r is not rt and r.handle is not None and r.state != "destroyed" and self._uses_java_hooks(r)]
+            while True:
+                loaded, hooked = min(r.load_seq for r in group), min(r.hook_seq for r in group)
+                more = [r for r in rest if r.load_seq > loaded or r.hook_seq > hooked]
+                if not more:
+                    break
+                group += more
+                rest = [r for r in rest if not any(r is m for m in more)]
+        return sorted(group, key=lambda r: r.load_seq, reverse=True)
+
+    async def _take_down(self, rt: ScriptRuntime, state: str) -> None:
+        """(_script_gate 의 해제 차례에) 스크립트 1개를 내리고 state(unloaded, 곧 다시 적용하면 loading, 적용 시간 초과면 error)로 둔다. Android 에서 Java 훅을 쓰는 스크립트가 뒤에
+        적용되어 있으면 그 스크립트들을 역순으로 내린 뒤 다시 적용한다: 같은 메서드를 후킹한 앞 스크립트만 내리면 뒤 스크립트의 훅이 끊기고 이후
+        해제에서 앱이 종료된다 (실기기 확인). 프로브는 다시 적용하면 새 시험이 되고 오류 상태 스크립트는 다시 실패하므로 내리기만 한다.
+        기다리는 사이 세션이 바뀌면 그대로 끝낸다: 남은 스크립트와 표시는 새 세션의 것이다."""
+        session = self._session
+        group = self._taken_down_with(rt)
+        await self._release_java_hooks(group)
+        if self._session is not session:                  # 되돌림을 기다리는 사이 세션이 닫힘
+            return
+        again: list[ScriptRuntime] = []
+        for other in group:
+            if other is rt:
+                await self._release_handle(rt, state)
+                if self._session is not session:
+                    return
+                continue
+            # 다시 적용할 때까지 loading: 점검 요청이 끼어들어 따로 적용하지 않는다. 그 밖에는 error, 또는 다른 요청이 재적용을 기다리는 중(loading)
+            probe, reapply = other.meta.mode == "probe", other.state == "loaded"
+            await self._release_handle(other, "unloaded" if probe else "loading" if reapply else other.state)
+            if self._session is not session:
+                return
+            if probe:
+                self.probe_active = False
+                self._log(f"스크립트 해제: {other.meta.name} (공유 훅 보호) → 필요 시 xraygun hooks load {other.meta.name} 로 재적용")
+            elif reapply:
+                again.insert(0, other)
+            else:
+                self._drop_bypass(other)
         if rt.meta.mode == "probe":
             self.probe_active = False
-        if not quiet:
+        if state == "unloaded":
+            self._drop_bypass(rt)
             self._log(f"스크립트 해제: {rt.meta.name}")
+        if again:
+            self._log(f"공유 훅 유지: {rt.meta.name} 뒤에 적용한 스크립트 {len(again)}개 재적용 (관측 버퍼 유지)")
+        for other in again:
+            if self._session is not session or self._stopping:
+                return
+            await self._apply_script(other, "late")
+            if self._session is session and other.load_hung and other.handle is not None:
+                await self._take_down(other, "error")
 
     async def _unload_command(self, name: str) -> dict[str, Any]:
         rt = self._find_runtime(name)
-        if rt.state != "loaded":
+        if rt.state != "loaded" and not (rt.state == "error" and rt.handle is not None):      # 오류 상태라도 훅은 걸려 있을 수 있다
             raise HookCommandError(409, f"적용 상태가 아닌 스크립트: {rt.meta.name} ({SCRIPT_STATE_KO.get(rt.state, rt.state)})")
         self._check_unload_allowed(rt)
-        await self._unload_runtime(rt)
         rt.manual_unloaded = True                       # ensure_loaded·재부착이 되살리지 않는다 (hooks load / restart 로 해제)
+        await self._unload_runtime(rt)
         self._publish_status()
         return rt.to_dict()
 
@@ -3120,7 +3439,8 @@ class HookService:
             return
         self._restore_done = True
         for info in self._restore_candidates()[:RESTORE_TRIES]:      # 관측이 없는 최신 세션(즉시 분리 등)은 건너뛰고 그다음 세션
-            result = await asyncio.to_thread(replay_session, info["_dir"], self.buffers, new_session=self.session_id, markers=self.markers)
+            result = await asyncio.to_thread(replay_session, info["_dir"], self.buffers, new_session=self.session_id, markers=self.markers,
+                                             mode=self.mask_mode)
             if result["events"] <= 0:
                 continue
             old = str(info["_id"])
@@ -3183,7 +3503,8 @@ class HookService:
         if overlap:
             raise HookCommandError(409, f"이미 병합된 후킹 세션 포함: {', '.join(overlap)} → 겹치지 않는 세션만 병합 가능")
         before = self.buffers.last_seq
-        result = await asyncio.to_thread(replay_session, str(directory), self.buffers, new_session=self.session_id, markers=self.markers)
+        result = await asyncio.to_thread(replay_session, str(directory), self.buffers, new_session=self.session_id, markers=self.markers,
+                                         mode=self.mask_mode)
         self._merged_sessions |= {sid} | chain
         if self.restored_from is None:
             self.restored_from = sid

@@ -12,7 +12,7 @@
 //
 // MASTG-TEST-0361 (runtime use of protected resource APIs without accurate purpose strings, MASTG-DEMO-0126 table). Each permission
 // request or resource access is joined with the *UsageDescription key the API needs, read once from NSBundle.mainBundle.infoDictionary;
-// a missing key is purpose-key-missing (iOS terminates or silently denies such access), otherwise purpose-key-present with a masked head
+// a missing key is purpose-key-missing (iOS terminates or silently denies such access), otherwise purpose-key-present with the head
 // of the purpose text for the wording review (MASTG rule: the accuracy of the wording is a manual judgement). Calls made from an embedded
 // framework are tagged sdk-caller. Notifications need no purpose string and are recorded as protected-resource only. Nothing is altered.
 (function () {
@@ -76,7 +76,9 @@
       return !!(k && k[sel] && base && k[sel].implementation.equals(base.implementation));
     } catch (e) { return false; }
   }
+  const watched = [];
   function watch(cls, sel, resource, keysOf) {
+    watched.push(cls);
     if (inheritedFromNSObject(cls, sel)) { xr.log("debug", cls + " " + sel + " 는 NSObject 구현 → 후킹 생략"); return; }
     // 프리루드 xr.objcHook: 호출 뒤 관측 (a[2]·a[3] 인자로 세부 자원 구분)
     const l = xr.objcHook(cls, sel, function (a, ret, ctx) {
@@ -147,6 +149,7 @@
   if (browse) hooked++;
 
   if (!plistRead) xr.log("warn", "Info.plist 읽기 실패 → 목적 문자열 유무 태그 생략 (보호 리소스 호출만 기록)");
+  xr.watchClasses(watched);                                                 // 늦게 올라온 프레임워크의 호출은 보지 못했다
   if (hooked === 0) xr.progress("unsupported", { detail: "보호 리소스 프레임워크 미로드 (사용 API 없음)" });
   else xr.progress("hooked", { hooked: hooked, failed: failed });
 })();

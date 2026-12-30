@@ -12,22 +12,28 @@
 //
 // MASTG-TEST-0238 (network APIs transmitting cleartext) plus TLS configuration evidence for NETWORK-03. Events are deduplicated by host
 // (args carry scheme and host only); cleartext/plain-socket/weak-tls events route to every bound item, TLS configuration details
-// only to NETWORK-03 and Authorization headers only to AUTH-02 (items hints). Loopback http:// URLs (local web server, WebView content
-// served from localhost) are tagged loopback, not cleartext (SEM-12; 10.0.2.2, the emulator host, stays cleartext). When a non-JVM
+// only to NETWORK-03 and Authorization headers only to AUTH-02 (items hints). A java.net.URL object with an http:// address is not a
+// request yet (license links, comparisons): it carries only the url tag (review), and cleartext follows when a connection is opened from it
+// or when a socket without TLS connects to the host and port it names (OkHttp with renamed classes shows only these two calls).
+// Loopback http:// URLs and sockets (local web server, WebView content served from localhost, a debugger or proxy inside the device) are
+// tagged loopback, not cleartext or plain-socket (SEM-12; 10.0.2.2, the emulator host, stays cleartext). When a non-JVM
 // network stack is loaded (Flutter, Unity/IL2CPP, Cronet, Mono, bundled libcurl/OpenSSL) the script reports progress.partial so that
 // the absence of java.net/OkHttp events is not read as "no cleartext", and hooks libc connect() for plain-socket evidence (SEM-09).
+// Cleartext requests, http:// URL objects and plain sockets each have their own rate limit, so a burst of https/TLS calls cannot push them out.
 (function () {
   const P = xr.params || {};
   const RATE = Number(P.rate || 20);
   const TLS_PORTS = Array.isArray(P.tls_ports) ? P.tls_ports.map(Number) : [443, 8443];
   const BT = Number(P.backtrace_frames || 6);
   const WEAK_PROTO_RX = /^(SSL|SSLv2|SSLv3|TLS_?v?1(\.0|\.1)?|TLSv1|TLSv1\.1)$/i;
-  const URL_RX = /^\s*([a-z][a-z0-9+.-]*):\/\/([^\/:?#]+)(?::(\d+))?/i;
-  const LOOPBACK_RX = /^(localhost|127\.|\[?::1\]?$|0\.0\.0\.0$)/i;
+  const URL_RX = /^\s*([a-z][a-z0-9+.-]*):\/\/(?:[^\/?#@]*@)?(\[[^\]\/?#]+\]|[^\/:?#]+)(?::(\d+))?/i;      // 사용자 정보는 버리고, IPv6 주소는 대괄호째 읽는다
+  const LOOPBACK_RX = /^(localhost|127(\.\d{1,3}){3}|\[?(::|(0:){7})1\]?|0\.0\.0\.0)$/i;
   const NATIVE_STACK_RX = /^(libflutter\.so|libunity\.so|libil2cpp\.so|libcronet[.\w-]*\.so|libmonosgen[.\w-]*\.so|libcurl[.\w-]*\.so)$/;
   const BUNDLED_TLS_RX = /^lib(ssl|crypto|boringssl)[.\w-]*\.so$/;
   const NATIVE_CONNECT = P.native_connect === true;
   const seenConnect = {};
+  const DEFAULT_PORTS = { http: 80, ws: 80, ftp: 21 };
+  const builtHosts = {}, builtOrder = [];      // 요청 없이 만들어진 평문 주소 객체의 "호스트:포트" → 스킴 (최근 256개)
   let nativeStack = null;
   let hooked = 0, failed = 0;
 
@@ -39,6 +45,12 @@
     failed++;
     return false;
   }
+  function hostPort(host, port) { return String(host).toLowerCase().replace(/^\x5b|\x5d$/g, "") + ":" + port; }
+  function rememberBuilt(scheme, host, port) {
+    const key = hostPort(host, port);
+    if (builtHosts[key] === undefined) { builtOrder.push(key); if (builtOrder.length > 256) delete builtHosts[builtOrder.shift()]; }
+    builtHosts[key] = scheme;
+  }
   function urlEvent(api, raw) {
     const text = raw == null ? "" : String(raw);
     const m = URL_RX.exec(text);
@@ -46,10 +58,13 @@
     const scheme = m[1].toLowerCase(), host = m[2];
     const plain = scheme === "http" || scheme === "ws" || scheme === "ftp";
     const loopback = plain && LOOPBACK_RX.test(host);
-    const cleartext = plain && !loopback;
-    if (!xr.ratelimit("url", RATE)) return;
+    const cleartext = plain && !loopback, built = cleartext && api === "java.net.URL.$init";      // 주소 객체만 만든 것: 요청 여부는 아직 모른다
+    const port = Number(m[3] || DEFAULT_PORTS[scheme]);
+    if (built) rememberBuilt(scheme, host, port);
+    else if (cleartext) delete builtHosts[hostPort(host, port)];      // 요청으로 센 주소: 이어지는 소켓 접속을 한 번 더 세지 않는다
+    if (!xr.ratelimit(built ? "urlBuilt" : cleartext ? "urlCleartext" : "url", RATE)) return;      // 같은 상한을 나눠 쓰면 https 요청 폭주에 평문 요청이 묻힌다
     const tags = ["url"];
-    if (cleartext) tags.push("cleartext");
+    if (cleartext && !built) tags.push("cleartext");
     if (loopback) tags.push("loopback");
     xr.evidence(api, [scheme, host + (m[3] ? ":" + m[3] : "")], { tags: tags, test: "MASTG-TEST-0238",
       items: cleartext ? [] : ["NETWORK-03"], backtrace: cleartext ? xr.bt(undefined, BT) : [] });
@@ -67,11 +82,14 @@
     if (key == null || String(key).toLowerCase() !== "authorization") return;
     const text = value == null ? "" : String(value);
     const parts = text.split(/\s+/, 2);
-    const shown = parts.length > 1 ? parts[0] + " <masked:" + (text.length - parts[0].length - 1) + ">" : "<masked:" + text.length + ">";
+    const shown = xr.mask === "off" ? xr.trunc(text, 200) : parts.length > 1 ? parts[0] + " <masked:" + (text.length - parts[0].length - 1) + ">" : "<masked:" + text.length + ">";
     xr.evidence(api, [String(key), shown], { tags: ["auth-header"], items: ["AUTH-02"] });
   }
   function className(obj) {
-    try { return obj == null ? "null" : String(obj.getClass().getName()); } catch (e) { return xr.str(obj); }
+    // 인자 타입이 인터페이스(HostnameVerifier·X509TrustManager)이면 래퍼에 getClass 가 없다 → Object 로 바꿔 실제 클래스를 읽는다
+    try {
+      return obj == null ? "null" : String((obj.getClass ? obj : Java.cast(obj, Java.use("java.lang.Object"))).getClass().getName());
+    } catch (e) { return xr.str(obj); }
   }
   function detectNativeStack() {
     // 비JVM 네트워크 스택: java.net/OkHttp 훅이 보지 못하는 전송 → 미관측을 '평문 없음' 으로 읽지 않도록 partial 로 알린다 (SEM-09)
@@ -122,7 +140,15 @@
       let spec = ""; try { spec = String(self.toString()); } catch (e) { return; }
       urlEvent("java.net.URL.openConnection", spec);
     });
+    ["openStream", "getContent"].forEach(function (m) {      // openConnection 을 거치지만 미리 컴파일된 코드에 합쳐져 있으면 그 훅이 불리지 않는다
+      javaHook(URL, m, function (args, ret, self) {
+        let spec = ""; try { spec = String(self.toString()); } catch (e) { return; }
+        urlEvent("java.net.URL." + m, spec);
+      });
+    });
 
+    const OldRequestBuilder = xr.javaUse("com.squareup.okhttp.Request$Builder");      // OkHttp 2
+    if (OldRequestBuilder) javaHook(OldRequestBuilder, "url", function (args) { urlEvent("com.squareup.okhttp.Request$Builder.url", xr.str(args[0]).replace(/^<masked:\d+>$/, "")); });
     const RequestBuilder = xr.javaUse("okhttp3.Request$Builder");
     if (RequestBuilder) {
       javaHook(RequestBuilder, "url", function (args) { urlEvent("okhttp3.Request$Builder.url", xr.str(args[0]).replace(/^<masked:\d+>$/, "")); });
@@ -198,12 +224,15 @@
       try { const a = Java.cast(args[0], InetSocketAddress); host = String(a.getHostString()); port = Number(a.getPort()); } catch (e) { /* unix socket */ }
       const name = className(self);
       const tls = /SSL|Conscrypt/i.test(name);
-      const plain = !tls && TLS_PORTS.indexOf(port) < 0;
-      if (!xr.ratelimit("connect", RATE)) return;
+      const loopback = LOOPBACK_RX.test(host), plain = !tls && !loopback && TLS_PORTS.indexOf(port) < 0;
+      const scheme = plain ? builtHosts[hostPort(host, port)] : undefined;      // 앞서 만든 평문 주소의 호스트·포트에 TLS 없이 접속: 그 주소로 보낸 요청이다
+      if (!xr.ratelimit(scheme ? "urlCleartext" : plain ? "connectPlain" : "connect", RATE)) return;
       const tags = ["connect"];
       if (plain) tags.push("plain-socket");
-      xr.evidence("java.net.Socket.connect", [host, "port=" + port, name], { tags: tags, test: "MASTG-TEST-0238",
-        items: plain ? [] : ["NETWORK-03"] });
+      if (scheme) tags.push("cleartext");
+      if (loopback) tags.push("loopback");
+      xr.evidence("java.net.Socket.connect", [host, "port=" + port, name].concat(scheme ? ["url=" + scheme + "://" + host] : []), { tags: tags, test: "MASTG-TEST-0238",
+        items: plain ? [] : ["NETWORK-03"], backtrace: scheme ? xr.bt(undefined, BT) : [] });
     });
 
     const WebView = xr.javaUse("android.webkit.WebView");
@@ -232,6 +261,7 @@
       const listener = xr.cHook("libc.so", "connect", function (a) { nativeConnect(a); });
       if (listener) hooked++; else failed++;
     }
+    xr.require(["java.net.URL.$init", "java.net.URL.openConnection", "javax.net.ssl.SSLContext.getInstance", "java.net.Socket.connect", "android.webkit.WebView.loadUrl"]);
     if (nativeStack !== null) {
       xr.log("warn", "비JVM 네트워크 스택 감지 (" + nativeStack + ") → java.net/OkHttp 관측 밖 전송, 평문 여부는 flow.cleartext(프록시)로 확정");
       xr.progress("hooked", { hooked: hooked, failed: failed, partial: true,
@@ -239,5 +269,8 @@
     } else {
       xr.progress("hooked", { hooked: hooked, failed: failed });
     }
+    // spawn 직후에는 아직 없던 네이티브 스택이 나중에 올라오면 그때 부분 관측으로 고쳐 알린다
+    const known = String(nativeStack || "").split(",");
+    xr.watchLibs(null, function (m) { return known.indexOf(m.name) < 0 && (NATIVE_STACK_RX.test(m.name) || BUNDLED_TLS_RX.test(m.name)) ? m.name : null; });
   });
 })();

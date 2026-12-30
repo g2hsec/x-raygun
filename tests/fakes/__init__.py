@@ -220,7 +220,7 @@ def make_script(**overrides: Any) -> dict[str, Any]:
 
     키: name, path, origin(builtin|project), platforms, mode(observe|probe|technique|custom), items, tests, autorun, run_last,
     priority, bridges, params, frida, description, version, author, timeout, is_bundle, sha256, lint{errors, warnings},
-    state(SCRIPT_STATE_KO 키), events, errors, loaded_at, line_offset, stale, progress, bridges_loaded.
+    state(SCRIPT_STATE_KO 키), events, errors, loaded_at, line_offset, stale, progress, bridges_loaded, error.
     """
     name = overrides.get("name", "crypto_params_android")
     platforms = overrides.get("platforms")
@@ -232,7 +232,7 @@ def make_script(**overrides: Any) -> dict[str, Any]:
         "params": {}, "frida": ">=17", "description": "", "version": "1", "author": "", "timeout": 30, "is_bundle": False,
         "sha256": hashlib.sha256(name.encode()).hexdigest(), "lint": {"errors": 0, "warnings": 0},
         "state": "loaded", "events": 0, "errors": 0, "loaded_at": None, "line_offset": 0, "stale": False, "progress": None,
-        "bridges_loaded": [],
+        "bridges_loaded": [], "error": None,
     }
     for key, value in overrides.items():
         if key not in entry:

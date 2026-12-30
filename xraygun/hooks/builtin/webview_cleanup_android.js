@@ -122,8 +122,8 @@
   }
   function hookLoadedProviderClasses() {
     // providers already initialised before attach: find the chromium adapters among loaded classes (MASTG-DEMO-0082 approach)
-    const patterns = { "com.android.webview.chromium.*!deleteAllData": hookWebStorage, "com.android.webview.chromium.*!removeAllCookies": hookCookieManager,
-      "com.android.webview.chromium.*!clearHttpAuthUsernamePassword": hookWebViewDatabase, "com.android.webview.chromium.*!setDomStorageEnabled": hookSettings };
+    const patterns = { "com.android.webview.chromium.*!deleteAllData/u": hookWebStorage, "com.android.webview.chromium.*!removeAllCookies/u": hookCookieManager,
+      "com.android.webview.chromium.*!clearHttpAuthUsernamePassword/u": hookWebViewDatabase, "com.android.webview.chromium.*!setDomStorageEnabled/u": hookSettings };
     Object.keys(patterns).forEach(function (pattern) {
       try {
         Java.enumerateMethods(pattern).forEach(function (group) {

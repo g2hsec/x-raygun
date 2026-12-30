@@ -140,7 +140,7 @@ def test_inprocess_client_refuses_locked_rerun_without_unlock():
     err, manual, st = asyncio.run(scenario())
     assert "수동 판정 고정 항목" in err and "unlock" in err
     assert manual == "수동 점검 항목 (자동 점검 없음)"
-    assert st.locked is False and st.status == Status.FAIL
+    assert st.locked is False and st.status == Status.REVIEW
 
 
 # ---------------------------------------------------------------------------- UI-10
@@ -265,7 +265,7 @@ def test_uvicorn_server_binds_ipv6_hosts_without_brackets_and_names_them_with_br
         engine = make_engine()
         server = make_uvicorn_server(create_app(engine, allowed_hosts=TEST_HOSTS), spelling, 8925)
         assert server.config.host == spelling.strip().strip("[]"), spelling
-        assert engine._startup_notes == [(f"서버가 {shown} 에 바인드됨 → 인증 없는 API·대시보드가 네트워크에 노출, 격리된 진단망에서만 사용", "warn")]
+        assert engine._startup_notes == [(f"서버가 {shown} 에 바인드됨 → 인증 없는 API·대시보드와 증적 원문이 네트워크에 노출, 격리된 진단망에서만 사용", "warn")]
 
 
 # ---------------------------------------------------------------------------- UI-15 (보안 헤더)
@@ -283,7 +283,7 @@ def _directives(csp: str) -> dict[str, str]:
     return out
 
 
-@pytest.mark.parametrize("path", ["/", "/static/app.js", "/static/style.css"])
+@pytest.mark.parametrize("path", ["/", "/static/js/main.js", "/static/css/base.css"])
 def test_dashboard_and_static_responses_carry_security_headers(client, path):
     r = client.get(path)
     assert r.status_code == 200
@@ -296,6 +296,17 @@ def test_dashboard_and_static_responses_carry_security_headers(client, path):
     assert r.headers["x-content-type-options"] == "nosniff"
     assert r.headers["referrer-policy"] == "no-referrer"
     assert dict(SECURITY_HEADERS)["Content-Security-Policy"] == CONTENT_SECURITY_POLICY
+
+
+def test_dashboard_files_have_a_fixed_type_and_are_revalidated(client, monkeypatch):
+    """레지스트리가 .js 를 다른 형식으로 정한 PC 에서도 모듈이 실행되고, 업데이트 뒤 이전 화면 파일이 남지 않아야 한다."""
+    monkeypatch.setattr("starlette.responses.guess_type", lambda *a, **k: ("text/plain", None))
+    for path, kind in (("/static/js/main.js", "text/javascript"), ("/static/css/base.css", "text/css")):
+        r = client.get(path)
+        assert r.status_code == 200 and r.headers["content-type"] == f"{kind}; charset=utf-8" and r.headers["cache-control"] == "no-cache"
+        again = client.get(path, headers={"If-None-Match": r.headers["etag"]})
+        assert again.status_code == 304 and again.headers["cache-control"] == "no-cache"
+    assert client.get("/").headers["cache-control"] == "no-cache"
 
 
 def test_api_and_error_responses_carry_security_headers(client):
@@ -348,8 +359,11 @@ def test_index_html_is_compatible_with_strict_csp():
     assert "<style" not in html, "인라인 <style> 금지"
     assert not re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE), "인라인 이벤트 핸들러 금지"
     assert not re.search(r"\sstyle\s*=", html, re.IGNORECASE), "style 속성 금지"
-    assert re.findall(r'<script[^>]+src=["\']([^"\']+)["\']', html) == ["/static/app.js"]
-    assert re.findall(r'<link[^>]+href=["\']([^"\']+)["\']', html) == ["/static/style.css"]
+    assert re.findall(r'<script type="module" src="([^"]+)">', html) == ["/static/js/main.js"]
+    # theme.js 는 첫 화면이 다른 색으로 번쩍이지 않도록 본문보다 먼저 실행하는 일반 스크립트
+    assert re.findall(r'<script[^>]+src=["\']([^"\']+)["\']', html) == ["/static/js/theme.js", "/static/js/main.js"]
+    styles = re.findall(r'<link rel="stylesheet" href="([^"]+)">', html)
+    assert "/static/css/base.css" in styles and all((WEB_DIR / s.removeprefix("/static/")).is_file() for s in styles)
 
 
 # ---------------------------------------------------------------------------- 클라이언트 인터페이스 일치
@@ -702,7 +716,10 @@ def test_ws_forwards_device_events():
             await asyncio.sleep(0.01)
         await engine._set_device(False, "기기 미연결 또는 상태 비정상 (adb get-state: error: no devices)")
         await engine._set_device(True, "ok")
-        await asyncio.sleep(0.1)
+        for _ in range(500):                                                          # 점검 환경 수집은 연결 뒤에 따로 돌고, PC 에 따라 0.1초를 넘김
+            if {(e["device"]["connected"], bool(e.get("environment"))) for e in ws.sent if e["type"] == "device"} >= {(False, False), (True, False), (True, True)}:
+                break
+            await asyncio.sleep(0.01)
         ws.inbound.put_nowait(None)
         await handler
         sent = list(ws.sent)

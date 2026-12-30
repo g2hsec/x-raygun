@@ -7,14 +7,14 @@
 // @xraygun priority: 20
 // @xraygun bridges: objc
 // @xraygun params: {"rate": 20, "track_iv_reuse": true, "min_pbkdf_rounds": 10000, "scan_symbols": true, "summary_seconds": 60, "backtrace_frames": 6}
-// @xraygun description: CCCrypt·CCCryptorCreate(WithMode)·GCM·CC_MD5/SHA1·CCHmac·CCKeyDerivationPBKDF·SecKey 연산 관측, 알고리즘·모드·키 길이·IV 상태·반복 횟수·키 용도 태그 (키·IV 는 해시 접두만 기록)
+// @xraygun description: CCCrypt·CCCryptorCreate(WithMode)·GCM·CC_MD5/SHA1·CCHmac·CCKeyDerivationPBKDF·SecKey 연산 관측, 알고리즘·모드·키 길이·IV 상태·반복 횟수·키 용도 태그 (마스킹 사용 시 키·IV 는 해시 접두만)
 // @xraygun version: 1
 //
 // Runtime evidence for CRYPTO-01/02/04 on iOS (MASTG-DEMO-0117 hooks CCCrypt; static counterparts MASTG-TEST-0209/0210/0211/0317).
-// Key and IV bytes are reduced to a sha256 prefix used only as an identity for IV-reuse and key-purpose correlation; plaintext and
-// ciphertext are never read. CCCrypt is implemented on top of CCCryptor*, so nested CommonCrypto calls are reported once at the
-// outermost API. GCM IVs set later through CCCryptorGCMAddIV/SetIV are joined to their key through the cryptor reference. SecKey
-// signature/encryption calls feed the key-purpose (CRYPTO-03) evidence only. Nothing is altered.
+// Keys and IVs are correlated (IV reuse, key purpose) by a sha256 prefix; with mask_mode off the raw bytes (hex) are shown as well,
+// otherwise the prefix is all that is sent. Plaintext and ciphertext are never read. CCCrypt is implemented on top of CCCryptor*, so nested
+// CommonCrypto calls are reported once at the outermost API. GCM IVs set later through CCCryptorGCMAddIV/SetIV are joined to their key
+// through the cryptor reference. SecKey signature/encryption calls feed the key-purpose (CRYPTO-03) evidence only. Nothing is altered.
 (function () {
   const P = xr.params || {};
   const RATE = Number(P.rate || 20);
@@ -35,6 +35,7 @@
   const ivSeen = {};      // keyId → { ivHash: true }
   const keyUse = {};      // keyId → { cipher, sign }
   const keyIds = {};      // SecKeyRef → identity
+  const keyRaw = {};      // keyId → 키 원문 16진 (mask off 표시용)
   const stats = {};       // summary line → count
   let dirty = false;
   let hooked = 0, failed = 0;
@@ -64,7 +65,7 @@
   function cAttach(mod, name, callbacks) {
     const target = exportOf(mod, name);
     if (!target) { xr.log("debug", "내보내기 미발견: " + name); return false; }
-    try { Interceptor.attach(target, listener(name, callbacks)); hooked++; return true; } catch (e) { failed++; xr.log("warn", name + " 후킹 실패: " + e); return false; }
+    try { xr.attach(target, listener(name, callbacks)); hooked++; xr.applied(name); return true; } catch (e) { failed++; xr.log("warn", name + " 후킹 실패: " + e); return false; }
   }
   function report() {
     if (hooked === 0) xr.progress("unsupported", { detail: "CommonCrypto·Security 내보내기 미발견 (" + failed + "종 실패)" });
@@ -74,7 +75,7 @@
   function leave(tid) { const d = (depth[tid] || 1) - 1; if (d <= 0) delete depth[tid]; else depth[tid] = d; }
   function count(line) { stats[line] = (stats[line] || 0) + 1; dirty = true; }
 
-  // ---------------------------------------------------------------- 식별자·IV 상태 (바이트 원문은 전송하지 않음)
+  // ---------------------------------------------------------------- 식별자·IV 상태 (마스킹 사용 시 바이트 원문은 전송하지 않음)
   function hashPrefix(ptr, len) {
     try {
       if (ptr.isNull() || len <= 0 || len > 4096) return "-";
@@ -82,6 +83,21 @@
       return h ? h.slice(0, 12) : "-";
     } catch (e) { return "-"; }
   }
+  function hexOf(ptr, len) {
+    const out = [];
+    try { new Uint8Array(ptr.readByteArray(Math.min(len, 64))).forEach(function (b) { out.push(("0" + b.toString(16)).slice(-2)); }); } catch (e) { return "?"; }
+    return out.join("") + (len > 64 ? "…" : "");
+  }
+  function keyIdentity(ptr, len) {
+    const id = hashPrefix(ptr, len);
+    if (xr.mask === "off" && id !== "-" && keyRaw[id] === undefined) {
+      const known = Object.keys(keyRaw);
+      if (known.length >= 256) delete keyRaw[known[0]];      // 오래된 키부터 비워 현재 키의 원문은 항상 표시
+      keyRaw[id] = hexOf(ptr, len);
+    }
+    return id;
+  }
+  function keyShown(id) { return keyRaw[id] === undefined ? id : id + " raw=" + keyRaw[id]; }
   function isZero(ptr, len) {
     try {
       const b = new Uint8Array(ptr.readByteArray(len));
@@ -104,7 +120,7 @@
     else if (isZero(ivPtr, ivLen)) { tags.push("iv-null"); state = "zero"; }
     else {
       const h = hashPrefix(ivPtr, ivLen);
-      state = "sha256:" + h.slice(0, 8);
+      state = xr.mask === "off" ? hexOf(ivPtr, ivLen) : "sha256:" + h.slice(0, 8);
       if (!encrypt) return;
       const seen = ivSeen[keyId] || (ivSeen[keyId] = {});
       if (TRACK_IV && seen[h]) tags.push("iv-reuse");
@@ -115,7 +131,7 @@
     }
     count(api + " iv " + (tags[0] || "-"));
     const direction = encrypt ? "encrypt" : "decrypt";
-    const shown = [algName, modeName, "iv=" + state, "ivLen=" + ivLen, "key=" + keyId, direction];
+    const shown = [algName, modeName, "iv=" + state, "ivLen=" + ivLen, "key=" + keyShown(keyId), direction];
     emit(api, shown, tags, ["CRYPTO-02"], ctx, null);
   }
   function cipherEvent(api, op, alg, modeName, keyLen, keyId, ctx, extraArgs) {
@@ -128,7 +144,7 @@
     const uses = keyUse[keyId] || (keyUse[keyId] = {});
     uses.cipher = true;
     const direction = op === 0 ? "encrypt" : "decrypt";
-    const shown = [direction, algName, modeName, "keyLen=" + keyLen, "key=" + keyId].concat(extraArgs || []);
+    const shown = [direction, algName, modeName, "keyLen=" + keyLen, "key=" + keyShown(keyId)].concat(extraArgs || []);
     emit(api, shown, tags, ["CRYPTO-01"], ctx, test);
   }
   function modeOfOptions(alg, options) { return alg === 4 ? "RC4" : ((options & 2) !== 0 ? "ECB" : "CBC"); }
@@ -140,7 +156,7 @@
       this.top = enter(this.threadId);
       if (!this.top) return;
       const op = args[0].toInt32(), alg = args[1].toInt32(), options = args[2].toInt32(), keyLen = args[4].toInt32();
-      const keyId = hashPrefix(args[3], keyLen);
+      const keyId = keyIdentity(args[3], keyLen);
       const modeName = modeOfOptions(alg, options);
       cipherEvent("CCCrypt", op, alg, modeName, keyLen, keyId, this.context, ["pkcs7=" + ((options & 1) !== 0), "dataLen=" + args[7].toInt32()]);
       ivEvent("CCCrypt", ALG[alg] || ("alg" + alg), modeName, keyId, args[5], BLOCK[alg] || 16, op === 0, this.context);
@@ -154,7 +170,7 @@
       this.ref = args[6];
       if (!this.top) return;
       const op = args[0].toInt32(), alg = args[1].toInt32(), options = args[2].toInt32(), keyLen = args[4].toInt32();
-      this.info = { keyId: hashPrefix(args[3], keyLen), alg: alg, mode: modeOfOptions(alg, options), op: op };
+      this.info = { keyId: keyIdentity(args[3], keyLen), alg: alg, mode: modeOfOptions(alg, options), op: op };
       cipherEvent("CCCryptorCreate", op, alg, this.info.mode, keyLen, this.info.keyId, this.context, ["pkcs7=" + ((options & 1) !== 0)]);
       ivEvent("CCCryptorCreate", ALG[alg] || ("alg" + alg), this.info.mode, this.info.keyId, args[5], BLOCK[alg] || 16, op === 0, this.context);
     },
@@ -171,7 +187,7 @@
       if (!this.top) return;
       const op = args[0].toInt32(), mode = args[1].toInt32(), alg = args[2].toInt32(), keyLen = args[6].toInt32();
       const modeName = MODE[mode] || ("mode" + mode);
-      this.info = { keyId: hashPrefix(args[5], keyLen), alg: alg, mode: modeName, op: op };
+      this.info = { keyId: keyIdentity(args[5], keyLen), alg: alg, mode: modeName, op: op };
       cipherEvent("CCCryptorCreateWithMode", op, alg, modeName, keyLen, this.info.keyId, this.context, ["padding=" + args[3].toInt32()]);
       // GCM·CCM 의 nonce 는 이후 CCCryptorGCMAddIV/SetIV 로 설정된다
       if (modeName !== "GCM" && modeName !== "CCM") ivEvent("CCCryptorCreateWithMode", ALG[alg] || ("alg" + alg), modeName, this.info.keyId, args[4], BLOCK[alg] || 16, op === 0, this.context);
@@ -198,7 +214,7 @@
         this.top = enter(this.threadId);
         if (!this.top) return;
         const alg = args[0].toInt32(), keyLen = args[2].toInt32();
-        const keyId = hashPrefix(args[1], keyLen);
+        const keyId = keyIdentity(args[1], keyLen);
         cipherEvent(pair[0], pair[1], alg, "GCM", keyLen, keyId, this.context, ["ivLen=" + args[4].toInt32(), "tagLen=" + args[11].toInt32()]);
         ivEvent(pair[0], ALG[alg] || ("alg" + alg), "GCM", keyId, args[3], Math.min(Math.max(args[4].toInt32(), 0), 64), pair[1] === 0, this.context);
       },
@@ -270,7 +286,7 @@
     return id;
   }
   function objText(p) {
-    // 객체 인자 → 문자열 (xr.str 로 자르고 가린다)
+    // 객체 인자 → 문자열 (xr.str 로 절단, 마스킹 사용 시 치환)
     if (!p || p.isNull()) return "null";
     try { return xr.str(new ObjC.Object(p).toString()); } catch (e) { return xr.str(p); }
   }
@@ -322,6 +338,12 @@
         try { p = Module.findGlobalExportByName(sym); } catch (e) { p = null; }
         if (p) xr.log("info", "서드파티 암호 라이브러리 심볼 존재: " + sym + " → CommonCrypto 외 경로, 수동 확인");
       });
+      // 앱이 실제로 쓰거나 함께 배포한 구현만 부분 관측으로 알린다 (시스템 프레임워크 자신의 사용은 해당 없음)
+      xr.watchLibs(/openssl|boringssl|libcrypto|libssl|sodium|mbedtls|mbedcrypto|cryptoswift|wolfssl|cryptopp|flutter|hermes/i, function (m) {
+        const own = xr.ownExport(m, ["EVP_EncryptInit_ex", "crypto_secretbox_easy", "mbedtls_cipher_setup"]);
+        if (own !== null) return own;
+        return m.enumerateImports().some(function (i) { return i.module && i.module.indexOf("CryptoKit") >= 0; }) ? "CryptoKit" : null;
+      });
     }), 1500);
   }
 
@@ -351,5 +373,7 @@
   }
   if (SUMMARY_MS > 0) setInterval(guard("summary", sendSummary), SUMMARY_MS);
 
+  xr.require(["CCCrypt", "CCCryptorCreate", "CCCryptorCreateWithMode", "CC_MD5", "CC_SHA1", "CCHmac", "CCKeyDerivationPBKDF", "SecKeyCreateEncryptedData",
+    "SecKeyCreateDecryptedData", "SecKeyCreateSignature", "SecKeyCreateRandomKey"]);
   report();
 })();

@@ -362,6 +362,47 @@ def test_proxy_set_adb_failure_rolls_back_device_writes_and_record(tmp_path):
     assert load_device_state(tmp_path)["reverse"] == [8926]
 
 
+def phone(serial: str, settings: dict[str, str]):
+    state, handle = settings_device(settings)
+    return state, FakeAdbProxy(shell=[("getprop ro.serialno", serial + "\n"), ("settings ", handle)], run={"reverse --list": ""})
+
+
+def test_proxy_restore_never_writes_the_value_of_another_device(tmp_path):
+    first, a = phone("AAAA1111", {"http_proxy": "10.0.0.9:3128"})
+    second, b = phone("BBBB2222", {})
+    android_proxy_set(a, "127.0.0.1", 8080, usb=True, evidence_dir=tmp_path, probe=False)
+    res = android_proxy_restore(b, load_device_state(tmp_path), evidence_dir=tmp_path)
+    assert "http_proxy" not in second and not b.ran("settings put") and not b.run_called("reverse", "--remove", "tcp:8080")
+    assert "복구할 프록시 기록 없음" in res["lines"][0] and "AAAA1111" in res["lines"][1]
+    android_proxy_set(b, "192.168.0.10", 8080, evidence_dir=tmp_path, probe=False)      # 두 기기의 기록은 섞이지 않는다
+    android_proxy_clear(b, evidence_dir=tmp_path)
+    assert not b.run_called("reverse", "--remove", "tcp:8080")
+    res = android_proxy_restore(a, load_device_state(tmp_path), evidence_dir=tmp_path)
+    assert res["restored"] == first["http_proxy"] == "10.0.0.9:3128" and a.run_called("reverse", "--remove", "tcp:8080")
+    assert_writing(res["lines"])
+
+
+def test_proxy_restore_returns_the_value_the_user_set_last(tmp_path):
+    state, adb = phone("AAAA1111", {"http_proxy": "10.0.0.9:3128"})
+    android_proxy_set(adb, "192.168.0.10", 8080, evidence_dir=tmp_path, probe=False)
+    android_proxy_clear(adb, evidence_dir=tmp_path)
+    android_proxy_set(adb, "192.168.0.10", 8081, evidence_dir=tmp_path, probe=False)    # 해제한 뒤 그대로: 처음 값을 유지
+    assert load_device_state(tmp_path)["proxy"]["original"]["http_proxy"] == "10.0.0.9:3128"
+    android_proxy_clear(adb, evidence_dir=tmp_path)
+    state["http_proxy"] = "10.0.0.77:3128"                                              # 사용자가 다른 프록시로 바꿈
+    android_proxy_set(adb, "192.168.0.10", 8080, evidence_dir=tmp_path, probe=False)
+    android_proxy_restore(adb, load_device_state(tmp_path), evidence_dir=tmp_path)
+    assert state["http_proxy"] == "10.0.0.77:3128"
+
+
+def test_ca_scripts_leave_no_copies_on_the_device(mitm):
+    script = android_ca_install_script(mitm, 34, [1234])
+    traps = [line for line in script.splitlines() if line.startswith("trap '")]
+    assert len(traps) == 2 and all('rm -rf "$COPY"' in line for line in traps)
+    assert script.index(traps[0]) < script.index('mkdir -p "$COPY"') < script.index(traps[1]) < script.index("mount -t tmpfs")
+    assert "rm -rf /data/local/tmp/xraygun-ca-copy" in dp._uninstall_script([1234])  # noqa: SLF001
+
+
 def test_proxy_clear_order_and_tool_reverse_ports(tmp_path):
     save_device_state(tmp_path, {"proxy": {"original": {"http_proxy": None}, "applied": "127.0.0.1:8080"}, "reverse": [8080, 9090]})
     fake = FakeAdbProxy(shell=[("settings get global global_http_proxy_host", "\n")],
@@ -416,9 +457,18 @@ def test_probe_output_classification(output, status, fragment):
     res = android_proxy_probe(fake, "127.0.0.1", 8080)
     assert res["status"] == status and fragment in res["line"] and res["ok"] is (status == "reachable")
     cmd = fake.commands[0]
-    assert cmd.startswith("printf 'GET http://probe.invalid/ HTTP/1.0\\r\\nHost: probe.invalid\\r\\n\\r\\n' | nc -w 3 127.0.0.1 8080 2>&1")
+    assert cmd.startswith("(printf 'GET http://probe.invalid/ HTTP/1.0\\r\\nHost: probe.invalid\\r\\n\\r\\n'; sleep 3 2>/dev/null &) | nc -w 3 127.0.0.1 8080 2>&1")
     assert "-z" not in cmd and cmd.endswith("| head -c 300")
     assert_writing([res["line"]])
+
+
+def test_probe_keeps_the_input_open_until_the_reply_arrives():
+    """입력이 먼저 끝나면 adb reverse 가 연결 종료로 전달해, 동작하는 프록시도 응답 없음으로 나온다."""
+    fake = FakeAdbProxy(shell={"nc -w 3": PROBE_REPLY})
+    assert android_proxy_probe(fake, "127.0.0.1", 8082)["status"] == "reachable"
+    sender, _, receiver = fake.commands[0].partition(" | nc -w ")
+    assert sender.startswith("(printf ") and sender.endswith("; sleep 3 2>/dev/null &)"), "요청 뒤 입력 유지, sleep 은 배경 실행"
+    assert receiver.startswith("3 127.0.0.1 8082 ")
 
 
 def test_probe_wifi_refused_hint_and_dev_tcp_fallback():
@@ -542,6 +592,8 @@ def test_ca_check_user_store_and_removed_and_no_root(mitm):
     user_dev = ca_device(mitm, apex_has=False, user_added=f"9a5ba575.0\n{mitm.hash}.0\n", user_bytes=mitm.der)
     user = android_ca_check(user_dev, mitm)
     assert user["user"]["state"] == "installed" and user["ca_trust"] == "user" and dp.USER_STORE_NOTE in user["lines"]
+    # 안내대로 기록하면 CA 확인 기록(해시·지문)까지 남아야 한다: 값을 직접 지정하는 명령은 신뢰 단계만 저장한다
+    assert any("ca_trust=user" in line and "xraygun flows session update --ca-trust auto" in line for line in user["lines"])
     assert ["su", "-c", f"cat /data/misc/user/0/cacerts-added/{mitm.hash}.0"] in user_dev.exec_calls     # 지문 비교는 su 경유 읽기
     other_user = android_ca_check(ca_device(mitm, apex_has=False, user_added=f"{mitm.hash}.0\n", user_bytes=b"junk"), mitm)
     assert other_user["user"]["state"] == "installed-but-different-cert" and other_user["ca_trust"] == "none"

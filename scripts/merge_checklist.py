@@ -21,7 +21,8 @@ HEADER = {
     "version": "1.0",
     "standards": {
         "masvs": "v2.1.0", "maswe": "v1.0.0", "mastg": "v2.0.0", "mobile_top10": "2024",
-        "license_note": "MASVS/MASWE/MASTG 는 OWASP MAS 프로젝트 저작물(CC BY-SA 4.0)이며 본 체크리스트는 해당 표준의 ID 와 제목을 참조한다.",
+        "snapshot_note": "약점과 시험의 색인은 OWASP/maswe main 의 2026-12-08 판, OWASP/mastg master 의 2026-12-21 판(커밋 eecafad)과 대조했다. 시험이 가리키는 약점의 번호는 MASWE v1.0.0 을 따르므로 MASTG v2.0.0 태그의 본문에 적힌 번호와 다를 수 있다.",
+        "license_note": "MASVS·MASWE·MASTG 는 OWASP MAS 프로젝트의 저작물(CC BY-SA 4.0)이다. 이 체크리스트는 표준의 ID 와 제목, 내용을 줄여 한국어로 옮긴 글을 담으며 같은 조건(CC BY-SA 4.0)으로 배포한다. 출처와 판은 저장소의 NOTICE 에 있다.",
     },
 }
 

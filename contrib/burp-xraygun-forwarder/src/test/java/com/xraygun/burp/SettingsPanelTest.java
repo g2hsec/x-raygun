@@ -25,7 +25,7 @@ class SettingsPanelTest {
         }, s -> new Probe.Result(true, 0, "ok"), () -> new Forwarder.Status(3, 1, 2, 0, 1, 4, 5, "HTTP 401 x", true), () -> 9, "기본값");
         Map<String, String> values = panel.formValues();
         assertEquals("http://127.0.0.1:8765/api/flows", values.get("xraygun_url"));
-        assertEquals("full", values.get("xraygun_mask_mode"));
+        assertEquals("off", values.get("xraygun_mask_mode"));
         ForwarderSettings next = new ForwarderSettings("http://127.0.0.1:8928/api/flows", "t", "s1", 0, false, "partial", 500, 60000, 100, true,
                 false);
         panel.fill(next);

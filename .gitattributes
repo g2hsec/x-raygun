@@ -1,0 +1,5 @@
+# 줄바꿈: Windows 체크아웃(core.autocrlf=true)에서도 LF 유지 (번들·표준 자료의 sha256, 스크립트 줄 번호, 셸 스크립트 실행)
+* text=auto eol=lf
+# CRLF 자체가 시험 대상인 픽스처
+tests/fixtures/flows/burp_items.xml -text
+tests/fixtures/flows/caido.csv -text

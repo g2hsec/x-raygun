@@ -6,19 +6,23 @@
 // @xraygun priority: 50
 // @xraygun bridges: java
 // @xraygun params: {"poll_seconds": 5, "backtrace_frames": 6}
-// @xraygun description: ClipboardManager.setPrimaryClip/setText/clearPrimaryClip 호출과 ClipData 텍스트(마스킹)·IS_SENSITIVE extra 관측, 주기적 PrimaryClipDescription 변화 감시
+// @xraygun description: ClipboardManager.setPrimaryClip/setText/clearPrimaryClip 호출과 ClipData 텍스트·IS_SENSITIVE extra 관측, 주기적 PrimaryClipDescription 변화 감시
 // @xraygun version: 1
 //
 // MASWE-0030 (Android has no MASTG dynamic clipboard test; the iOS counterpart is MASTG-TEST-0277). The hook sees every write the app
-// performs even on API 29+ where adb cannot read the clipboard; the text is masked in-script and tagged sensitive when it matches a
-// secret shape. poll_seconds > 0 additionally watches getPrimaryClipDescription (label, mime, timestamp, never the content) for
+// performs even on API 29+ where adb cannot read the clipboard; the text (masked in-script unless mask_mode is off) is tagged sensitive when
+// it matches a secret shape (order numbers, public wallet addresses, dates and short tokens of a shared link are not secrets: xr.value.copied).
+// An e-mail address, a mobile number or a bare 6-8 digit number alone does not say whose value it is (help desk, invite code): it is tagged
+// contact-or-code (review) unless the label or a name in the text says that it is a secret.
+// poll_seconds > 0 additionally watches getPrimaryClipDescription (label, mime, timestamp, never the content) for
 // changes this script did not record itself. Nothing is altered.
 (function () {
   const P = xr.params || {};
   const POLL = Number(P.poll_seconds === undefined ? 5 : P.poll_seconds);
   const BT = Number(P.backtrace_frames || 6);
   const IS_SENSITIVE_KEY = "android.content.extra.IS_SENSITIVE";
-  const SENSITIVE_RX = /(pass(word|wd|phrase)?|pwd|secret|token|auth(orization)?|session|cookie|otp|pin|api[_-]?key|private[_-]?key|비밀번호|주민|계좌|인증번호)[\x22\x27]?\s*[:=]\s*\S+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|Bearer\s+[A-Za-z0-9._\-=]{16,}|\b\d{6}-[1-4]\d{6}\b|\b(?:\d{4}[- ]?){3}\d{4}\b|\b01[016789]-?\d{3,4}-?\d{4}\b|^[A-Za-z0-9+\/=]{32,}$|^\d{6,8}$/i;
+  const CONTACT_RX = new RegExp("[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\\.[A-Za-z]{2,}|" + xr.value.PHONE_RX.source, "g");
+  const CONTACT_NOTE = "연락처나 숫자뿐인 글, 누구의 어떤 값인지 확인";
   const textAt = {};        // tid → Date.now() of the last setText (setText delegates to setPrimaryClip)
   let lastWriteAt = 0, lastDescKey = null, pollFailures = 0, pollTimer = null;
   let hooked = 0, failed = 0;
@@ -61,14 +65,21 @@
   function labelOf(desc) {
     try { return desc == null ? "" : xr.str(desc.getLabel()); } catch (e) { return ""; }
   }
+  function contactOrCode(text, label) {
+    // 민감하다고 본 근거가 이메일 주소·휴대폰 번호나 여섯~여덟 자리 숫자뿐인지. 연락처의 자리에 비밀번호로 볼 수 있는 글을 넣어, password=kim@demo.test 처럼
+    // 비밀값의 이름과 함께 적은 것은 그대로 민감하게 둔다
+    const rest = text.replace(CONTACT_RX, "Ab9#x");
+    return (/^\d{6,8}$/.test(rest) || !xr.value.copied(rest)) && !xr.value.copied(label + ": " + rest);
+  }
   function report(api, texts, desc) {
     lastWriteAt = Date.now();
     const joined = texts.join(" | ");
     const flag = sensitiveFlag(desc);
     const tags = ["clipboard"];
-    if (SENSITIVE_RX.test(joined) || xr.maskLike(joined) !== joined) tags.push("sensitive");
+    const found = xr.value.copied(joined), contact = found && contactOrCode(joined, labelOf(desc)), note = contact ? CONTACT_NOTE : found ? "" : xr.value.copiedDoubt(joined);
+    if (found) tags.push(contact ? "contact-or-code" : "sensitive");
     if (flag) tags.push("is-sensitive-flag");
-    const args = ["label=" + labelOf(desc), xr.maskLike(xr.trunc(joined, 160)), "items=" + texts.length, "isSensitive=" + flag];
+    const args = ["label=" + labelOf(desc), xr.maskLike(xr.trunc(joined, 160)), "items=" + texts.length, "isSensitive=" + flag].concat(note ? [note] : []);
     xr.evidence(api, args, { tags: tags, items: ["PLATFORM-03"], backtrace: xr.bt(undefined, BT) });
   }
 
@@ -131,6 +142,7 @@
     if (POLL > 0) {
       pollTimer = setInterval(function () { try { Java.perform(poll); } catch (e) { /* VM not ready */ } }, POLL * 1000);
     }
+    xr.require(["android.content.ClipboardManager.setPrimaryClip"]);
     xr.progress("hooked", { hooked: hooked, failed: failed });
   });
 })();

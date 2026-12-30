@@ -18,12 +18,14 @@ import base64
 import gzip
 import ipaddress
 import json
+import re
 import shutil
 
 import pytest
 from fastapi import FastAPI, Request
 
 from xraygun.config import TrafficConfig, demo_project
+from xraygun.deviceproxy import PROBE_REQUEST
 from xraygun.flows import DemoTraffic, FlowService, make_traffic
 from xraygun.flows import service as SVC
 from xraygun.flows.attribution import Attributor, level_for, score
@@ -120,6 +122,46 @@ async def test_ingest_derive_then_mask_markers_claims_and_binary(tmp_path):
     assert upload.request["body"]["preview"].startswith("<binary ") and any(h.endswith("(binary 추출)") for h in upload.sensitive_hits)
     blob = json.dumps([f.to_dict() for f in flows.values()], ensure_ascii=False)
     assert "alice@demo.test" not in blob and "홍길동테스트" not in blob and "900101-1234567" not in blob and JWT_HS not in blob
+    await shutdown(svc, task)
+
+
+async def test_default_ingest_stores_raw_values_and_keeps_derived_facts(tmp_path):
+    """기본 mask_mode(off): 전송 측 원문을 그대로 저장하고, 마커·태그·JWT 는 계속 뽑는다. 전송 측이 가린 값은 받은 형태로 둔다."""
+    svc = make_service(tmp_path, pii_markers=["alice@demo.test"])
+    task, _bridge = await start(svc)
+    login = json.dumps({"email": "alice@demo.test", "password": "hunter2"})
+    masked = addon.response("https://api.example.test/v1/masked?access_token=<masked:16>", req_headers=[["authorization", "Bearer <masked:40>"]], flow_id="r2")
+    masked["derived"] = {"mask_mode": "full", "jwt": [{"where": "authorization", "alg": "none", "exp": None, "signed": False}], "token_params": ["access_token"]}
+    await svc.ingest([addon.response("https://api.example.test/v1/login?access_token=tok-0123456789", method="POST", flow_id="r1",
+                                     req_headers=[["authorization", f"Bearer {JWT_HS}"]], req_body=body(login)), masked])
+    await drain(svc)
+    raw, sent_masked = (next(f for f in svc.snapshot_for(None, 0.0, True) if f.request["path"].startswith(p)) for p in ("/v1/login", "/v1/masked"))
+    assert raw.mask_mode == "off" and raw.request["headers"] == [["authorization", f"Bearer {JWT_HS}"]] and raw.request["body"]["preview"] == login
+    assert raw.request["path"] == "/v1/login?access_token=tok-0123456789" and svc.store.body(raw.id, "request") == login
+    assert {"token_in_url", "marker", "jwt", "pii"} <= set(raw.tags) and raw.markers[0].startswith("marker:1") and raw.extra["url_secret_params"] == ["access_token"]
+    assert any(h.startswith("[비밀번호] 요청 본문: ") and "hunter2" in h for h in raw.sensitive_hits)
+    assert sent_masked.request["headers"] == [["authorization", "Bearer <masked:40>"]] and {"token_in_url", "jwt_alg_none"} <= set(sent_masked.tags)
+    await shutdown(svc, task)
+
+
+@pytest.mark.parametrize("mode", ["off", "full"])
+@pytest.mark.parametrize("host", ["[bad", "a]b", "ex\u2100mple.test", "[api.example.test:99999]"])
+async def test_a_flow_with_an_unparsable_host_is_stored_and_judged(tmp_path, host, mode):
+    """Host 헤더가 잘못된 요청의 URL 은 urlsplit 이 거부한다. 원문으로 받아도 플로우를 버리지 않고 쿼리의 토큰·사용자 정보까지 판정한다."""
+    svc = make_service(tmp_path, pii_markers=["alice@demo.test"], mask_mode=mode)
+    task, _bridge = await start(svc)
+    event = addon.response("https://api.example.test/v1/me?access_token=tok-0123456789&who=alice%40demo.test", flow_id="h1")
+    raw = f"https://user:pw-secret@{host}/v1/me?access_token=tok-0123456789&who=alice%40demo.test"
+    event["request"].update(pretty_host=host, host_header=host, url=raw, pretty_url=raw)
+    await svc.ingest([event])
+    await drain(svc)
+    assert svc.store.invalid == 0
+    [flow] = svc.snapshot_for(None, 0.0, True)
+    assert "token_in_url" in flow.tags and "marker" in flow.tags and flow.request["path"].startswith("/v1/me?")
+    if mode == "off":
+        assert flow.request["url"] == raw
+    else:
+        assert not [s for s in ("pw-secret", "tok-0123", "alice") if s in json.dumps(flow.to_dict(), ensure_ascii=False)], flow.request
     await shutdown(svc, task)
 
 
@@ -376,6 +418,10 @@ async def test_ws_flows_events_are_batched(tmp_path):
     clock = FakeClock()
     svc = make_service(tmp_path, clock=clock)
     task, bridge = await start(svc)
+    for _ in range(400):          # 첫 이벤트는 서비스가 준비된 뒤에 보낸다
+        if bridge.events_of("flows"):
+            break
+        await asyncio.sleep(0.005)
     initial = bridge.events_of("flows")
     assert initial and initial[0]["added"] == [] and set(initial[0]["stats"]) == {"flows", "hosts", "tls_failed", "cleartext", "sensitive",
                                                                                 "active_session", "last_ts", "unsessioned", "warning"}
@@ -449,8 +495,9 @@ async def test_watch_dir_imports_new_files_once_and_tails_burp_logs(tmp_path):
 
 # --- 조회·보조 ---------------------------------------------------------------------------------
 
-async def test_get_full_body_query_status_and_import_scope(tmp_path):
-    svc = make_service(tmp_path, body_preview=16, import_dirs=[str(tmp_path / "imports")])
+@pytest.mark.parametrize("cfg,tail", [({}, '"password": "hunter2"}'), ({"mask_mode": "full"}, '"password": "<masked:7>"}')], ids=["default", "full"])
+async def test_get_full_body_query_status_and_import_scope(tmp_path, cfg, tail):
+    svc = make_service(tmp_path, body_preview=16, import_dirs=[str(tmp_path / "imports")], **cfg)
     task, _bridge = await start(svc)
     payload = json.dumps({"items": list(range(50)), "password": "hunter2"})
     await svc.ingest([addon.response("https://api.example.test/v1/list", flow_id="g1", resp_body=body(payload))])
@@ -460,7 +507,7 @@ async def test_get_full_body_query_status_and_import_scope(tmp_path):
     preview = svc.get(rows[0]["id"])
     assert len(preview.response["body"]["preview"]) == 16 and "text" not in preview.response["body"]
     full = svc.get(rows[0]["id"], body="full")
-    assert full.response["body"]["text"].startswith('{"items": [0, 1') and "hunter2" not in full.response["body"]["text"]
+    assert full.response["body"]["text"].startswith('{"items": [0, 1') and full.response["body"]["text"].endswith(tail)
     assert svc.get("f-missing") is None
     status = svc.status()
     for key in ("enabled", "description", "flows", "warning", "unsessioned", "first_party_hosts", "first_party_source", "received_any",
@@ -565,8 +612,10 @@ def test_make_traffic_branches(tmp_path):
     assert isinstance(demo, DemoTraffic) and demo.evidence_dir == str(tmp_path / "d") and demo.har_path().name == "ios.har"
 
 
-async def run_demo(tmp_path: Path, platform: str, clock: FakeClock) -> tuple[DemoTraffic, asyncio.Task, FakeEngineBridge]:
+async def run_demo(tmp_path: Path, platform: str, clock: FakeClock, mask_mode: str | None = None) -> tuple[DemoTraffic, asyncio.Task, FakeEngineBridge]:
     cfg = demo_project(platform)
+    if mask_mode is not None:
+        cfg.traffic.mask_mode = mask_mode
     cfg.target.evidence_dir = str(tmp_path / platform)
     svc = make_traffic(cfg.target, cfg.traffic, evidence_dir=str(tmp_path / platform), clock=clock, tick_interval=0.01)
     bridge = bridge_with(platform=platform)
@@ -609,10 +658,40 @@ async def test_demo_traffic_deterministic_replay(tmp_path, platform, har_entries
     flows_text = (tmp_path / "a" / platform / "flows" / "flows.jsonl")
     svc_a.store.flush(force=True)
     raw = flows_text.read_text(encoding="utf-8")
+    assert svc_a.config.mask_mode == "off" and "<masked:" not in raw and "<marker:" not in raw       # 기본값: 가상 값 원문
     for secret in ("Demo-Pass-2026", "demo-url-token", "alice@demo.test", "alice%40demo.test", "010-1234-5678", "ZGVtby1zaWduYXR1cmUt", "demo-ws-token"):
-        assert secret not in raw, secret
+        assert secret in raw, secret
     for svc, task in ((svc_a, task_a), (svc_b, task_b)):
         await shutdown(svc, task)
+
+
+@pytest.mark.parametrize("platform", ["android", "ios"])
+async def test_mask_mode_changes_only_the_stored_values_not_the_verdicts(tmp_path, platform):
+    """off 와 full 은 저장값만 다르다: 같은 시뮬레이션 트래픽의 태그·마커·민감 적중·JWT 와 flow.* 판정(상태·요약)이 모두 같고, full 저장소에는 원문이 없다."""
+    from xraygun.checks.base import CheckContext, get_check
+    from xraygun.models import CheckItem, CheckSpec
+    runs = {}
+    for mode in ("off", "full"):
+        svc, task, _bridge = await run_demo(tmp_path / mode, platform, FakeClock(), mode)
+        flows = sorted(svc.snapshot_for(None, 0.0, True), key=lambda f: f.id)
+        derived = [(f.id, f.tags, f.markers, f.extra, [h.split(": ", 1)[0] for h in f.sensitive_hits],
+                    [{k: v for k, v in j.items() if k != "claims_text"} for j in f.jwt]) for f in flows]
+        verdicts = {}
+        for item_id, names in ALL_SPECS.items():
+            for name in names:
+                item = CheckItem(id=item_id, group="G", title="t", checks=[CheckSpec(name=name)])
+                result = get_check(name).fn(CheckContext(target=Target(platform=platform, package="com.example.demoapp"), item=item, state={}, traffic=svc), {})
+                verdicts[(item_id, name)] = (result.status, result.summary)
+        svc.store.flush(force=True)
+        root = tmp_path / mode / platform / "flows"
+        stored = (root / "flows.jsonl").read_text(encoding="utf-8") + "".join(p.read_text(encoding="utf-8") for p in root.glob("bodies/*/*.txt"))
+        runs[mode] = (derived, verdicts, stored)
+        assert {f.mask_mode for f in flows} == {mode} and svc.status()["mask_mode"] == mode
+        await shutdown(svc, task)
+    assert runs["off"][0] == runs["full"][0] and any(hits for *_rest, hits, _jwt in runs["off"][0])
+    assert runs["off"][1] == runs["full"][1] and {"fail", "review"} <= {status for status, _summary in runs["off"][1].values()}
+    for secret in ("Demo-Pass-2026", "demo-url-token", "alice@demo.test", "alice%40demo.test", "010-1234-5678", "ZGVtby1zaWduYXR1cmUt", "demo-ws-token"):
+        assert secret in runs["off"][2] and secret not in runs["full"][2], secret
 
 
 async def test_demo_restart_restores_records_and_resumes_cap_demo(tmp_path):
@@ -766,6 +845,8 @@ def test_host_matching_classification_order_and_tracker_lists(tmp_path):
     assert H.classify_host("cdn.static.test", [], app_static=["cdn.static.test"]) == "app_static"
     assert H.classify_host("app-measurement.com", []) == "third_party_sdk"
     assert H.classify_host("app-measurement.com", [], ["app-measurement.com"]) == "tracker"           # SDK 이면서 추적 목록
+    probe_host = re.search(r"Host: ([a-z.]+)", PROBE_REQUEST).group(1)                   # 도구가 만든 요청은 앱 트래픽으로 세지 않는다
+    assert H.classify_host(probe_host, []) == "os_noise" and H.classify_host("mitm.it", []) == "os_noise"
     assert H.classify_host("captive.apple.com", []) == "os_noise" and H.classify_host("x.noisy.test", [], ignore_hosts=["*.noisy.test"]) == "os_noise"
     assert H.classify_host("ads.tracker.test", [], ["*.tracker.test"]) == "tracker"
     assert H.classify_host("198.51.100.4", []) == "ip_literal" and H.classify_host("unknown.test", []) == "unknown" and H.classify_host("", []) == "unknown"
@@ -848,6 +929,38 @@ async def test_operator_stop_drains_accepted_flows_first(tmp_path):
     gate.set()
     stopped = await asyncio.wait_for(stopping, 3.0)
     assert stopped["flows"] == 1 and stopped["ended_reason"] == "operator"
+    await shutdown(svc, task)
+
+
+async def test_session_update_with_a_new_ca_record_flags_the_failures_accepted_before_it(tmp_path):
+    """update 로 CA 확인 기록이 새로 생기면 그때까지의 핸드셰이크 실패에 before_ca_check 를 표시한다. 기록 없는 갱신, 같은 기록의 재확인은 표시하지
+    않고, 다른 CA 의 기록은 다시 표시한다."""
+    svc = make_service(tmp_path)
+    task, _bridge = await start(svc)
+    record = {"ca_trust": "user", "ca_hash": "0a1b2c3d", "ca_fingerprint": "ab" * 32}
+
+    async def failures(first: int) -> set[str]:
+        before = {f.id for f in svc.store.all_flows()}
+        await svc.ingest([addon.tls_failed("api.example.test", port=first + i) for i in range(3)])
+        await drain(svc)
+        return {f.id for f in svc.store.all_flows()} - before
+
+    def flagged() -> set[str]:
+        return {f.id for f in svc.store.all_flows() if (f.extra or {}).get("before_ca_check")}
+    early = await failures(40000)
+    await svc.session_action("update", ca_trust="user")
+    await svc.session_action("update", name="이름만 변경")
+    assert len(early) == 3 and flagged() == set()
+    await svc.session_action("update", **record)
+    assert flagged() == early
+    late = await failures(41000)
+    await svc.session_action("update", **record)
+    assert flagged() == early and len(late) == 3
+    await svc.session_action("update", ca_trust="user", ca_hash="99999999", ca_fingerprint="cd" * 32)
+    assert flagged() == early | late
+    await svc.ingest([addon.tls_failed("api.example.test", port=42000)])                     # 처리 대기 중인 플로우도 확인 전에 온 것이다
+    await svc.session_action("update", **record)
+    assert len(flagged()) == 7
     await shutdown(svc, task)
 
 
@@ -940,6 +1053,104 @@ async def test_import_outside_every_session_window_stays_unsessioned(tmp_path):
     assert any("활성 세션" in n and "배정 1건" in n for n in newer.notes)
     flow = next(f for f in svc.snapshot_for(None, 0.0, True) if f.path == "/v1/future")
     assert flow.session == svc.active_session().id and flow.ca_trust == "system"
+    await shutdown(svc, task)
+
+
+async def test_importing_the_same_file_with_a_session_assigns_the_unsessioned_records(tmp_path):
+    """세션 없이 가져온 파일을 세션 지정으로 다시 가져오면 저장된 기록이 그 세션에 들어간다 (중복으로 건너뛰지 않음). 건수는 다시 세지 않고, 선언된 flow.*
+    점검을 다시 요청하며, 재시작 뒤에도 남는다. 이미 다른 세션에 있는 기록은 옮기지 않는다."""
+    clock = FakeClock(now=1_794_538_800.0)
+    svc = make_service(tmp_path, clock=clock)
+    task, bridge = await start(svc)
+    first = (await svc.session_action("start", name="a", ca_trust="system"))["id"]
+    before = await svc.import_file(FIX / "sample.har")
+    assert before.imported == 4 and before.assigned == 0 and svc.store.unsessioned_count() == 4
+    skipped = await svc.import_file(FIX / "sample.har")                              # 세션을 지정하지 않으면 지금처럼 건너뛴다
+    assert (skipped.imported, skipped.assigned, skipped.merged) == (0, 0, 0) and "건너뜀" in skipped.notes[0]
+    assert skipped.notes[0].endswith(f"세션 없는 기록을 세션에 넣으려면 --session {first}")
+    svc._fire_due_triggers(force=True)
+    svc._publish_flows(force=True)                                                    # 첫 가져오기의 신규 행
+    await asyncio.sleep(0.01)
+    bridge.triggers.clear()
+    published = len(bridge.published)
+    done = await svc.import_file(FIX / "sample.har", session=first)
+    assert (done.imported, done.assigned, done.merged, done.kept) == (0, 4, 0, 0)
+    assert done.notes[0].startswith("같은 내용(sha256 일치)의 파일 이미 가져옴: sample.har (") and f"세션 없던 기록 4건을 {first} 에 넣음" in done.notes[0]
+    flows = svc.store.all_flows()
+    assert {(f.session, f.ca_trust, f.count) for f in flows} == {(first, "system", 1)} and svc.store.unsessioned_count() == 0
+    assert all("session" in f.attribution["methods"] for f in flows)
+    assert svc.store.get_session(first).flows == 4 and {f.id for f in svc.snapshot_for(first, 0.0, True)} == {f.id for f in flows}
+    assert any(e["type"] == "flows" and e["added"] == [] for e in bridge.published[published:])
+    svc._fire_due_triggers(force=True)
+    assert {(iid, name) for iid, names, _by in bridge.triggers for name in names} == {(iid, n) for iid, names in ALL_SPECS.items() for n in names}
+    assert any("세션에 넣음 4, 중복 0" in m for _lv, m, *_ in bridge.logs)
+    record = svc.store.import_records()[0]
+    assert (record["imported"], record["assigned"]) == (4, 4)
+    same = await svc.import_file(FIX / "sample.har", session=first)
+    assert (same.assigned, same.merged, same.kept) == (0, 4, 0) and "→ 세션에 새로 넣은 기록 없음" in same.notes[0]
+    assert "--session" not in (await svc.import_file(FIX / "sample.har")).notes[0]       # 세션에 넣을 기록이 없으면 안내하지 않는다
+    clock.advance(1.0)
+    await svc.session_action("stop")
+    second = (await svc.session_action("start", name="b", ca_trust="user"))["id"]
+    kept = await svc.import_file(FIX / "sample.har", session=second)
+    assert (kept.imported, kept.assigned, kept.merged, kept.kept) == (0, 0, 4, 4) and kept.notes[-1] == "이미 다른 캡처 세션에 있는 기록 4건 → 세션을 바꾸지 않음"
+    forced = await svc.import_file(FIX / "sample.har", session=second, force=True)
+    assert (forced.assigned, forced.merged) == (0, 4) and {(f.session, f.count) for f in svc.store.all_flows()} == {(first, 2)}
+    await shutdown(svc, task)
+    again = make_service(tmp_path, clock=clock)
+    task, _bridge = await start(again)
+    assert {(f.session, f.ca_trust) for f in again.store.all_flows()} == {(first, "system")} and again.store.get_session(first).flows == 4
+    await shutdown(again, task)
+
+
+async def test_another_file_with_the_same_records_assigns_them_and_counts_the_new_ones(tmp_path):
+    """내용이 다른 파일(기록을 더한 내보내기)도 같다: 세션 없던 기록은 세션에 넣고 새 기록은 가져온 건으로 센다."""
+    svc = make_service(tmp_path)
+    task, _bridge = await start(svc)
+    doc = json.loads((FIX / "sample.har").read_text(encoding="utf-8"))
+    part = tmp_path / "part.har"
+    part.write_text(json.dumps({"log": dict(doc["log"], entries=doc["log"]["entries"][:2])}), encoding="utf-8")
+    sid = (await svc.session_action("start", ca_trust="system"))["id"]
+    assert (await svc.import_file(part)).imported == 2
+    whole = await svc.import_file(FIX / "sample.har", session=sid)
+    assert (whole.imported, whole.assigned, whole.merged) == (2, 2, 0) and svc.store.get_session(sid).flows == 4
+    assert not any("이미 가져옴" in n for n in whole.notes) and {f.session for f in svc.store.all_flows()} == {sid}
+    await shutdown(svc, task)
+
+
+async def test_importing_one_file_twice_at_once_counts_it_once(tmp_path):
+    """같은 파일을 동시에 가져오면(버튼 두 번 누름, 두 단말) 뒤의 요청은 앞의 가져오기를 기다려 건너뛴다: 건수가 배가되지 않는다."""
+    svc = make_service(tmp_path)
+    task, _bridge = await start(svc)
+    reports = await asyncio.gather(*(svc.import_file(FIX / "sample.har") for _ in range(3)))
+    assert sorted(r.imported for r in reports) == [0, 0, 4] and {f.count for f in svc.store.all_flows()} == {1}
+    assert svc.store.import_records()[0]["imported"] == 4
+    await shutdown(svc, task)
+
+
+async def test_failed_traffic_save_is_reported_once_and_repeated_until_it_works(tmp_path, monkeypatch):
+    svc = make_service(tmp_path)
+    task, bridge = await start(svc)
+    real, tries = svc.store.flush, []
+
+    def locked(force: bool = False) -> int:
+        if svc.store.pending_writes():
+            tries.append(1)
+            raise PermissionError(13, "Permission denied", str(tmp_path / "evidence" / "flows" / "flows.jsonl"))
+        return real(force)
+
+    monkeypatch.setattr(svc.store, "flush", locked)
+    await svc.import_file(FIX / "sample.har")
+    for _ in range(3):
+        svc.clock.advance(1.0)
+        await svc._flush_store()
+    saved = [m for _lv, m, *_ in bridge.logs if "트래픽 기록 저장" in m]
+    assert len(tries) >= 3 and saved == ["트래픽 기록 저장 실패 (flows.jsonl: 다른 프로그램이 사용 중이거나 권한 없음) → 파일을 연 프로그램 종료, "
+                                         "쓰기 권한·디스크 공간 확인 (저장될 때까지 다시 시도)"]
+    monkeypatch.setattr(svc.store, "flush", real)
+    await svc._flush_store()
+    await asyncio.sleep(0.01)
+    assert [m for _lv, m, *_ in bridge.logs if "저장 재개" in m] == ["트래픽 기록 저장 재개 → 저장하지 못한 기록까지 저장"]
     await shutdown(svc, task)
 
 
@@ -1585,7 +1796,7 @@ async def test_ios_target_does_not_use_the_wireguard_declaration(tmp_path):
     clock = FakeClock()
     cfg = TrafficConfig(enabled=True, transport="wireguard", proxy_listen="192.168.0.10:51820", wireguard_apps=["com.example.app"],
                         min_attribution=0.9)
-    ios = FlowService(Target(platform="ios", package="com.example.app", device="00008110-000A1C2E1E38801E", evidence_dir=str(tmp_path / "ios")),
+    ios = FlowService(Target(platform="ios", package="com.example.app", device="00008110-0000000000000000", evidence_dir=str(tmp_path / "ios")),
                       cfg, evidence_dir=str(tmp_path / "ios"), project_dir=str(tmp_path), clock=clock, tick_interval=0.01)
     assert ios.attributor.wireguard is None
     assert ios.status()["attribution_sources"]["wireguard"] == {"state": "unsupported", "peer": None, "apps": [], "applied": 0}

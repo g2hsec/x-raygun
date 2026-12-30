@@ -23,10 +23,11 @@ from .service import (PROBE_GRACE_DEFAULT, SCRIPT_STATE_KO, STATE_KO, WAIT_POLL_
 
 
 def make_hooks(target: Any, config: Any, *, evidence_dir: str | os.PathLike[str] | None, project_dir: str | os.PathLike[str] | None,
-               markers: list[str] | None = None) -> HookService | None:
+               markers: list[str] | None = None, mask_mode: str = "off") -> HookService | None:
     """후킹 서비스 팩토리. config.enabled 가 false 면 None. target.device == "demo" 면 DemoFrida (custom_demo.js 를 scripts_dir 로 복사).
 
-    markers: traffic.pii_markers 값 (선택) → 후킹 페이로드 마스킹에서 <marker:k> 로 치환.
+    markers: traffic.pii_markers 값 (선택) → 후킹 페이로드 마스킹에서 <marker:k> 로 치환 (mask_mode off 는 치환 없음).
+    mask_mode: traffic.mask_mode 값. off(기본) 는 관측 값을 원문으로 저장·표시, partial·full 은 `<masked:N>` 으로 치환.
     """
     if config is None or not getattr(config, "enabled", False):
         return None
@@ -34,8 +35,8 @@ def make_hooks(target: Any, config: Any, *, evidence_dir: str | os.PathLike[str]
     project = Path(project_dir) if project_dir else None
     if getattr(target, "device", None) == "demo":
         copy_demo_custom_script(getattr(config, "scripts_dir", None))
-        return DemoFrida(target, config, evidence_dir=evidence, project_dir=project, markers=markers)
-    return HookService(target, config, driver=None, evidence_dir=evidence, project_dir=project, markers=markers)
+        return DemoFrida(target, config, evidence_dir=evidence, project_dir=project, markers=markers, mask_mode=mask_mode)
+    return HookService(target, config, driver=None, evidence_dir=evidence, project_dir=project, markers=markers, mask_mode=mask_mode)
 
 
 __all__ = ["make_hooks", "HookService", "HookState", "HookCommandError", "STATE_KO", "SCRIPT_STATE_KO", "SCRIPT_MODE_KO", "ORIGIN_KO",

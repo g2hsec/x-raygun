@@ -2,6 +2,7 @@
   "name": "caido-xraygun-forwarder",
   "version": "0.1.0",
   "description": "xraygun Caido backend plugin: forwards intercepted request/response pairs as xraygun.flow/1 events",
+  "license": "Apache-2.0",
   "private": true,
   "type": "module",
   "scripts": {

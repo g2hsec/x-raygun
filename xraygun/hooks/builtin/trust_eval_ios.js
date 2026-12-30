@@ -70,7 +70,7 @@
   function cAttach(mod, name, callbacks) {
     const target = exportOf(mod, name);
     if (!target) { xr.log("debug", "내보내기 미발견: " + name); return false; }
-    try { Interceptor.attach(target, listener(name, callbacks)); hooked++; return true; } catch (e) { failed++; xr.log("warn", name + " 후킹 실패: " + e); return false; }
+    try { xr.attach(target, listener(name, callbacks)); hooked++; return true; } catch (e) { failed++; xr.log("warn", name + " 후킹 실패: " + e); return false; }
   }
   function report() {
     if (hooked === 0) xr.progress("unsupported", { detail: "Security 신뢰 평가 API 미발견" });
@@ -130,7 +130,7 @@
     invokeHooked[key] = true;
     setTimeout(guard("disposition_hook", function () {
       try {
-        Interceptor.attach(invoke, listener("completionHandler", {
+        xr.attach(invoke, listener("completionHandler", {
           onEnter: function (args) {
             const disposition = args[1].toInt32();
             if (DISPOSITION_NAME[disposition] === undefined) return;
@@ -155,7 +155,7 @@
     if (handlerImps[key]) return;
     handlerImps[key] = true;
     try {
-      Interceptor.attach(imp, listener(className + " " + spec[0], {
+      xr.attach(imp, listener(className + " " + spec[0], {
         onEnter: function (args) {
           const challenge = new ObjC.Object(args[spec[1]]);
           const space = challenge.protectionSpace();

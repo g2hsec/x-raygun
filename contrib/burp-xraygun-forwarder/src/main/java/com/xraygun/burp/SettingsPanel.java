@@ -42,8 +42,8 @@ final class SettingsPanel {
     private final JTextField url = new JTextField(36);
     private final JPasswordField token = new JPasswordField(36);
     private final JTextField session = new JTextField(16);
-    private final JComboBox<String> maskMode = new JComboBox<>(new String[] {Masking.FULL, Masking.PARTIAL});
-    private final JCheckBox maskHeaders = new JCheckBox("자격증명 헤더 마스킹 (해제 시 원문 전송, 서버 수집 단계에서 마스킹)");
+    private final JComboBox<String> maskMode = new JComboBox<>(Masking.MODES.toArray(new String[0]));
+    private final JCheckBox maskHeaders = new JCheckBox("자격증명 헤더 마스킹 (partial·full 에서만 적용, 해제 시 헤더 원문 전송)");
     private final JTextField bodyLimit = new JTextField(10);
     private final JTextField batchSize = new JTextField(6);
     private final JTextField batchMs = new JTextField(6);
@@ -82,7 +82,7 @@ final class SettingsPanel {
         row = addRow(form, row, "수집 주소", url, "xraygun serve 의 POST /api/flows (기본 " + ForwarderSettings.DEFAULT_URL + ")");
         row = addRow(form, row, "수집 토큰", token, "비우면 환경 변수 " + ForwarderSettings.TOKEN_ENV + " · Burp 환경 설정에 저장하지 않음");
         row = addRow(form, row, "캡처 세션", session, "auto: 서버의 활성 캡처 세션");
-        row = addRow(form, row, "마스킹 수준", maskMode, "full: 비밀값 전체, partial: JWT 헤더·클레임 유지 후 서명만");
+        row = addRow(form, row, "마스킹 수준", maskMode, "off: 원문 그대로 전송, partial: JWT 는 서명만 가림, full: 비밀값 전체 가림");
         row = addRow(form, row, "", maskHeaders, null);
         row = addRow(form, row, "본문 상한 (바이트)", bodyLimit, "0 이상 4194304 이하, 전체 본문의 크기·SHA-256 은 항상 전송");
         row = addRow(form, row, "배치 건수", batchSize, "1 이상 500 이하");

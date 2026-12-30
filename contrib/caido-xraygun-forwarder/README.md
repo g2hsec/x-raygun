@@ -2,7 +2,7 @@
 
 Caido 백엔드 플러그인. Caido 프록시를 거친 요청·응답 쌍마다 `xraygun.flow/1` `response` 이벤트를 만들어 xraygun 수집 API(`POST /api/flows`)로
 배치 전송. mitmproxy 애드온(`xraygun/proxy_addon.py`)과 같은 필드·마스킹 모드·본문 규칙·전송 보호 규칙(Content-Length, Bearer 토큰, 배치 500건,
-8 MiB) 적용. 점검 권한이 확인된 자기 소유 앱·테스트 기기의 트래픽 관찰 전용 (SDK 이벤트 자체가 읽기 전용, 요청·응답 수정 없음).
+8 MiB) 적용. 기본 마스킹 수준은 `off`: 비밀번호·토큰·쿠키·개인정보가 원문 그대로 전송되므로 수집 주소는 루프백(또는 ssh -L 터널) 사용 권장. 점검 권한이 확인된 자기 소유 앱·테스트 기기의 트래픽 관찰 전용 (SDK 이벤트 자체가 읽기 전용, 요청·응답 수정 없음).
 
 상태: 핵심 모듈·진입점·빌드 묶음은 node 와 QuickJS 엔진(WASM 빌드)에서 실행 확인, Caido 런타임 자체에서는 미실행 (개발 환경에 Caido 없음).
 운영자 Caido 에서 확인할 항목은 9절 `실기기 미검증` 목록.
@@ -44,7 +44,7 @@ node build.mjs --out ../../dist-caido
 2. 플러그인 목록에서 `xraygun forwarder` 활성 확인. Caido 백엔드 로그에 다음 한 줄 기록.
 
 ```
-[xraygun] xraygun 전송 시작 → http://127.0.0.1:8765/api/flows (세션 auto, 배치 20건·200ms, 마스킹 full, 토큰 미설정)
+[xraygun] xraygun 전송 시작 → http://127.0.0.1:8765/api/flows (세션 auto, 배치 20건·200ms, 마스킹 off, 토큰 미설정)
 ```
 
 3. 프런트엔드 화면 없음: 설정은 4절의 Caido 환경 변수, 상태는 백엔드 로그(`[xraygun]` 접두)와 백엔드 API 함수 `status`.
@@ -65,12 +65,12 @@ Caido 의 Environment 화면에서 Global 환경(또는 선택 환경)에 변수
 | `XRAYGUN_INGEST_TOKEN` | 비움 | 문자열 | Bearer 토큰 (`xraygun_token`, xraygun 의 `traffic.ingest_token` 과 같은 값). Caido 비밀(secret) 변수 권장, 로그·상태에는 `설정`/`미설정` 만 표시. 앞뒤 공백·줄바꿈은 제거, 그 뒤에도 줄바꿈·제어 문자·Latin-1 밖 문자(HTTP 머리 값으로 보낼 수 없는 문자)가 있으면 설정 오류 `XRAYGUN_INGEST_TOKEN 값 (N자, M번째 문자 U+XXXX) → 줄바꿈·제어 문자 없는 Latin-1 문자열 필요 → 이전 설정 유지` (토큰 값은 기록하지 않음) |
 | `XRAYGUN_SESSION` | `auto` | 캡처 세션 id | `auto` 는 서버의 활성 세션 (`xraygun_session`) |
 | `XRAYGUN_BODY_LIMIT` | `262144` | 0–4194304 | 메시지별 전송 본문 상한 바이트, 전체 본문의 크기·SHA-256 은 항상 전송 (`xraygun_body_limit`) |
-| `XRAYGUN_MASK_HEADERS` | `true` | true·false | false 면 헤더 원문 전송, 서버 수집 단계에서 마스킹 (`xraygun_mask_headers`) |
-| `XRAYGUN_MASK_MODE` | `full` | full·partial | partial 은 JWT 헤더·클레임 유지, 서명만 마스킹 (`xraygun_mask_mode`, `traffic.mask_mode` 와 맞춤) |
+| `XRAYGUN_MASK_HEADERS` | `true` | true·false | `XRAYGUN_MASK_MODE` 가 partial·full 일 때만 적용, false 면 헤더 원문 전송 (`xraygun_mask_headers`) |
+| `XRAYGUN_MASK_MODE` | `off` | off·partial·full | off 는 원문 그대로 전송, partial 은 비밀값을 가리되 JWT 는 헤더·클레임 유지 후 서명만, full 은 비밀값 전체 (`xraygun_mask_mode`, `traffic.mask_mode` 와 맞춤) |
 | `XRAYGUN_BATCH_SIZE` | `20` | 1–500 | 배치당 이벤트 수 (`xraygun_batch_size`) |
 | `XRAYGUN_BATCH_MS` | `200` | 10–60000 | 배치 최대 대기 ms (`xraygun_batch_ms`) |
 | `XRAYGUN_QUEUE` | `10000` | 100–1000000 | 대기열 상한 건수, 연결 실패 보존 포함 (크기 상한 128 MiB) (`xraygun_queue`) |
-| `XRAYGUN_LISTENER` | 비움 | 호스트:포트 | Caido 리스너 주소를 모든 이벤트의 `client.sockname` 으로 전송 → xraygun 의 `traffic.proxy_listen` 과 같으면 귀속 방법 `listener` 기록 (리스너가 하나일 때만 정확, IPv4 리스너만: 8절) |
+| `XRAYGUN_LISTENER` | 비움 | 호스트:포트 | Caido 리스너 주소를 모든 이벤트의 `client.sockname` 으로 전송 → xraygun 의 `traffic.proxy_listen` 과 같으면 귀속 방법 `listener` 기록 (리스너가 하나일 때만 정확, IPv6 는 `[::1]:8080` 표기: 8절) |
 | `XRAYGUN_IN_SCOPE_ONLY` | `false` | true·false | true 면 Caido 기본 범위(`sdk.requests.inScope`) 안의 요청만 전달 |
 
 참 값은 `true`·`1`·`yes`·`on`, 거짓 값은 `false`·`0`·`no`·`off` (대소문자 무시).
@@ -81,17 +81,19 @@ Caido 의 Environment 화면에서 Global 환경(또는 선택 환경)에 변수
   `live`, `is_replay`, `marked`, `comment`, `metadata`, `timestamp_created`, `client`, `server`, `request`, `response`, `error`, `websocket`,
   `derived`). `source` 는 `{"tool": "caido", "version": <Caido 버전>}` → xraygun 통계의 출처 `Caido`. 시험이 같은 스냅숏에 대한 애드온 결과와의
   동일성 확인.
-- 마스킹 (전송 전, 파생 후 마스킹): 애드온과 같은 키·정규식. 자격증명 헤더(Authorization 스킴 유지, Cookie 값만, Set-Cookie 속성 유지), 그 밖의 헤더
+- 수준 `off` (기본값): 헤더·URL·쿼리·본문을 가리지 않고 원문 그대로 전송, `derived` 블록은 `full` 과 같게 작성. 저장 형태는 서버의
+  `traffic.mask_mode` 가 결정.
+- 수준 `partial`·`full` (전송 전, 파생 후 마스킹): 애드온과 같은 키·정규식. 자격증명 헤더(Authorization 스킴 유지, Cookie 값만, Set-Cookie 속성 유지), 그 밖의 헤더
   값 안의 JWT·URL 토큰, URL 의 토큰 쿼리 키·20자 이상 base64url 경로 구간·userinfo·프래그먼트 토큰, 본문의 자격증명 키(JSON·폼·multipart·XML),
-  JWT(`full` 전체, `partial` 서명만). JWT 정보(alg·exp·iat 등)와 토큰 쿼리 키는 먼저 `derived` 블록에 기록. 개인정보 패턴·입력 마커는 서버가 판정.
+  JWT(`full` 전체, `partial` 서명만). JWT 정보(alg·exp·iat 등)와 토큰 쿼리 키는 수준과 무관하게 먼저 `derived` 블록에 기록. 개인정보 패턴·입력 마커는 서버가 판정.
 - 본문: Content-Type 우선 바이너리 판정(그다음 NUL 바이트, 출력 가능 비율) → base64, 텍스트는 charset 해석 후 본문 상한까지. charset 은 애드온의
   `codecs.lookup` 과 같은 이름 해석(대소문자·구두점 정규화, Python 별칭: `ks_c_5601-1987`·`ksc5601`·`korean` → euc_kr, `uhc`·`ms949` → cp949 등)과 같은
   해석 규칙(잘못된 바이트의 대체 문자 개수 포함)으로 UTF-8·UTF-8-SIG·UTF-16·UTF-32 계열, Python 의 1바이트 표 코덱 73종(latin-1·cp1252·iso8859-*·
-  koi8-*·cp437·EBCDIC 등), euc_kr(KS X 1001:1998 부속서 3 조합 순서열 포함)·cp949 를 해석 → 한국어 키(계좌번호·비밀번호·주민)의 값도 애드온처럼 마스킹.
+  koi8-*·cp437·EBCDIC 등), euc_kr(KS X 1001:1998 부속서 3 조합 순서열 포함)·cp949 를 해석 → 한국어 키(계좌번호·비밀번호·주민)의 값도 애드온과 같은 규칙 적용.
   이름은 있지만 해석 예외를 내는 코덱(base64·idna 등)은 애드온처럼 UTF-8, 알 수 없는 이름은 BOM 판정 후 UTF-8. 이식하지 않은 Python 코덱(일본어·중국어
   다중 바이트, ISO-2022, HZ, UTF-7, johab, unicode_escape 계열, Windows 전용 mbcs·oem)은 본문이 그 코덱에서도 원문 그대로 해석되는 ASCII 일 때만 같은
-  텍스트, 아니면 본문 창 전체를 자리표시자 하나(`<masked:N>`, N = 본문 상한 이내 바이트 수, 자리표시자가 상한보다 길면 빈 문자열)로 전송 → 애드온이
-  가릴 값이 원문으로 나가지 않음 (이 경우 본문 JWT 파생 정보 없음). gzip·x-gzip·deflate 는
+  텍스트, 아니면 본문 창 전체를 자리표시자 하나(`<masked:N>`, N = 본문 상한 이내 바이트 수, 자리표시자가 상한보다 길면 빈 문자열)로 전송. 해석 결과를
+  보장할 수 없으므로 `off` 에서도 같음 (이 경우 본문 JWT 파생 정보 없음). gzip·x-gzip·deflate 는
   출력 상한(본문 상한 + 4 KiB) 안에서만 내장 inflate 로 해제 (QuickJS 런타임에 zlib 모듈 없음), 상한 초과 시 앞부분 + `truncated`, 크기 미상,
   SHA-256 은 전송 바이트 기준. br·zstd 는 해제하지 않고 `decoded: false`. Transfer-Encoding chunked 는 형식이 끝까지 맞을 때만 해제. 4 MiB 초과
   본문은 해시 계산 후 앞부분만 보관.
@@ -129,11 +131,11 @@ Caido 의 Environment 화면에서 Global 환경(또는 선택 환경)에 변수
 ## 6. 확인 절차 (운영자 환경)
 
 1. `xraygun serve -p xraygun.yaml` 실행 (`traffic.enabled: true`). `traffic.ingest_token` 을 쓰면 같은 값을 Caido 변수 `XRAYGUN_INGEST_TOKEN` 에 설정.
-2. 기기 프록시를 Caido 리스너로 설정하고 Caido CA 신뢰 (xraygun README 3절, Caido CA 는 `http://<호스트>:8080/ca.crt`).
+2. 기기 프록시를 Caido 리스너로 설정하고 Caido CA 신뢰 ([트래픽과 프록시](../../docs/guide/ko/traffic.md), Caido CA 는 `http://<호스트>:8080/ca.crt`).
 3. 앱 사용 후 Caido 백엔드 로그의 `[xraygun]` 줄 확인: `전송 시작`, 실패 시 `수집 서버 연결 실패(…) → 대기열 보존 N건` 또는
    `xraygun 전송 실패 누적 N건: …`.
-4. `xraygun flows stats` 의 출처에 `Caido` 건수 증가, `xraygun flows list --limit 5` 로 최근 플로우, `xraygun flows show <id>` 로 마스킹된 헤더·본문 확인.
-5. 대시보드 트래픽 패널의 플로우 상세에서 같은 내용 확인.
+4. `xraygun flows stats` 의 출처에 `Caido` 건수 증가, `xraygun flows list --limit 5` 로 최근 플로우, `xraygun flows show <id>` 로 헤더·본문 확인 (저장 형태는 `traffic.mask_mode`).
+5. 대시보드 `트래픽` 탭에서 요청을 골라 같은 헤더·본문과 `받은 곳`(`caido`) 확인.
 
 ## 7. 시험
 
@@ -145,7 +147,7 @@ python -m pytest tests/test_contrib_caido.py -q
   (`parsers.envelope_error`, `parsers.normalize_event`, `masking.derive_and_mask`, `server.decompress_ingest`, `server.parse_ingest_body`)로 결과 검사.
 - 범위: manifest·버전·결정적 빌드, 마스킹·JWT 파생·바이너리 판정·charset·SHA-256·base64·inflate 의 애드온 동등성, charset 해석의 Python 코덱
   동일성(이식 코덱 전부의 전체 바이트, euc_kr·cp949 의 모든 2바이트 쌍, UTF 계열 오류 경계 무작위 열, `codecs.lookup` 이름 해석 2,000여 개 변형),
-  EUC-KR·ks_c_5601-1987·cp949·utf-16-le 본문의 이벤트 동일성과 서버 저장값 비밀값 부재, 미이식 코덱의 전체 마스킹, 괄호 호스트 URL(`urlsplit` 의
+  EUC-KR·ks_c_5601-1987·cp949·utf-16-le 본문의 이벤트 동일성과 `partial`·`full` 의 서버 저장값 비밀값 부재, `off` 의 원문 전송과 `derived` 동일성, 미이식 코덱의 전체 마스킹, 괄호 호스트 URL(`urlsplit` 의
   IPv6·IPvFuture 검사)과 대소문자 무시 정규식의 U+0130·U+0131 일치, `client`·`server` 키·순서의 애드온 `_conn` 일치, 토큰 형식 검사, 같은 스냅숏의 이벤트 동일성,
   본문 절단·바이너리·chunked·HTTP/2 `:authority`, 로컬 수신기(127.0.0.1:8923)로 배치·Content-Length·토큰·5xx 재시도·413/429 분할·본문 생략
   재전송·401 실패 계수·연결 실패 보존과 순서 유지·보존 상한 폐기·7 MiB 분할·설정 오류 처리·범위 필터·순환 방지, `caido:http` 대체 모듈로
@@ -169,7 +171,7 @@ node test/quickjs-check.mjs /tmp/qjs/node_modules /tmp/qjs/out/plugin_package/ba
   플로우(`decrypted`)만 제공.
 - TLS 버전·암호군·SNI·ALPN·클라이언트 주소 없음 → TLS 하한(NETWORK-03) 협상 근거 없음, 귀속은 세션·호스트 분류·UA 기반 (`XRAYGUN_LISTENER` 설정 시
   `listener` 방법 추가).
-- br·zstd 본문 미해제. 이식하지 않은 Python 코덱(일본어·중국어 다중 바이트 등, 5절)의 비ASCII 본문은 본문 전체를 자리표시자로 전송 (원문 증적이 필요하면
+- br·zstd 본문 미해제. 이식하지 않은 Python 코덱(일본어·중국어 다중 바이트 등, 5절)의 비ASCII 본문은 `off` 에서도 본문 전체를 자리표시자로 전송 (원문 증적이 필요하면
   mitmproxy 애드온 또는 Caido 내보내기 파일 가져오기 사용).
 - 종료 처리 없음: Caido 백엔드 SDK(`@caido/sdk-backend` 0.59.1·`@caido/quickjs-types` 0.26.0 형식 선언)에 플러그인 종료·언로드 이벤트가 없어
   비활성화·재적재·Caido 종료 시 전송 대기열과 연결 실패 보존 이벤트(최대 `XRAYGUN_QUEUE` 건·128 MiB)가 전송되지 않고 사라지며 애드온 `done()`·Burp 확장의

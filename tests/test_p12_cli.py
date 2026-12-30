@@ -15,6 +15,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import asyncio
+import http.server
 import importlib.util
 import io
 import json
@@ -38,7 +39,7 @@ from xraygun.checklist import load_checklist
 from xraygun.cli import P12_DOCTOR_ROWS, doctor_rows, main
 from xraygun.config import demo_project, load_project
 from xraygun.engine import Engine
-from xraygun.models import Target
+from xraygun.models import RAW_VALUES_WARNING, Target
 from xraygun.server import create_app, make_uvicorn_server
 from tests.fakes import FakeFlowService, FakeHooksService, make_flow, make_hook_event, make_script, make_session
 
@@ -287,11 +288,40 @@ def test_hooks_new_validates_name_and_items(tmp_path, capsys):
     assert "items 형식 오류" in err and "STORAGE-1" in err and _clean(err)
 
 
+def test_hooks_lint_reads_the_scripts_that_hooks_new_made_without_a_project_file(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    assert main(["hooks", "lint"]) == 0 and "검사할 스크립트 없음 (hooks)" in capsys.readouterr().out
+    assert main(["hooks", "new", "login_check", "--items", "AUTH-01"]) == 0
+    capsys.readouterr()
+    main(["hooks", "lint"])
+    out = capsys.readouterr().out
+    assert "login_check" in out and "검사할 스크립트 없음" not in out
+    (tmp_path / "hooks" / "login_check.js").write_text("not a script", encoding="utf-8")
+    assert main(["hooks", "lint"]) == 1
+
+
+def test_messages_never_tell_to_install_the_tool_from_a_package_index():
+    """x-raygun 은 패키지 저장소에 올리지 않는다: 이름만으로 설치하면 다른 사람이 같은 이름으로 올린 패키지를 받는다."""
+    files = [*ROOT.glob("xraygun/**/*.py"), *ROOT.glob("xraygun/web/**/*.js"), *ROOT.glob("docs/**/*.md"), *ROOT.glob("*.md"), *ROOT.glob("contrib/*/README.md")]
+    bad = [f"{p.relative_to(ROOT).as_posix()}: {m[0]}" for p in files if "node_modules" not in p.parts
+           for m in re.finditer(r"pip3? install[^\n`)]*?[ '\"]x-?raygun\b[^\n`)]{0,20}", p.read_text(encoding="utf-8"))]
+    assert bad == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="파일 권한은 POSIX 에서만 확인")
+def test_files_made_by_the_command_are_readable_only_by_the_user_who_ran_it(tmp_path):
+    env = {**os.environ, "PYTHONPATH": str(ROOT)}
+    done = subprocess.run([sys.executable, "-m", "xraygun", "init"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    made = [p for p in tmp_path.rglob("*")]
+    assert made and all(p.stat().st_mode & 0o077 == 0 for p in made), [(p.name, oct(p.stat().st_mode)) for p in made]
+
+
 def test_hooks_run_demo_prints_auto_set_attach_line_and_table(capsys):
     assert main(["hooks", "run", "--demo", "--duration", "0.5"]) == 0
     out = capsys.readouterr().out
     assert "내장 스크립트 자동 선택 " in out and "(체크리스트 hook.* 스펙 기준)" in out
-    assert "부착됨 pid 4242" in out and "관찰 결과" in out and "스크립트" in out and "판정 메시지" in out
+    assert "부착됨 pid 4242" in out and "관찰 결과 (부착됨" in out and "미부착" not in out and "스크립트" in out and "판정 메시지" in out
     assert "증적: " in out and os.sep + "hooks" + os.sep + "hk-" in out and _clean(out)
     assert main(["hooks", "run", "-p", str(ROOT / "nope.yaml")]) == 1
 
@@ -694,9 +724,24 @@ def test_hooks_status_and_json(online, capsys):
     assert data["state"] == "attached" and len(data["scripts"]) == 3 and {"counts", "signals", "device", "frida"} <= set(data)
 
 
+@pytest.mark.parametrize("argv, stdout", [
+    (("status", "--json"), "json"), (("report",), "# "), (("report", "--format", "json"), "json"), (("hooks", "events"), "["),
+    (("hooks", "events", "--json"), "json"), (("flows", "list"), "플로우"), (("flows", "list", "--json"), "json")],
+    ids=" ".join)
+def test_commands_that_print_values_warn_on_stderr(online, capsys, argv, stdout):
+    """값 원문이 나오는 명령은 경고 한 줄을 stderr 로 내고, stdout 의 JSON·리포트 형식은 그대로 둔다."""
+    assert main([*argv, "--server", online.url]) == 0
+    out, err = capsys.readouterr()
+    assert err.splitlines().count(RAW_VALUES_WARNING) == 1, err
+    if stdout == "json":
+        json.loads(out)
+    else:
+        assert out.lstrip().startswith(stdout) and (argv[0] != "report" or f"> {RAW_VALUES_WARNING}" in out), out[:200]
+
+
 def test_hook_state_label_copies_match_the_service():
-    """GAP F2 (E2E-12 후속, B71): 서비스 STATE_KO 의 사본(CLI·리포트 대체 사본·대시보드·hook.py·시험용 가짜)과 대시보드 초기 칩 문구, README 의
-    serve 시작 출력 예시가 서비스 라벨과 같다 (idle = 미부착). 수정 전에는 사본만 '대기' 로 남아 serve 시작 줄이 '후킹 서비스: 대기 (…)' 였다."""
+    """GAP F2 (E2E-12 후속, B71): 서비스 STATE_KO 의 사본(CLI·리포트 대체 사본·hook.py·시험용 가짜)과 가이드의 serve 시작 출력 예시가 서비스 라벨과
+    같다 (idle = 미부착). 웹 화면은 상태마다 쉬운 문구를 두고, 모르는 상태에는 서비스가 보낸 state_ko 를 쓴다. 수정 전에는 사본만 '대기' 로 남아 serve 시작 줄이 '후킹 서비스: 대기 (…)' 였다."""
     import ast
 
     from xraygun.checks import hook as hook_checks
@@ -709,13 +754,12 @@ def test_hook_state_label_copies_match_the_service():
     fallback = [ast.literal_eval(node.value) for node in ast.walk(tree) if isinstance(node, ast.Assign)
                 and any(isinstance(t, ast.Name) and t.id == "HOOK_STATE_KO" for t in node.targets)]
     assert fallback == [STATE_KO]
-    js = (ROOT / "xraygun" / "web" / "app.js").read_text(encoding="utf-8")
-    body = re.search(r"const HOOK_STATE_KO = \{([^}]*)\};", js)
-    assert body and dict(re.findall(r"(\w+): '([^']*)'", body.group(1))) == STATE_KO
-    html = (ROOT / "xraygun" / "web" / "index.html").read_text(encoding="utf-8")
-    assert f'<span id="hook-state-text">후킹 {STATE_KO["idle"]}</span>' in html                      # 첫 상태 수신 전 칩 문구
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert f"후킹 서비스: {STATE_KO['idle']} (demo(시뮬레이션, Frida))" in readme and "후킹 서비스: 대기" not in readme
+    js = (ROOT / "xraygun" / "web" / "js" / "format.js").read_text(encoding="utf-8")
+    lines = re.search(r"const HOOK_LINE = \{(.*?)\};", js, re.S)
+    assert lines and set(re.findall(r"(\w+): \['", lines.group(1))) | {"attached"} == set(STATE_KO) and "hooks.state_ko" in js     # 빠진 상태 없음
+    for lang in ("ko", "en"):
+        guide = (ROOT / "docs" / "guide" / lang / "usage.md").read_text(encoding="utf-8")
+        assert f"후킹 서비스: {STATE_KO['idle']} (demo(시뮬레이션, Frida))" in guide and "후킹 서비스: 대기" not in guide
 
 
 def test_serve_banner_uses_the_service_state_label():
@@ -762,7 +806,7 @@ def test_hooks_session_commands(online, capsys):
     assert "요청 접수: probe" in capsys.readouterr().out and online.hooks.probe_active is True
     assert main(["hooks", "load", TECHNIQUE, "--server", url]) == 0
     out = capsys.readouterr().out
-    assert f"요청 접수: load {TECHNIQUE}" in out and "우회 스크립트 적용 → 관련 항목(NETWORK-06, RESILIENCE-01/02/18, AUTH-04) 판정 보류" in out
+    assert f"요청 접수: load {TECHNIQUE}" in out and "우회 스크립트 적용 → 우회한 보호 기능을 보는 항목은 적용하는 동안 판정 보류" in out
     assert main(["hooks", "unload", TECHNIQUE, "--server", url]) == 0
     assert f"요청 접수: unload {TECHNIQUE}" in capsys.readouterr().out and online.hooks.bypass_active == []
     assert main(["hooks", "load", "custom_demo", "--param", "keys=[\"a\",\"b\"]", "--param", "note=x", "--server", url, "--json"]) == 0
@@ -771,7 +815,7 @@ def test_hooks_session_commands(online, capsys):
     assert main(["hooks", "load", "custom_demo", "--param", "broken", "--server", url]) == 1
     assert "--param 형식 오류" in capsys.readouterr().err
     assert main(["hooks", "probe", "--server", url]) == 0                                 # 비대화형 stdin → 취소
-    assert "프로브 실행 취소" in capsys.readouterr().out
+    assert "탐지 시험 취소" in capsys.readouterr().out
 
 
 def test_hooks_events_pin_and_unpin(online, capsys):
@@ -1735,10 +1779,134 @@ def test_ipv6_server_host_reaches_the_addon_url_and_the_session_update_bracketed
             return {"id": "cap-1"}
 
     monkeypatch.setattr(cli, "_request", lambda server, method, path, **kw: calls.append((server, method, path)) or Resp())
+    monkeypatch.setattr(cli, "running_project_server", lambda c: c.server_url)
     assert cli._update_active_session_trust(cfg, cli.IO(), "system") is True
     assert calls == [(expected, "POST", "/api/flows/session")]
     assert "활성 캡처 세션 갱신: cap-1 ca_trust=system" in capsys.readouterr().out
     assert cli.IOS_RECORD_CONFIRM.format(trust="system", server=cfg.server_url).count(expected) == 1
+
+
+@pytest.mark.parametrize("same_project", [True, False])
+def test_session_trust_is_recorded_only_on_the_server_of_the_same_project(tmp_path, monkeypatch, capsys, same_project):
+    """기본 주소에 다른 프로젝트의 서버가 떠 있으면 시뮬레이션·다른 앱의 CA 판정이 그 서버의 캡처 세션을 바꾸지 않는다."""
+    posted: list[dict] = []
+    remote_dir = tmp_path / ("evidence" if same_project else "other-evidence")
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _reply(self, doc):
+            data = json.dumps(doc).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            self._reply({"type": "snapshot", "target": {"evidence_dir": str(remote_dir)}})
+
+        def do_POST(self):
+            posted.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            self._reply({"id": "cap-1"})
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        proj = tmp_path / "xraygun.yaml"
+        proj.write_text(yaml.safe_dump({"server": {"port": server.server_address[1]}, "state_file": str(tmp_path / "state.json"),
+                                        "target": {"platform": "android", "package": PKG, "device": "demo",
+                                                   "evidence_dir": str(tmp_path / "evidence")}}, allow_unicode=True), encoding="utf-8")
+        assert cli._update_active_session_trust(load_project(str(proj)), cli.IO(), "system") is same_project
+    finally:
+        server.shutdown()
+        server.server_close()
+    out = capsys.readouterr().out
+    if same_project:
+        assert posted == [{"action": "update", "ca_trust": "system"}] and "활성 캡처 세션 갱신: cap-1 ca_trust=system" in out
+    else:
+        assert posted == [] and "활성 세션 갱신 생략 (서버 연결 실패 또는 다른 프로젝트의 서버: " in out
+        # 안내한 명령을 그대로 실행해도 기본 주소에 있는 다른 프로젝트의 세션을 바꾸지 않는다
+        assert out.strip().endswith("→ 이 프로젝트의 서버 시작 후 xraygun flows session update --server URL --ca-trust system")
+
+
+def test_ios_record_question_names_the_server_that_is_really_written(tmp_path, monkeypatch, capsys):
+    """`serve --port N` 처럼 설정 파일과 다른 주소로 실행 중이면 확인 질의와 수동 기록 안내에 실제로 기록할 서버의 주소를 보인다."""
+    from tests.test_deviceproxy_ios import FULL
+
+    proj = _ios_project(tmp_path / "proj", port=8926)
+    store = _local_store(tmp_path / "TrustStore.sqlite3", FULL)
+    asked: list[str] = []
+    monkeypatch.setattr(cli, "running_project_server", lambda c: "http://127.0.0.1:9555")
+    monkeypatch.setattr(cli, "_stdin_interactive", lambda: True)
+    monkeypatch.setattr(cli, "_confirm", lambda io, question: asked.append(question))
+    assert main(["ca", "check", "-p", str(proj), "--db", str(store)]) == 0
+    assert asked == [cli.IOS_RECORD_CONFIRM.format(trust="system", server="http://127.0.0.1:9555")]
+    assert capsys.readouterr().out.strip().endswith("세션 기록 생략 → xraygun flows session update --server http://127.0.0.1:9555 --ca-trust system")
+
+
+def test_printed_session_update_commands_name_the_server_of_this_project(tmp_path, monkeypatch, capsys):
+    """기본 주소와 다른 포트의 프로젝트에서 안내한 기록 명령을 그대로 실행하면 기본 주소로 가서 실패하거나 다른 프로젝트의 세션을 바꿨다 → 서버 주소를
+    함께 적는다. 좁은 화면에서도 명령이 나뉘지 않는다."""
+    from tests.test_deviceproxy_ios import FULL
+
+    proj = _ios_project(tmp_path / "proj", port=8926)
+    store = _local_store(tmp_path / "TrustStore.sqlite3", FULL)
+    command = "xraygun flows session update --server http://127.0.0.1:8926 --ca-trust system"
+    monkeypatch.setenv("COLUMNS", "60")
+    assert main(["ca", "check", "-p", str(proj), "--db", str(store)]) == 0
+    out = capsys.readouterr().out
+    assert f"캡처 세션 기록 ({command})" in out
+    assert out.strip().splitlines()[-1].endswith("이 프로젝트의 서버 시작 후 xraygun flows session update --server URL --ca-trust system")
+    assert main(["ca", "check", "-p", str(proj), "--db", str(store), "--json"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["record_command"] == command and any(command in line for line in doc["lines"])
+    for argv in (["ca", "check", "-p", str(proj)], ["proxy", "guide", "-p", str(proj)]):
+        assert main(argv) == 0
+        assert f"신뢰 상태 기록: {command}|none" in capsys.readouterr().out.splitlines(), argv
+    monkeypatch.setattr(cli, "_confirm", lambda io, question: False)
+    monkeypatch.setattr(cli, "_stdin_interactive", lambda: True)
+    monkeypatch.setattr(cli, "running_project_server", lambda c: "http://127.0.0.1:9555")          # serve --port 로 설정과 다른 주소에서 실행 중
+    assert main(["ca", "check", "-p", str(proj), "--db", str(store)]) == 0
+    out = capsys.readouterr().out
+    assert out.count("xraygun flows session update --server http://127.0.0.1:9555 --ca-trust system") == 2
+    android = write_project(tmp_path, traffic={"enabled": True, "ca_file": str(CERTS / "mitmproxy_ca.pem")})
+    android.write_text(android.read_text(encoding="utf-8").replace("port: 8765", "port: 8927"), encoding="utf-8")
+    monkeypatch.setattr(cli, "running_project_server", lambda c: None)
+    assert main(["ca", "check", "-p", str(android)]) == 0
+    named = "캡처 세션 기록 (xraygun flows session update --server http://127.0.0.1:{} --ca-trust "
+    assert named.format(8927) in capsys.readouterr().out
+    assert main(["doctor", "-p", str(android)]) == 0
+    assert named.format(8927) in capsys.readouterr().out
+    assert main(["ca", "install", "--dry-run", "-p", str(android)]) == 0
+    token = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("확인 토큰: ")).split()[2]
+    main(["ca", "install", "--confirm", token, "-p", str(android)])
+    out = capsys.readouterr().out
+    assert named.format(8927) in out and "xraygun flows session update --ca-trust" not in out
+    # 세션은 --server 로 지정한 서버에 만든다 → 안내도 그 주소
+    assert main(["flows", "session", "start", "--ca-trust", "auto", "-p", str(android), "--server", "http://127.0.0.1:1"]) == 1
+    assert named.format(1) in capsys.readouterr().out
+
+
+def test_the_project_server_is_looked_up_once_per_command(tmp_path, monkeypatch, capsys):
+    """서버가 꺼져 있으면 Windows 에서 주소 확인 1회에 약 1.7초가 걸린다 → 안내 줄 수만큼 반복하지 않는다. IPv6 주소는 셸 인용(zsh 는 대괄호를 글롭으로 본다)."""
+    from tests.test_deviceproxy_ios import FULL
+
+    proj = _ios_project(tmp_path / "proj", port=8926)
+    store = _local_store(tmp_path / "TrustStore.sqlite3", FULL)
+    probes = []
+    monkeypatch.setattr(cli, "_probe_project_server", lambda url, local: probes.append(url))
+    for argv, limit in ((["ca", "check", "--db", str(store), "--json"], 1), (["ca", "check", "--db", str(store)], 2), (["proxy", "guide"], 1)):
+        probes.clear()
+        assert main([*argv, "-p", str(proj)]) == 0
+        assert 1 <= len(probes) <= limit, (argv, probes)
+    capsys.readouterr()
+    monkeypatch.setattr(cli, "running_project_server", lambda c: "http://[::1]:8926")
+    monkeypatch.setattr(sys, "platform", "linux")
+    cfg = load_project(str(proj))
+    assert cli._name_session_server(cfg, ["xraygun flows session update --ca-trust none"]) == ["xraygun flows session update --server 'http://[::1]:8926' --ca-trust none"]
+    assert cli._session_update_hint("http://[::1]:8926", "none") == "xraygun flows session update --server 'http://[::1]:8926' --ca-trust none"
 
 
 def test_addon_command_quotes_paths_with_spaces_and_json_carries_argv(monkeypatch, capsys):
@@ -1902,6 +2070,31 @@ def test_flows_import_offline_force_reimports_a_deduplicated_file(tmp_path, caps
     assert not any("이미 가져옴" in n for n in forced["notes"]) and forced["imported"] + forced["merged"] > 0
 
 
+def test_flows_import_offline_puts_unsessioned_records_into_the_named_session(tmp_path, capsys):
+    """세션 없이 가져온 파일을 --session 으로 다시 가져오면 저장된 기록이 그 세션에 들어가고, 결과에 넣은 건수가 중복과 따로 나온다."""
+    from xraygun.flows.store import FlowStore
+
+    proj = write_project(tmp_path, traffic={"enabled": True})
+    evidence = tmp_path / "evidence"
+    store = FlowStore(evidence)
+    sid = store.start_session(name="재지정", ca_trust="system").id
+    store.stop_session()
+    store.close()
+    sample = tmp_path / "sample.har"
+    sample.write_bytes((FLOWS_DIR / "sample.har").read_bytes())
+    assert main(["flows", "import", "-p", str(proj), str(sample)]) == 0
+    assert "세션에 넣음" not in capsys.readouterr().out
+    assert main(["flows", "import", "-p", str(proj), str(sample), "--session", sid]) == 0
+    out = capsys.readouterr().out
+    assert f"{sample}: 0건 수락, 세션에 넣음 4건, 중복 0, 거부 0 (HAR 1.2)" in out and "가져오기 완료: 파일 1개, 플로우 0건, 세션에 넣음 4건" in out
+    assert main(["flows", "import", "-p", str(proj), str(sample), "--session", sid, "--json"]) == 0
+    again = json.loads(capsys.readouterr().out)[0]
+    assert (again["imported"], again["assigned"], again["merged"], again["kept"]) == (0, 0, 4, 0)
+    reloaded = FlowStore(evidence)
+    reloaded.reload()
+    assert {(f.session, f.ca_trust, f.count) for f in reloaded.all_flows()} == {(sid, "system", 1)} and reloaded.get_session(sid).flows == 4
+
+
 def test_session_line_uses_the_session_platform_and_lists_markers():
     """R2-10/E2E-03: 전송 라벨은 세션의 platform 을 우선하고(--server 만으로 iOS 서버를 볼 때), 마커는 CLI·리포트와 같은 표기로 덧붙는다."""
     from xraygun.report import session_markers_text
@@ -2024,12 +2217,12 @@ def test_path_lines_stay_on_one_line_on_a_narrow_console(tmp_path, monkeypatch, 
 
 
 def test_report_saved_line_keeps_the_path_on_one_line(online, tmp_path, monkeypatch, capsys):
-    """CLOSEOUT-FIX-1: report -o 의 '리포트 저장: <경로> (md, N bytes)' 줄은 좁은 콘솔에서도 한 줄 (경로 복사·줄 단위 비교)."""
+    """CLOSEOUT-FIX-1: report -o 의 '보고서 저장: <경로> (md, N bytes)' 줄은 좁은 콘솔에서도 한 줄 (경로 복사·줄 단위 비교)."""
     monkeypatch.setenv("COLUMNS", "60")
     out_file = tmp_path / ("long_report_directory_" * 3) / "report.md"
     assert main(["report", "-o", str(out_file), "--server", online.url]) == 0
-    line = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("리포트 저장: "))
-    assert line.startswith(f"리포트 저장: {out_file} (md, ") and line.endswith(" bytes)") and out_file.is_file()
+    line = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("보고서 저장: "))
+    assert line.startswith(f"보고서 저장: {out_file} (md, ") and line.endswith(" bytes)") and out_file.is_file()
 
 
 def test_report_json_marks_pinned_flows_missing_from_the_store(online, capsys):
@@ -2175,7 +2368,9 @@ class _TtyInput(io.StringIO):
         return True
 
 
-def _ios_project(tmp_path: Path, *, port: int | None = None, ca_file: Path | None = CERTS / "mitmproxy_ca.pem") -> Path:
+def _ios_project(tmp_path: Path, *, port: int | None = None, ca_file: Path | None = CERTS / "mitmproxy_ca.pem",
+                 evidence_dir: str | None = None) -> Path:
+    """evidence_dir: 실행 중인 서버와 같은 증적 디렉터리 (CA 판정은 같은 프로젝트의 서버에만 기록된다)."""
     traffic: dict[str, Any] = {"enabled": True}
     if ca_file is not None:
         traffic["ca_file"] = str(ca_file)
@@ -2183,6 +2378,8 @@ def _ios_project(tmp_path: Path, *, port: int | None = None, ca_file: Path | Non
     if port is not None:
         data = yaml.safe_load(proj.read_text(encoding="utf-8"))
         data["server"]["port"] = port
+        if evidence_dir is not None:
+            data["target"]["evidence_dir"] = str(evidence_dir)
         proj.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
     return proj
 
@@ -2214,8 +2411,8 @@ def test_ca_check_ssh_prints_the_trust_state_and_never_blocks_without_a_terminal
     assert "저장소 형식: tsettings(sha256·subj·tset·data·uuid) sha256 키 + uuid 도메인 열 형식, 등록 인증서 1개" in out
     assert "iOS 신뢰 상태: 등록·전체 신뢰 → 프록시 CA 로 앱 TLS 가로채기 가능 (NETWORK-06 단계 조건)" in out
     assert "CA 신뢰 판정: ca_trust=system (iOS 전체 신뢰) → 캡처 세션 기록 (xraygun flows session update --ca-trust system)" in out
-    assert out.strip().splitlines()[-1] == ("세션 기록 생략 (비대화형 입력, 확인 질의 불가) → --yes 로 재실행 또는 xraygun flows session update "
-                                            "--ca-trust system")                        # 파이프·스크립트에서 질의로 멈추지 않음
+    assert out.strip().splitlines()[-1] == ("세션 기록 생략 (비대화형 입력, 확인 질의 불가) → --yes 로 재실행 또는 이 프로젝트의 서버 시작 후 xraygun flows "
+                                            "session update --server URL --ca-trust system")     # 파이프·스크립트에서 질의로 멈추지 않음
     assert "계속 (y/N)" not in err and _clean(out)
     assert [c["prog"] for c in fake.calls()] == ["scp"]
     assert main(["ca", "check", "-p", str(proj), "--ssh", "root@192.168.0.20:2222", "--json"]) == 0
@@ -2243,7 +2440,7 @@ def test_ca_check_ssh_records_the_session_trust_after_the_operator_confirms(onli
 
     url = online.url
     port = int(url.rsplit(":", 1)[1])
-    proj = _ios_project(tmp_path / "proj", port=port)
+    proj = _ios_project(tmp_path / "proj", port=port, evidence_dir=online.engine.target.evidence_dir)
     main(["flows", "session", "stop", "--server", url])
     capsys.readouterr()
     assert main(["flows", "session", "start", "--ca-trust", "unknown", "--server", url, "--json"]) == 0
@@ -2264,13 +2461,13 @@ def test_ca_check_ssh_records_the_session_trust_after_the_operator_confirms(onli
         assert main(["ca", "check", "-p", str(proj), "--ssh", "root@192.168.0.20"]) == 0
         out, err = capsys.readouterr()
         assert "활성 캡처 세션에 ca_trust=none 기록" in err
-        assert out.strip().splitlines()[-1] == "세션 기록 생략 → xraygun flows session update --ca-trust none"
+        assert out.strip().splitlines()[-1] == f"세션 기록 생략 → xraygun flows session update --server http://127.0.0.1:{port} --ca-trust none"
         assert len(online.traffic.calls_named("session_action")) == before + 1                  # 거절: 갱신 요청 없음
         dead = _ios_project(tmp_path / "dead", port=1)                                          # 서버 없음: 안내만, 종료 코드 0
         monkeypatch.setattr(sys, "stdin", _TtyInput("y\n"))
         assert main(["ca", "check", "-p", str(dead), "--ssh", "root@192.168.0.20"]) == 0
         last = capsys.readouterr().out.strip().splitlines()[-1]
-        assert last.startswith("활성 세션 갱신 생략 (서버 연결 실패") and last.endswith("→ xraygun flows session update --ca-trust none")
+        assert last.startswith("활성 세션 갱신 생략 (서버 연결 실패") and last.endswith("flows session update --server URL --ca-trust none")
     finally:
         main(["flows", "session", "stop", "--server", url])
         capsys.readouterr()
@@ -2400,7 +2597,8 @@ def test_ca_check_db_judges_a_local_copy_without_ssh_and_never_blocks_without_a_
     out, err = capsys.readouterr()
     assert f"iOS 신뢰 저장소 사본: 로컬 파일 {store} (file, " in out
     assert "iOS 신뢰 상태: 등록·전체 신뢰 → 프록시 CA 로 앱 TLS 가로채기 가능 (NETWORK-06 단계 조건)" in out
-    assert out.strip().splitlines()[-1] == cli.IOS_RECORD_SKIPPED_NONINTERACTIVE.format(trust="system") and err == "" and _clean(out)
+    assert out.strip().splitlines()[-1] == cli.IOS_RECORD_SKIPPED_NONINTERACTIVE.format(command=cli._session_update_hint(None, "system"))
+    assert err == "" and _clean(out)
     assert main(["ca", "check", "-p", str(proj), "--db", str(store), "--json"]) == 0
     doc = json.loads(capsys.readouterr().out)
     assert (doc["platform"], doc["method"], doc["state"], doc["ca_trust"], doc["source_path"]) == ("ios", "file", "full", "system", str(store))
@@ -2415,7 +2613,7 @@ def test_ca_check_yes_records_without_a_prompt_and_json_carries_the_record(onlin
 
     url = online.url
     port = int(url.rsplit(":", 1)[1])
-    proj = _ios_project(tmp_path / "proj", port=port)
+    proj = _ios_project(tmp_path / "proj", port=port, evidence_dir=online.engine.target.evidence_dir)
     main(["flows", "session", "stop", "--server", url])
     capsys.readouterr()
     assert main(["flows", "session", "start", "--ca-trust", "unknown", "--server", url, "--json"]) == 0

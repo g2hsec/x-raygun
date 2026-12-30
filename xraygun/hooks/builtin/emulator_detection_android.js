@@ -78,12 +78,19 @@
     for (let i = 0; i < EMU_PATHS.length; i++) { if (path === EMU_PATHS[i] || path.indexOf(EMU_PATHS[i] + "/") === 0) return true; }
     return false;
   }
-  function emuCheck(api, args, kind, ret, frames) {
-    if (!xr.ratelimit("emu-check", RATE)) return;
-    if (kind && kind !== "emu-check-generic") specificAt = Date.now();
+  function emuCheck(api, args, kind, ret, frames, general, addr) {
+    // general: 에뮬레이터 탐지가 아닌 용도(기기 정보 수집·라이브러리 로드·그래픽)로도 쓰이는 호출, addr: libc 함수의 호출 지점. 앱의 로직이 불렀다고
+    // 볼 수 없는 호출(xr.generalCaller)과 함께 증적은 남기되 탐지 로직 존재의 근거로는 세지 않는다 (undetermined)
+    if (!xr.ratelimit(general ? "emuGeneral" : "emu-check", RATE)) return;
+    const stack = frames || xr.bt(undefined, BT);
+    const weak = general || xr.generalCaller(stack, addr);
+    if (!weak && kind && kind !== "emu-check-generic") specificAt = Date.now();
     const tags = kind ? ["emu-check", kind] : ["emu-check"];
-    xr.evidence(api, args, { ret: ret, tags: tags, test: "MASTG-TEST-0351", items: ["RESILIENCE-04"], backtrace: frames || xr.bt(undefined, BT) });
+    if (weak) tags.push("undetermined");
+    xr.evidence(api, args, { ret: ret, tags: tags, test: "MASTG-TEST-0351", items: ["RESILIENCE-04"], backtrace: stack });
   }
+  function generalPath(path) { return /^[/](proc[/](cpuinfo|tty[/]drivers)|sys[/]class[/]power_supply[/]ac)/.test(path); }      // tty/drivers 는 직렬 포트 목록에도 쓰인다
+  function generalProp(key) { return !/qemu/.test(key); }                  // ro.hardware 등은 칩셋 이름으로 코덱·기기 정보에도 쓰인다
   function genericCheck(api, args, ret, frames) {
     // 센서 목록·네트워크 인터페이스 열거는 SDK·일반 기능에서 흔하다: 특정 지표 뒤 2초 안에서만 증적(emu-check-generic), 아니면 로그 1줄 (SEM-06)
     if (!xr.ratelimit("generic:" + api, 1)) return;
@@ -95,6 +102,7 @@
     if (thrown !== null) return "threw " + xr.trunc(String(thrown), 60);
     if (ret == null) return "null";
     const s = String(ret);
+    if (xr.mask === "off") return xr.trunc(s, 60);
     return xr.maskLike(s.length > 4 ? s.substring(0, 2) + "…(" + s.length + ")" : s);
   }
 
@@ -110,7 +118,7 @@
       } catch (e) { path = null; }
       if (!isEmuPath(path)) return;
       markJava();
-      emuCheck("java.io.File.$init", [path], "emu-check-file", "constructed");
+      emuCheck("java.io.File.$init", [path], "emu-check-file", "constructed", undefined, generalPath(path));
     });
     ["exists", "canRead", "isFile", "length"].forEach(function (m) {
       javaHook(File, m, function (args, ret, self) {
@@ -118,7 +126,7 @@
         try { path = String(self.getPath()); } catch (e) { return; }
         if (!isEmuPath(path)) return;
         markJava();
-        emuCheck("java.io.File." + m, [path], "emu-check-file", String(ret));
+        emuCheck("java.io.File." + m, [path], "emu-check-file", String(ret), undefined, generalPath(path));
       });
     });
 
@@ -137,7 +145,7 @@
         const frames = xr.bt(undefined, BT);
         if (!appFrames(frames)) return;
         emuCheck("android.telephony.TelephonyManager." + m, [burst ? "burst=" + Object.keys(b.names).join(",") : "single"], "emu-check-telephony",
-          maskedValue(ret, thrown) + (signature ? " (emulator-signature)" : ""), frames);
+          maskedValue(ret, thrown) + (signature ? " (emulator-signature)" : ""), frames, true);      // 값 비교 여부는 보이지 않는다 (분석 SDK 도 묶어 조회)
       });
     });
 
@@ -149,7 +157,7 @@
         markJava();
         const frames = xr.bt(undefined, BT);
         if (!QEMU_PROP_RX.test(key) && !appFrames(frames)) return;
-        emuCheck("android.os.SystemProperties.get", [key], "emu-check-prop", xr.maskLike(xr.trunc(xr.str(ret), 60)), frames);
+        emuCheck("android.os.SystemProperties.get", [key], "emu-check-prop", xr.maskLike(xr.trunc(xr.str(ret), 60)), frames, generalProp(key));
       });
     }
     const Build = xr.javaUse("android.os.Build");
@@ -158,7 +166,7 @@
       wrapOverloads(Build, m, function (args, ret, thrown) {
         const frames = xr.bt(undefined, BT);
         if (!appFrames(frames)) return;
-        emuCheck("android.os.Build." + m, [], "emu-check-prop", maskedValue(ret, thrown), frames);
+        emuCheck("android.os.Build." + m, [], "emu-check-prop", maskedValue(ret, thrown), frames, true);      // 모뎀 버전·일련번호는 기기 정보로도 수집한다
       });
     });
 
@@ -178,7 +186,7 @@
           if (!appFrames(frames)) return;
           let n = -1;
           try { n = Number(ret.size()); } catch (e) { n = -1; }
-          emuCheck("android.app.ApplicationPackageManager." + m, [xr.str(args[0])], "emu-check-package", "size=" + n, frames);
+          emuCheck("android.app.ApplicationPackageManager." + m, [xr.str(args[0])], "emu-check-package", "size=" + n, frames, true);
         });
       });
     }
@@ -190,7 +198,7 @@
         const label = name === 0x1F01 ? "GL_RENDERER" : (name === 0x1F00 ? "GL_VENDOR" : (name === 0x1F02 ? "GL_VERSION" : "0x" + name.toString(16)));
         const frames = xr.bt(undefined, BT);
         if (!appFrames(frames)) return;
-        emuCheck("android.opengl.GLES20.glGetString", [label], "emu-check-gl", xr.maskLike(xr.trunc(xr.str(ret), 80)), frames);
+        emuCheck("android.opengl.GLES20.glGetString", [label], "emu-check-gl", xr.maskLike(xr.trunc(xr.str(ret), 80)), frames, true);
       });
     }
     const GLImpl = xr.javaUse("com.google.android.gles_jni.GLImpl");
@@ -198,7 +206,7 @@
       javaHook(GLImpl, "glGetString", function (args, ret) {
         const frames = xr.bt(undefined, BT);
         if (!appFrames(frames)) return;
-        emuCheck("javax.microedition.khronos.opengles.GL10.glGetString", ["0x" + Number(args[0]).toString(16)], "emu-check-gl", xr.maskLike(xr.trunc(xr.str(ret), 80)), frames);
+        emuCheck("javax.microedition.khronos.opengles.GL10.glGetString", ["0x" + Number(args[0]).toString(16)], "emu-check-gl", xr.maskLike(xr.trunc(xr.str(ret), 80)), frames, true);
       });
     }
     const SensorManager = xr.javaUse("android.hardware.SensorManager");
@@ -218,11 +226,13 @@
 
     // libc: access/stat/open/openat/fopen on the emulator path list and __system_property_get on emulator properties (native checks)
     const libc = Process.findModuleByName("libc.so");
+    // fopen 은 포인터를 돌려준다: 정수로 줄이면 성공한 호출이 음수(실패)로 보인다
+    function returned(name, retval) { return name === "fopen" ? (retval.isNull() ? "null" : "FILE") : "ret=" + retval.toInt32(); }
     function attachPath(name, pathIndex) {
       const target = libc ? libc.findExportByName(name) : null;
       if (!target) { failed++; return; }
       try {
-        Interceptor.attach(target, {
+        xr.attach(target, {
           onEnter: function (args) {
             this.path = null;
             const t = javaCheckAt[this.threadId];
@@ -233,7 +243,9 @@
           },
           onLeave: function (retval) {
             if (this.path == null) return;
-            emuCheck("libc." + name, [this.path], "emu-check-file", "ret=" + retval.toInt32(), []);
+            // 에뮬레이터의 시스템 그래픽 라이브러리도 qemu_pipe 를 연다: 앱 모듈이 직접 불렀거나 앱이 Java 파일 API 로 부른 것만 앱의 검사
+            const stack = xr.fromApp(this.returnAddress) ? [] : xr.bt(undefined, BT);
+            emuCheck("libc." + name, [this.path], "emu-check-file", returned(name, retval), stack, generalPath(this.path), this.returnAddress);
           }
         });
         hooked++;
@@ -243,7 +255,7 @@
     const propGet = libc ? libc.findExportByName("__system_property_get") : null;
     if (propGet) {
       try {
-        Interceptor.attach(propGet, {
+        xr.attach(propGet, {
           onEnter: function (args) {
             this.key = null;
             const t = javaCheckAt[this.threadId];
@@ -256,7 +268,7 @@
             if (this.key == null) return;
             let value = "";
             try { value = this.value.readUtf8String() || ""; } catch (e) { value = "?"; }
-            emuCheck("libc.__system_property_get", [this.key], "emu-check-prop", xr.maskLike(xr.trunc(value, 60)), []);
+            emuCheck("libc.__system_property_get", [this.key], "emu-check-prop", xr.maskLike(xr.trunc(value, 60)), [], generalProp(this.key), this.returnAddress);
           }
         });
         hooked++;

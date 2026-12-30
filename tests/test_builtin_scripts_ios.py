@@ -35,7 +35,7 @@ NAMES = ["storage_writes_ios", "file_protection_ios", "backup_eligible_ios", "cr
          "network_apis_ios", "trust_eval_ios", "deeplink_ios", "pasteboard_ios", "webview_file_access_ios", "webview_bridge_ios", "webview_debug_ios",
          "text_fields_ios", "background_snapshot_ios", "enforced_update_ios", "jailbreak_detection_ios", "virtual_device_ios", "debugger_detection_ios",
          "protected_resources_ios", "entitlement_apis_ios", "identifiers_ios", "sdk_data_ios"]
-COMMON_TAGS = {"sensitive", "raw", "unsupported"}
+COMMON_TAGS = {"sensitive", "raw", "unsupported", "undetermined"}
 # §5.6 고정 태그 어휘 (스크립트와 YAML 사이의 계약)
 VOCAB: dict[str, set[str]] = {
     "storage_writes_ios": {"userdefaults", "file-write", "plaintext", "plaintext-sensitive", "coredata", "sqlite", "realm", "appgroup", "encrypted-store"},
@@ -48,12 +48,12 @@ VOCAB: dict[str, set[str]] = {
     "network_apis_ios": {"url", "cleartext", "weak-tls", "validation-off", "plain-tcp-80", "auth-header", "connect"},
     "trust_eval_ios": {"trust-eval", "accept-all", "custom-anchor"},
     "deeplink_ios": {"custom-scheme", "universal-link", "outgoing", "parsed"},
-    "pasteboard_ios": {"pasteboard", "general", "named", "sensitive", "local-only", "expires"},
+    "pasteboard_ios": {"pasteboard", "general", "named", "sensitive", "contact-or-code", "local-only", "expires"},
     "webview_file_access_ios": {"file-url-relaxed", "universal-relaxed", "js-on", "broad-read-access", "file-load", "uiwebview", "deeplink-derived"},
     "webview_bridge_ios": {"bridge", "page-world", "custom-world", "user-script"},
     "webview_debug_ios": {"debug-enabled", "unsupported"},
     "text_fields_ios": {"text-field", "sensitive-field", "cache-eligible", "secure", "sensitive-field-cache-eligible", "sensitive-field-unmasked", "unmask-toggle",
-                        "card-field"},
+                        "personal-field", "card-field", "one-time-code"},
     "background_snapshot_ios": {"background", "cover-added", "root-hidden", "screenshot-observer", "capture-check"},
     "enforced_update_ios": {"lookup", "store-redirect"},
     "jailbreak_detection_ios": {"jb-check", "jb-check-file", "jb-check-url", "jb-check-fork", "jb-check-write", "jb-check-dyld", "jb-check-dlopen", "jb-check-sysctl",
@@ -64,7 +64,7 @@ VOCAB: dict[str, set[str]] = {
     "entitlement_apis_ios": {"entitlement-api", "entitlement-app-groups", "entitlement-icloud", "entitlement-keychain-sharing", "entitlement-healthkit",
                              "entitlement-homekit", "entitlement-nfc", "entitlement-network-ext", "entitlement-push", "entitlement-siri", "entitlement-signin"},
     "identifiers_ios": {"idfa", "att-status", "idfv", "devicecheck", "install-id", "carrier", "device-name", "shared-id"},
-    "sdk_data_ios": {"sdk-call", "pii-pattern", "marker"},
+    "sdk_data_ios": {"sdk-call", "pii-pattern", "marker", "id-number"},
 }
 # 항목 라우팅 (머리말 items): §7.2 의 iOS hook.observe 행과 R5 §2.3 의 증적 대상
 HEADER_ITEMS: dict[str, set[str]] = {
@@ -91,7 +91,7 @@ FIXTURE_TAGS = {
 FIXTURE_VERDICTS = [("biometric_ios", "AUTH-04", "fail"), ("biometric_ios", "AUTH-05", "review"), ("biometric_ios", "AUTH-06", "review"),
                     ("crypto_params_ios", "CRYPTO-01", "fail"), ("crypto_params_ios", "CRYPTO-02", "fail"), ("crypto_params_ios", "CRYPTO-04", "review"),
                     ("pasteboard_ios", "PLATFORM-03", "fail"), ("jailbreak_detection_ios", "RESILIENCE-02", "pass"),
-                    ("network_apis_ios", "NETWORK-03", "review"), ("trust_eval_ios", "NETWORK-04", "review"), ("sdk_data_ios", "PRIVACY-09", "fail")]
+                    ("network_apis_ios", "NETWORK-03", "review"), ("trust_eval_ios", "NETWORK-04", "review"), ("sdk_data_ios", "PRIVACY-09", "review")]
 
 # §4.5 머리말 문법 (자체 복사본)
 HEADER_RX = re.compile(r"^\s*//\s*@xraygun\s+(?P<key>[a-z_]+)\s*:\s*(?P<value>.*?)\s*$")
@@ -110,8 +110,9 @@ LOG_LEVELS = {"debug", "info", "warn", "warning", "error"}
 PROGRESS_PHASES = {"init", "hooked", "idle", "error", "unsupported"}
 API_LEN, ARGS_MAX, ARG_LEN, RET_LEN, TAGS_MAX, BACKTRACE_MAX, BACKTRACE_LEN, EXTRA_BYTES, MSG_LEN = 160, 32, 512, 512, 16, 24, 200, 4096, 1000
 # §4.7 프리루드 API (Appendix A 목록 그대로: xr.objcStr 등 프리루드 추가 멤버는 쓰지 않는다)
-PRELUDE_API = {"send", "evidence", "finding", "verdict", "log", "file", "progress", "str", "maskLike", "trunc", "hash", "bt", "bridgeState", "ratelimit", "once",
-               "javaUse", "hookAll", "objcHook", "cHook", "hello", "params", "stage", "platform", "apiLevel"}
+PRELUDE_API = {"send", "evidence", "finding", "verdict", "log", "file", "progress", "str", "mask", "argList", "maskLike", "looksSensitive", "redact", "trunc", "hash", "bt", "bridgeState", "ratelimit", "once",
+               "applied", "require", "gap", "watchLibs", "ownExport", "watchClasses", "isAppModule", "sdkCaller", "namedCaller",
+               "javaUse", "attach", "hookAll", "objcHook", "cHook", "hello", "params", "stage", "platform", "apiLevel", "value"}
 XR_MEMBER_RX = re.compile(r"\bxr\.([A-Za-z_]+)")
 # Frida 16 전용 API·GumJS 미지원 전역 (§4.5 lint 휴리스틱)
 FRIDA16_RXS = [re.compile(r"Module\.(getExportByName|findExportByName|ensureInitialized|findBaseAddress|getBaseAddress|enumerateExports|enumerateImports|"
@@ -127,7 +128,6 @@ POLITE = re.compile(r"[가-힣](합니다|습니다|입니다|세요|십시오|�
 FORBIDDEN_WORDS = re.compile(r"(?<![A-Za-z])AI(?![A-Za-z])|인공지능|스마트")
 FORBIDDEN_ARROWS = re.compile("[←↔⇒]|->|=>")
 HANGUL_EXCLAMATION = re.compile(r"[가-힣].*!|!.*[가-힣]")
-RAW_SECRET = re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|Bearer\s+[A-Za-z0-9._\-=]{16,}|(password|token|secret)=(?!<masked)[A-Za-z0-9@!#$%^&*_-]{6,}", re.I)
 HYPHEN_LITERAL_RX = re.compile(r'"([a-z0-9]+(?:-[a-z0-9]+)+)"')
 BRACKET_RX = re.compile(r"\[([^\]]*)\]")
 PUSH_RX = re.compile(r"\.push\(([^)]*)\)")
@@ -368,10 +368,8 @@ def test_text_fields_card_rule_and_card_field_condition_match_text_fields_androi
         return [_code_only(line) for line in source.splitlines() if line.strip().startswith(("const CARD_WORDS", "const CARD_COMPOUND_RX"))]
 
     assert consts(ios) == consts(android) and len(consts(ios)) == 2, (consts(ios), consts(android))
-    for fn in ("hintTokens", "tokenMatches"):
+    for fn in ("hintTokens", "tokenMatches", "fieldValue", "namedKind"):
         assert _js_function(ios, fn) == _js_function(android, fn) and len(_js_function(ios, fn)) >= 4, fn
-    kind_rule = 'if (CARD_WORDS[h]) { if (kind === null) kind = "card"; } else kind = "secret";'
-    assert kind_rule in ios and kind_rule in android
     assert header_params(ios)["sensitive_hints"] == header_params(android)["sensitive_hints"]
     defaults = header_params(ios)["sensitive_hints"]          # 리뷰 수정 F-4: 카드 단어 전부가 기본 힌트 (PLATFORM-11 howto 의 card/cvv/cvc/카드)
     card_words = re.search(r"const CARD_WORDS = \{([^}]*)\};", ios).group(1)
@@ -408,7 +406,8 @@ def test_scripts_use_frida_17_apis_and_the_prelude_only(name):
     assert source.count("\n(function () {") == 1 and source.rstrip().endswith("})();"), name
     assert not any(OBSERVE_FORBIDDEN_RX.search(line) for _n, line in code), name
     assert not any("recv(" in line for _n, line in code), name
-    assert not any("Interceptor.replace" in line or ".implementation =" in line for _n, line in code), (name, "관측 전용: 구현 교체 없음")
+    if "// @xraygun mode: technique" not in source:
+        assert not any("Interceptor.replace" in line or ".implementation =" in line for _n, line in code), (name, "관측 스크립트: 구현 교체 없음")
     assert "`" not in source, (name, "템플릿 리터럴 없음 (데모 구문 검사 호환)")
     sized = [(n, line.strip()[:80]) for n, line in code for m in SIZED_READ_RX.finditer(line)
              if not re.search(r"read(CString|Utf8String)\((Math\.min|len|n \?|36\b|n > 0)", line)]
@@ -417,10 +416,10 @@ def test_scripts_use_frida_17_apis_and_the_prelude_only(name):
 
 @pytest.mark.parametrize("name", NAMES)
 def test_every_interceptor_callback_is_guarded(name):
-    """Interceptor.attach 를 직접 쓰는 곳은 예외 차단 래퍼(listener/guard)로 만든 콜백을 넘기거나 본문을 try 로 감싼다 (앱 비정상 종료 방지)."""
+    """xr.attach 를 직접 쓰는 곳은 예외 차단 래퍼(listener/guard)로 만든 콜백을 넘기거나 본문을 try 로 감싼다 (앱 비정상 종료 방지)."""
     lines = source_of(name).splitlines()
     for idx, line in enumerate(lines):
-        if "Interceptor.attach(" not in line or line.strip().startswith("//"):
+        if "xr.attach(" not in line or line.strip().startswith("//"):
             continue
         window = "\n".join(lines[max(0, idx - 3):idx + 8])
         assert re.search(r"listener\(|guard\(|try \{", window), (name, idx + 1, line.strip()[:100])
@@ -932,7 +931,7 @@ __run(function () {
 });
 """)
 
-SCENARIOS["pasteboard_ios"] = dict(stage="late", wait=2.6, params={"poll_seconds": 1, "summary_seconds": 1}, expect={"pasteboard", "general", "sensitive", "local-only", "expires", "named"},
+SCENARIOS["pasteboard_ios"] = dict(stage="late", wait=2.6, params={"poll_seconds": 1, "summary_seconds": 1}, expect={"pasteboard", "general", "sensitive", "contact-or-code", "local-only", "expires", "named"},
     files={"pasteboard_writes.txt"}, cfg=r"""
 return { classMethods: {
   UIApplication: { sharedApplication: { cls: "UIApplication", m: { applicationState: 0 } } },
@@ -942,6 +941,7 @@ return { classMethods: {
 __run(function () {
   const pb = {cls: "_UIConcretePasteboard", m: {name: "com.apple.UIKit.pboard.general", changeCount: 3}};
   __objc("UIPasteboard", "- setString:", pb, ["Bearer abcdefghijklmnopqrstuvwxyz123456"]);
+  __objc("UIPasteboard", "- setString:", pb, ["482913"]);
   __objc("UIPasteboard", "- setItems:options:", pb, [{cls: "NSArray", items: [{cls: "NSDictionary", dict: {"public.utf8-plain-text": "hello"}}]},
     {cls: "NSDictionary", dict: {"com.apple.UIKit.pboard.localOnly": {cls: "__NSCFBoolean", num: 1}, "com.apple.UIKit.pboard.expirationDate": {cls: "__NSDate"}}}]);
   __objc("UIPasteboard", "+ pasteboardWithName:create:", {cls: "UIPasteboard"}, ["com.demo.shared", 1], {cls: "_UIConcretePasteboard", m: {name: "com.demo.shared"}});
@@ -988,7 +988,10 @@ SCENARIOS["webview_debug_ios:old"] = dict(script="webview_debug_ios", stage="lat
 return { missingSelectors: { "WKWebView|- setInspectable:": true, "JSContext|- setInspectable:": true } };
 """, run="")
 
-SCENARIOS["text_fields_ios"] = dict(stage="late", wait=0.4, expect={"text-field", "cache-eligible", "sensitive-field", "sensitive-field-cache-eligible", "sensitive-field-unmasked", "secure", "unmask-toggle"}, run=r"""
+SCENARIOS["text_fields_ios"] = dict(stage="late", wait=0.4, expect={"text-field", "cache-eligible", "sensitive-field", "sensitive-field-cache-eligible", "sensitive-field-unmasked", "secure", "unmask-toggle",
+                                                                           "personal-field", "one-time-code"},
+                                    tags_by_arg={"id=memo": {"text-field", "cache-eligible", "personal-field"},
+                                                 "id=login.otpCode": {"text-field", "cache-eligible", "one-time-code"}}, run=r"""
 __run(function () {
   const pw = {cls: "UITextField", m: {isSecureTextEntry: 0, autocorrectionType: 0, spellCheckingType: 0, textContentType: null, keyboardType: 0, placeholder: "비밀번호",
     accessibilityIdentifier: "login.password", accessibilityLabel: null, text: "hunter2"}};
@@ -1012,6 +1015,8 @@ SCENARIOS["text_fields_ios:nonsecret"] = dict(script="text_fields_ios", stage="l
                                               tags_by_arg={"id=checkout.shipping": {"text-field", "cache-eligible"},
                                                            "id=greeting.postcard": {"text-field", "cache-eligible"},
                                                            "id=cart.spinner.value": {"text-field", "cache-eligible"},
+                                                           "id=social.pinterest": {"text-field", "cache-eligible"},
+                                                           "id=reset.email": {"text-field", "cache-eligible"},
                                                            "id=payment.card": {"text-field", "cache-eligible", "card-field"},
                                                            "id=payment.cardnumber": {"text-field", "cache-eligible", "card-field"}}, run=r"""
 __run(function () {
@@ -1022,6 +1027,8 @@ __run(function () {
   __objc("UITextField", "- resignFirstResponder", field("checkout.shipping", "Shipping address", "12 Main St"), [], 1);
   __objc("UITextField", "- resignFirstResponder", field("greeting.postcard", "Postcard message", "Happy birthday"), [], 1);
   __objc("UITextField", "- resignFirstResponder", field("cart.spinner.value", "Quantity", "3"), [], 1);
+  __objc("UITextField", "- resignFirstResponder", field("social.pinterest", "Pinterest profile", ""), [], 1);
+  __objc("UITextField", "- resignFirstResponder", field("reset.email", "비밀번호 재설정 메일 주소", ""), [], 1);
   __objc("UITextField", "- resignFirstResponder", field("payment.card", "Credit card number", "4242"), [], 1);
   __objc("UITextField", "- resignFirstResponder", field("payment.cardnumber", "", "", "creditCardNumber"), [], 1);
 });
@@ -1029,7 +1036,7 @@ __run(function () {
 
 # P13 E2: card-field 는 text_fields_android 와 같은 조건(카드 종류 + 마스킹 입력 아님 = isSecureTextEntry 아님)에서만 낸다. 비밀 힌트가 섞이면(Card PIN)
 # 비밀 필드가 이기고, 보안 입력 카드 필드(CVV)와 보안 입력 해제 토글(Android 표시 전환과 같은 취급)에는 card-field 가 없으며, 입력값이
-# 카드 번호 형태면 민감 필드 태그가 함께 붙는다(PLATFORM-11 은 fail 우선). 포커스 획득 이벤트도 같은 규칙. 입력값 원문은 송신하지 않는다(LEAK_PROBES)
+# 카드 번호 형태여도 카드 필드로 남는다(표시는 관례). 포커스 획득 이벤트도 같은 규칙. 입력값 원문은 송신하지 않는다(LEAK_PROBES)
 SCENARIOS["text_fields_ios:card"] = dict(
     script="text_fields_ios", stage="late", wait=0.4, min_events=8,
     expect={"text-field", "cache-eligible", "card-field", "secure", "sensitive-field", "sensitive-field-cache-eligible", "sensitive-field-unmasked", "unmask-toggle"},
@@ -1040,7 +1047,7 @@ SCENARIOS["text_fields_ios:card"] = dict(
                  "id=door.keycard": {"text-field", "cache-eligible"},
                  "id=payment.cvv.secure": {"text-field", "secure", "sensitive-field"},
                  "id=payment.cardpin": {"text-field", "cache-eligible", "sensitive-field", "sensitive-field-cache-eligible", "sensitive-field-unmasked"},
-                 "id=payment.typed": {"text-field", "cache-eligible", "card-field", "sensitive-field", "sensitive-field-cache-eligible", "sensitive-field-unmasked"},
+                 "id=payment.typed": {"text-field", "cache-eligible", "card-field"},
                  "id=payment.toggle": {"text-field", "unmask-toggle"}}, run=r"""
 __run(function () {
   function field(id, placeholder, text, secure) {
@@ -1205,11 +1212,12 @@ __run(function () {
 });
 """)
 
-SCENARIOS["sdk_data_ios"] = dict(stage="late", wait=0.4, params={"pii_markers": ["DEMO-MARKER-4242"]}, expect={"sdk-call", "pii-pattern", "marker"}, run=r"""
+SCENARIOS["sdk_data_ios"] = dict(stage="late", wait=0.4, params={"pii_markers": ["DEMO-MARKER-4242"]}, expect=set(VOCAB["sdk_data_ios"]), run=r"""
 __run(function () {
   __objc("FIRAnalytics", "+ logEventWithName:parameters:", {cls: "FIRAnalytics"}, ["purchase", {cls: "NSDictionary", dict: {email: "user@example.com", item: "book"}}]);
   __objc("AppsFlyerLib", "- setCustomerUserID:", {cls: "AppsFlyerLib"}, ["DEMO-MARKER-4242"]);
   __objc("Mixpanel", "- track:properties:", {cls: "Mixpanel"}, ["screen_view", {cls: "NSDictionary", dict: {screen: "home"}}]);
+  __objc("SentrySDK", "+ captureMessage:", {cls: "SentrySDK"}, ["card 4111 1111 1111 1111"]);
 });
 """)
 
@@ -1281,7 +1289,7 @@ def test_scripts_run_under_frida_with_a_stub_objc_bridge(key, stub_target):
     params = header_params(src)
     params.update(spec.get("params", {}))
     init = json.dumps({"params": params, "script": name, "session": "hk-test", "stage": spec.get("stage", "late"), "platform": "ios",
-                       "package": "com.example.demoapp", "apiLevel": None, "osVersion": "17.2", "frida": getattr(frida, "__version__", "17"), "maxEvents": 5000})
+                       "package": "com.example.demoapp", "apiLevel": None, "osVersion": "17.2", "frida": getattr(frida, "__version__", "17"), "maxEvents": 5000, "mask": "full"})
     source = (f"const __XRAYGUN__ = {init};\n" + PRELUDE_PATH.read_text(encoding="utf-8") + "\nglobalThis.__STUB_CFG = (function () {\n" +
               spec.get("cfg", "return {};") + "\n})();\n" + STUB_OBJC_JS + "\n" + src + "\n" + spec.get("run", ""))
     messages: list = []
@@ -1365,7 +1373,7 @@ def _stub_evidence(stub_target, name: str, run: str, *, count: int, stage: str =
     SCENARIOS 표(소유 24개 스크립트 어휘 검사) 밖의 1차 스크립트 실행 검사용."""
     src = source_of(name)
     init = json.dumps({"params": header_params(src), "script": name, "session": "hk-test", "stage": stage, "platform": "ios", "package": "com.example.demoapp",
-                       "apiLevel": None, "osVersion": "17.2", "frida": getattr(frida, "__version__", "17"), "maxEvents": 5000})
+                       "apiLevel": None, "osVersion": "17.2", "frida": getattr(frida, "__version__", "17"), "maxEvents": 5000, "mask": "full"})
     source = (f"const __XRAYGUN__ = {init};\n" + PRELUDE_PATH.read_text(encoding="utf-8") + "\nglobalThis.__STUB_CFG = (function () {\nreturn {};\n})();\n" +
               STUB_OBJC_JS + "\n" + src + "\n" + run)
     messages: list = []
@@ -1393,6 +1401,233 @@ def _stub_evidence(stub_target, name: str, run: str, *, count: int, stage: str =
     return evidence
 
 
+# ---------------------------------------------------------------------------- 실행 검사: node 용 Frida 대체 + 같은 스텁 브리지 (mask_mode off 와 full 비교)
+
+NODE = shutil.which("node")
+NODE_FRIDA_JS = r"""
+// 스텁 브리지가 쓰는 Frida API 만 흉내 낸다: 메모리는 Buffer 하나, 네이티브 함수는 주소로 구분, 시간은 가상 시계
+const fs = require("fs"), crypto = require("crypto"), vm = require("vm");
+const BASE = 0x10000000n, FN = 0x700000000n, MEM = Buffer.alloc(16 * 1024 * 1024);
+let top = 64;
+let tid = 1;
+const attached = {}, natives = {}, sent = [];
+class NativePointer {
+  constructor(v) { this.v = BigInt.asUintN(64, v instanceof NativePointer ? v.v : BigInt(v)); }
+  get o() { const o = Number(this.v - BASE); if (o < 0 || o >= MEM.length) throw new Error("access violation accessing " + this); return o; }
+  isNull() { return this.v === 0n; }
+  add(n) { return new NativePointer(this.v + new NativePointer(n).v); }
+  sub(n) { return new NativePointer(this.v - new NativePointer(n).v); }
+  and(n) { return new NativePointer(this.v & new NativePointer(n).v); }
+  strip() { return this; }
+  equals(p) { return this.v === new NativePointer(p).v; }
+  compare(p) { const d = this.v - new NativePointer(p).v; return d < 0n ? -1 : d > 0n ? 1 : 0; }
+  toInt32() { return Number(BigInt.asIntN(32, this.v)); }
+  toUInt32() { return Number(BigInt.asUintN(32, this.v)); }
+  toString(r) { return r === undefined ? "0x" + this.v.toString(16) : this.v.toString(r); }
+  toJSON() { return this.toString(); }
+  readPointer() { return new NativePointer(MEM.readBigUInt64LE(this.o)); }
+  writePointer(p) { MEM.writeBigUInt64LE(new NativePointer(p).v, this.o); return this; }
+  readU8() { return MEM.readUInt8(this.o); }
+  readU16() { return MEM.readUInt16LE(this.o); }
+  readU32() { return MEM.readUInt32LE(this.o); }
+  readS32() { return MEM.readInt32LE(this.o); }
+  readS64() { return Number(MEM.readBigInt64LE(this.o)); }
+  readU64() { return Number(MEM.readBigUInt64LE(this.o)); }
+  writeU32(n) { MEM.writeUInt32LE(n >>> 0, this.o); return this; }
+  writeU64(n) { MEM.writeBigUInt64LE(BigInt(n), this.o); return this; }
+  writeS32(n) { MEM.writeInt32LE(n, this.o); return this; }
+  writeU8(n) { MEM.writeUInt8(n, this.o); return this; }
+  readByteArray(n) { const o = this.o; return Uint8Array.from(MEM.subarray(o, o + n)).buffer; }
+  writeByteArray(a) { MEM.set(a instanceof ArrayBuffer ? new Uint8Array(a) : a, this.o); return this; }
+  readUtf8String(n) { if (this.isNull()) return null; const o = this.o; let e = o; const m = n === undefined || n < 0 ? MEM.length : o + n; while (e < m && MEM[e] !== 0) e++; const s = MEM.subarray(o, e).toString("utf8"); if (s.indexOf("�") >= 0) throw new Error("can't decode byte"); return s; }
+  readCString(n) { return this.isNull() ? null : (function (p) { const o = p.o; let e = o; const m = n === undefined || n < 0 ? MEM.length : o + n; while (e < m && MEM[e] !== 0) e++; return MEM.subarray(o, e).toString("utf8"); })(this); }
+}
+Object.assign(globalThis, {
+  NativePointer: NativePointer, NULL: new NativePointer(0), ptr: function (v) { return new NativePointer(v); }, Frida: { version: "17" }, Script: { runtime: "QJS" },
+  Memory: {
+    alloc: function (n) { const p = new NativePointer(BASE + BigInt(top)); top += (Number(n) + 47) & ~15; return p; },
+    allocUtf8String: function (s) { const b = Buffer.from(String(s) + "\0", "utf8"); const p = Memory.alloc(b.length); p.writeByteArray(b); return p; }
+  },
+  CModule: function () { const m = { run_on_thread: new NativePointer(FN - 16n) }; for (let i = 0; i < 1200; i++) m["f" + i] = new NativePointer(FN + BigInt(i * 16)); return m; },
+  NativeCallback: function (fn) { const p = new NativePointer(FN + 0x100000n + BigInt(16 * Object.keys(natives).length)); natives[p.toString()] = fn; return p; },
+  NativeFunction: function (p) {
+    return function () {
+      const a = Array.prototype.slice.call(arguments);
+      if (p.v === FN - 16n) { tid = 77; try { natives[a[0].toString()](); } finally { tid = 1; } return; }
+      const ls = attached[p.toString()] || [], ctx = ls.map(function () { return { context: {}, returnAddress: new NativePointer(0x100010), threadId: tid }; });
+      const args = a.map(function (x) { return new NativePointer(x); });
+      ls.forEach(function (l, i) { if (l.onEnter) l.onEnter.call(ctx[i], args); });
+      const r = new NativePointer(a[12] === undefined ? 0 : a[12]); r.replace = function () {};
+      ls.forEach(function (l, i) { if (l.onLeave) l.onLeave.call(ctx[i], r); });
+      return r;
+    };
+  },
+  Interceptor: { attach: function (p, l) { const k = p.toString(); (attached[k] = attached[k] || []).push(l); return { detach: function () { attached[k].splice(attached[k].indexOf(l), 1); } }; }, flush: function () {} },
+  Module: { findGlobalExportByName: function () { return null; } },
+  Process: { pointerSize: 8, arch: "arm64", platform: "darwin", id: 1, getCurrentThreadId: function () { return tid; }, enumerateModules: function () { return []; } },
+  Thread: { backtrace: function () { return []; } }, Backtracer: { ACCURATE: 0, FUZZY: 1 },
+  DebugSymbol: { fromAddress: function (a) { return String(a); } },
+  Checksum: { compute: function (alg, v) { return crypto.createHash(alg).update(typeof v === "string" ? v : Buffer.from(v)).digest("hex"); } },
+  ModuleMap: function () { this.has = function () { return true; }; this.find = function () { return null; }; this.update = function () {}; this.values = function () { return []; }; },
+  rpc: { exports: {} }, recv: function () { return { wait: function () {} }; }, Java: { available: false }, Swift: { available: false },
+  send: function (m, d) { sent.push(Object.assign({}, m, d ? { data: Buffer.from(d).toString("utf8") } : {})); }
+});
+let clock = 1700000000000, order = 0, timers = [];
+Date.now = function () { return clock; };
+function later(fn, ms, every) { const t = { at: clock + Math.max(ms || 0, 1), n: order++, fn: fn, every: every }; timers.push(t); return t; }
+globalThis.setTimeout = function (fn, ms) { return later(fn, ms, 0); };
+globalThis.setInterval = function (fn, ms) { return later(fn, ms, Math.max(ms, 1)); };
+globalThis.clearTimeout = globalThis.clearInterval = function (t) { if (t) t.fn = null; };
+function advance(ms) {
+  const end = clock + ms;
+  for (;;) {
+    timers = timers.filter(function (t) { return t.fn; }).sort(function (a, b) { return a.at - b.at || a.n - b.n; });
+    const t = timers[0];
+    if (!t || t.at > end) break;
+    clock = t.at;
+    if (t.every) t.at += t.every; else timers.shift();
+    t.fn();
+  }
+  clock = end;
+}
+vm.runInThisContext(fs.readFileSync(process.argv[2], "utf8"));
+advance(Number(process.argv[3]));
+process.stdout.write(JSON.stringify(sent));
+"""
+JWT_DEMO = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl"
+# mask_mode off 에서는 보이고 full 에서는 보이지 않아야 하는 시험 값 (SCENARIOS 의 지어낸 값)
+OFF_RAW: dict[str, list[str]] = {
+    "storage_writes_ios": ["value=482913", "value=hunter22", "value=Zx9TfQ2pL7mN4vB8kQ", "head=password=hunter22&user=demo", "key=6b00"],
+    "backup_eligible_ios": ["value=abcd1234"],
+    "crypto_params_ios": ["raw=0102030405060708090a0b0c0d0e0f10", "iv=0102030405060708090a0b0c", "iv=09090909"],
+    "deeplink_ios": ["demoapp://reset?token=abc123&email=a@b.test", "https://partner.demo.test/share?id=7"],
+    "enforced_update_ios": ["lookup?bundleId=com.example.demoapp"],
+    "identifiers_ios": ["6D92078A-8246", "11111111-2222", "AAAAAAAA-BBBB", "DemoTel", "custom:Demo iPhone"],
+    "network_apis_ios": ["login?user=demo&token=abc", "authHeaders=Authorization=Bearer abcdefghijklmnopqrstuvwxyz"],
+    "pasteboard_ios": ["text=Bearer abcdefghijklmnopqrstuvwxyz123456"],
+    "sdk_data_ios": ["email=user@example.com", "DEMO-MARKER-4242"],
+    "text_fields_ios": ["text=1234", "text=4111 1111 1111 1111", "text=123456"],
+    "webview_bridge_ios": ["js=setToken(eyJhbGciOiJIUzI1NiJ9", "keys=action=pay,amount=10"],
+}
+OFF_SCENARIOS: dict[str, dict] = {
+    "keychain_access_ios": dict(raw=["value=Zx9TfQ2pL7mN4vB8kQ", "generic=hex:00ff10", "value=new-pass-1"], run=r"""
+__run(function () {
+  __c("SecItemAdd", [{cls: "NSDictionary", dict: {class: "genp", svce: "login", acct: "demo", pdmn: "ak", v_Data: {cls: "NSData", text: "Zx9TfQ2pL7mN4vB8kQ"},
+    gena: {cls: "NSData", bytes: [0, 255, 16]}}}, null], 0);
+  __c("SecItemUpdate", [{cls: "NSDictionary", dict: {class: "genp", svce: "login"}}, {cls: "NSDictionary", dict: {v_Data: {cls: "NSData", text: "new-pass-1"}}}], 0);
+});
+"""),
+    "logging_ios": dict(raw=["session=8f14e45fceea167a5a36dedd4bea2543", "Bearer abcdefghijklmnopqrstuvwxyz0123", "010-1234-5678"], cfg="return { nullExports: { __stdoutp: true, __stderrp: true } };", run=r"""
+__run(function () {
+  __c("NSLog", ["auth Bearer abcdefghijklmnopqrstuvwxyz0123"]);
+  __c("NSLog", ["call 010-1234-5678"]);
+  __c("NSLog", ["plain message"]);
+});
+__later(100, function () { __c("puts", [__cstr("session=8f14e45fceea167a5a36dedd4bea2543 auth=success")], 0); });
+"""),
+    "hook_detection_probe_ios": dict(raw=["Zx9TfQ2pL7mN4vB8kQ", "key=01020304", "in=706179", "이체 확인 010-1234-5678", "https://api.demo.test/v1?sig=abc-1"], run=r"""
+__run(function () {
+  const moved = Memory.alloc(8); moved.writeU64(3);
+  __c("SecItemAdd", [{cls: "NSDictionary", dict: {svce: "login", secret: "Zx9TfQ2pL7mN4vB8kQ"}}, null], 0);
+  __c("CCCrypt", [0, 0, 1, __bytes([1,2,3,4]), 4, null, __bytes([112,97,121]), 3, __bytes([170,187,204]), 3, moved], 0);
+  __objc("LAContext", "- evaluatePolicy:localizedReason:reply:", {cls: "LAContext"}, [2, "이체 확인 010-1234-5678", null]);
+  __objc("NSURLSession", "- dataTaskWithRequest:completionHandler:", {cls: "NSURLSession"}, [{cls: "NSURLRequest", m: {URL: {cls: "NSURL", url: "https://api.demo.test/v1?sig=abc-1", m: {host: "api.demo.test"}}}}, null]);
+});
+"""),
+    "storage_writes_ios:realm": dict(raw=["key=0a0b0c0d"], run=r"""
+__run(function () { __objc("RLMRealmConfiguration", "- setEncryptionKey:", {cls: "RLMRealmConfiguration"}, [{cls: "NSData", bytes: [10, 11, 12, 13]}]); });
+"""),
+    "webview_bridge_ios:text": dict(raw=["text=pay:482913"], stage="early", cfg="""
+return { appClasses: { "DemoApp.BridgeHandler": ["userContentController:didReceiveScriptMessage:"] } };
+""", run=r"""
+__run(function () {
+  __objc("DemoApp.BridgeHandler", "- userContentController:didReceiveScriptMessage:", {cls: "DemoApp.BridgeHandler"}, [{cls: "WKUserContentController"},
+    {cls: "WKScriptMessage", m: {name: "nativeBridge", body: "pay:482913", frameInfo: {cls: "WKFrameInfo", m: {isMainFrame: 1}}}}]);
+});
+"""),
+}
+
+
+def run_in_node(tmp_path: Path, name: str, spec: dict, mask: str) -> list[dict]:
+    src = source_of(name)
+    init = {"params": {**header_params(src), **spec.get("params", {})}, "script": name, "session": "hk-test", "stage": spec.get("stage", "late"), "platform": "ios",
+            "package": "com.example.demoapp", "apiLevel": None, "osVersion": "17.2", "frida": "17", "maxEvents": 5000, "mask": mask}
+    shim, bundle = tmp_path / "frida_node.js", tmp_path / f"bundle_{mask}.js"
+    shim.write_text(NODE_FRIDA_JS, encoding="utf-8")
+    bundle.write_text(f"const __XRAYGUN__ = {json.dumps(init)};\n" + PRELUDE_PATH.read_text(encoding="utf-8") + "\nglobalThis.__STUB_CFG = (function () {\n" +
+                      spec.get("cfg", "return {};") + "\n})();\n" + STUB_OBJC_JS + "\n" + src + "\n" + spec["run"], encoding="utf-8")
+    proc = subprocess.run([NODE, str(shim), str(bundle), str(int(1000 * spec.get("wait", 1)) + 500)], capture_output=True, encoding="utf-8", timeout=60)
+    assert proc.returncode == 0, (name, proc.stdout[:500], proc.stderr[:1500])
+    return json.loads(proc.stdout)
+
+
+@pytest.mark.skipif(NODE is None, reason="node 없음 → 스크립트 실행 검사 생략")
+@pytest.mark.parametrize("key", sorted(SCENARIOS) + sorted(OFF_SCENARIOS))
+def test_mask_mode_off_shows_the_original_values_with_the_same_judgement(tmp_path, key):
+    """mask_mode off: 값은 원문 그대로 표시, 이벤트 수·API·태그·항목·테스트 ID 는 full 과 같다 (판단 근거는 표시 방식과 무관)."""
+    spec = SCENARIOS.get(key) or OFF_SCENARIOS[key]
+    name = spec.get("script", key.split(":")[0])
+    full, off = run_in_node(tmp_path, name, spec, "full"), run_in_node(tmp_path, name, spec, "off")
+
+    def judged(sent: list[dict]) -> list[tuple]:
+        return [(m.get("kind"), m.get("api"), m.get("tags"), m.get("items"), m.get("test"), m.get("status")) for m in sent]
+
+    assert judged(off) == judged(full), key
+    assert not [m for m in off + full if m.get("stub") or (m.get("kind") == "log" and m.get("level") in ("warn", "error"))], key
+    assert set(spec.get("expect", ())) <= {t for m in off for t in m.get("tags") or []}, key
+    shown, hidden = (json.dumps([m for m in sent if m.get("kind") in ("evidence", "file")], ensure_ascii=False) for sent in (off, full))
+    for value in spec.get("raw", OFF_RAW.get(key, ())):
+        assert value in shown, (key, value, shown[:1500])
+        assert value not in hidden, (key, value)
+    assert not [s for s in LEAK_PROBES if s in hidden], key
+    assert "<masked:" not in shown and "<marker:" not in shown and "자리>" not in shown, key
+
+
+@pytest.mark.skipif(NODE is None, reason="node 없음 → 스크립트 실행 검사 생략")
+def test_mask_mode_off_shows_the_raw_key_after_many_distinct_keys(tmp_path):
+    """키 원문 표가 256개에서 멈춰 메시지마다 새 키를 쓰는 앱의 257번째 키부터 해시 접두만 보이던 결함."""
+    spec = dict(stage="late", wait=1, params={"rate": 5000}, run=r"""
+__run(function () {
+  for (let i = 0; i < 300; i++) {
+    const key = [i & 255, i >> 8]; while (key.length < 16) key.push(7);
+    __c("CCCrypt", [0, 0, 1, __bytes(key), 16, __bytes([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]), null, 0, null, 0, null, 0], 0);
+  }
+});
+""")
+    full, off = ([m for m in run_in_node(tmp_path, "crypto_params_ios", spec, mode) if m.get("kind") == "evidence"] for mode in ("full", "off"))
+    assert len(off) == len(full) == 600 and [m["tags"] for m in off] == [m["tags"] for m in full]
+    keys = [next(a for a in m["args"] if a.startswith("key=")) for m in off]
+    assert not [k for k in keys if " raw=" not in k] and keys[-1].endswith(" raw=2b01" + "07" * 14) and "raw=" not in json.dumps(full)
+
+
+@pytest.mark.skipif(NODE is None, reason="node 없음 → 스크립트 실행 검사 생략")
+def test_mask_mode_off_keeps_every_name_and_value_of_a_long_list(tmp_path):
+    """이름=값 목록이 인자 1개의 256자 절단을 넘으면 뒤 항목의 이름과 값이 함께 사라지던 결함: off 는 여러 인자로 나눈다."""
+    token = "Zx9TfQ2pL7mN4vB8kQ"
+    values = {f"field_number_{i}": f"value-{i}-" + "x" * 40 for i in range(9)} | {"auth_token": token}
+    headers = {"Authorization": "Bearer " + "a1B2" * 36, "Cookie": "sid=" + "c3D4" * 36, "X-Api-Key": token}
+    bridge = dict(stage="early", wait=1, cfg="""
+return { appClasses: { "DemoApp.BridgeHandler": ["userContentController:didReceiveScriptMessage:"] } };
+""", run="""
+__run(function () {
+  __objc("DemoApp.BridgeHandler", "- userContentController:didReceiveScriptMessage:", {cls: "DemoApp.BridgeHandler"}, [{cls: "WKUserContentController"},
+    {cls: "WKScriptMessage", m: {name: "nativeBridge", body: {cls: "NSDictionary", dict: %s}, frameInfo: {cls: "WKFrameInfo", m: {isMainFrame: 1}}}}]);
+});
+""" % json.dumps(values))
+    request = dict(stage="late", wait=1, run="""
+__run(function () {
+  const request = {cls: "NSURLRequest", m: {URL: {cls: "NSURL", url: "https://api.demo.test/v1"}, HTTPMethod: "GET", allHTTPHeaderFields: {cls: "NSDictionary", dict: %s}}};
+  __objc("NSURLSessionTask", "- resume", {cls: "NSURLSessionTask", m: {currentRequest: request, originalRequest: request}}, []);
+});
+""" % json.dumps(headers))
+    for name, spec, expected, tag in (("webview_bridge_ios", bridge, values, "bridge"), ("network_apis_ios", request, headers, "auth-header")):
+        full, off = ([m for m in run_in_node(tmp_path, name, spec, mode) if tag in (m.get("tags") or [])] for mode in ("full", "off"))
+        assert [(m["api"], m["tags"]) for m in off] == [(m["api"], m["tags"]) for m in full] and len(off) == 1, name
+        args = off[0]["args"]
+        assert all(f"{k}={v}" in "\n".join(args) for k, v in expected.items()), (name, args)
+        assert len(args) <= 32 and max(len(a) for a in args) <= 256 and token not in json.dumps(full), name
+
+
 KEYCHAIN_CONDITION_ITEMS, KEYCHAIN_STORAGE_ITEMS = ["STORAGE-05", "STORAGE-01", "CRYPTO-12"], ["STORAGE-05", "STORAGE-01"]
 KEYCHAIN_RUN = r"""
 __run(function () {
@@ -1416,9 +1651,9 @@ def test_keychain_access_ios_tags_authentication_context_and_routes_only_key_usa
     acl = [p for p in evidence if p["api"] == "SecAccessControlCreateWithFlags"]
     assert len(evidence) == 7 and len(acl) == 1, [(p["api"], p["args"]) for p in evidence]
     auth_read = by_service["auth"]
-    assert auth_read["api"] == "SecItemCopyMatching" and auth_read["tags"] == ["keychain", "user-presence"], auth_read
+    assert auth_read["api"] == "SecItemCopyMatching" and auth_read["tags"] == ["keychain", "user-presence", "undetermined"], auth_read      # 이전에 만든 항목: 보호 클래스 미상
     assert auth_read["args"][-1] == "authContext=kSecUseOperationPrompt" and auth_read["items"] == KEYCHAIN_CONDITION_ITEMS
-    assert by_service["plain"]["tags"] == ["keychain"] and by_service["plain"]["items"] == KEYCHAIN_STORAGE_ITEMS
+    assert by_service["plain"]["tags"] == ["keychain", "undetermined"] and by_service["plain"]["items"] == KEYCHAIN_STORAGE_ITEMS
     assert not any(a.startswith("authContext=") for a in by_service["plain"]["args"])
     assert acl[0]["tags"] == ["keychain-bound", "user-presence"] and acl[0]["items"] == KEYCHAIN_CONDITION_ITEMS, acl[0]
     assert by_service["bio"]["tags"] == ["keychain", "this-device-only", "keychain-bound", "user-presence"] and by_service["bio"]["items"] == KEYCHAIN_CONDITION_ITEMS
@@ -1436,7 +1671,7 @@ def test_keychain_access_ios_tags_authentication_context_and_routes_only_key_usa
         svc.add_event(script="keychain_access_ios", kind="evidence", **{k: p[k] for k in ("api", "args", "ret", "tags", "test", "items", "backtrace") if k in p})
     result = checks.observe(svc, spec, item="CRYPTO-12", platform="ios")
     assert result.status == "review" and result.data["events"] == 4 and result.data["counts"]["review"] == 4, result.summary
-    assert result.summary == "Keystore/Keychain 키 사용 조건 설정 관측(인증 요구·StrongBox·Secure Enclave 4건) → 민감 키 전체 적용 여부 수동 확인"
+    assert result.summary.startswith("Keystore/Keychain 키 생성·사용 조건 호출 4건(") and "user-presence" in result.summary, result.summary
     assert any("authContext=kSecUseOperationPrompt" in line for line in result.evidence), result.evidence
     assert not any("service=plain" in line or "service=token" in line for line in result.evidence), result.evidence
 
@@ -1498,12 +1733,12 @@ def test_fixture_lines_follow_the_message_schema_with_one_invalid_and_one_file(n
 
 
 @pytest.mark.parametrize("name", FIXTURES)
-def test_fixture_text_is_masked_follows_the_writing_rules_and_matches_the_script(name):
+def test_fixture_text_holds_raw_fictitious_values_follows_the_writing_rules_and_matches_the_script(name):
     entries = fixture_lines(name)
     for entry in entries:
         for value in strings_of(entry):
             assert_writing_rules(re.sub(r"[A-Za-z0-9_$.:\[\]+-]+!", "", value), (name, value))
-            assert not RAW_SECRET.search(value), (name, value)
+            assert "<masked:" not in value and "<marker:" not in value, (name, value)      # 스크립트의 기본 출력(원문)과 같은 형태의 가상 값
     evidence = [e["message"]["payload"] for e in entries if e["message"]["payload"]["kind"] == "evidence" and "api" in e["message"]["payload"]]
     tags = {t for p in evidence for t in p.get("tags", [])}
     assert FIXTURE_TAGS[name] <= tags, (name, sorted(FIXTURE_TAGS[name] - tags))
@@ -1516,7 +1751,7 @@ def test_fixture_text_is_masked_follows_the_writing_rules_and_matches_the_script
     if name == "biometric_ios":
         assert "keychain-bound" not in tags      # AUTH-04 fail 전제: 사용자 존재 플래그 결속 없음
     if name in ("pasteboard_ios", "crypto_params_ios"):
-        assert any("<masked:" in a or "key=" in a for p in evidence for a in p["args"]), name
+        assert any("text=access_token=" in a or "key=" in a for p in evidence for a in p["args"]), name
 
 
 @pytest.mark.parametrize("name,item,expected", FIXTURE_VERDICTS, ids=[f"{n}:{i}" for n, i, _e in FIXTURE_VERDICTS])

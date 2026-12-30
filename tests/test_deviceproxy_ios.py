@@ -927,6 +927,15 @@ def test_bounded_runner_streams_stdout_to_a_file_and_stops_at_the_limit(tmp_path
         pytest.fail(f"감시 상한 초과 뒤에도 프로세스 {pid} 가 남아 있음")
 
 
+def test_largest_file_sees_the_size_of_a_file_still_being_written(tmp_path):
+    """실기기 회귀(Windows): 디렉터리 항목의 크기는 파일을 닫을 때까지 0 이라 내려받는 중의 상한 검사가 동작하지 않았다."""
+    with open(tmp_path / "TrustStore.sqlite3", "wb") as fo:
+        fo.write(b"x" * 300_000)
+        fo.flush()
+        assert dpi._largest_file(tmp_path) == 300_000
+    assert dpi._largest_file(tmp_path / "absent") == 0
+
+
 @POSIX_ONLY
 def test_oversized_sidecars_and_slow_large_copies_are_refused_before_parsing(fake_ssh, tmp_path, monkeypatch):
     """A8: 부속 파일(-wal)도 파일별 상한을 적용하고 해석 전에 거부한다. 받는 동안 상한을 넘으면 scp 를 멈춘다."""

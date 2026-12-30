@@ -70,7 +70,7 @@
   }
   function scan() {
     try {
-      Java.enumerateMethods("com.google.android.play.core.appupdate.*!getAppUpdateInfo").forEach(function (group) {
+      Java.enumerateMethods("com.google.android.play.core.appupdate.*!getAppUpdateInfo/u").forEach(function (group) {
         group.classes.forEach(function (c) {
           if (hookedClasses[c.name]) return;
           let cls = null;
@@ -88,7 +88,7 @@
     try { const d = intent == null ? null : intent.getData(); uri = d == null ? null : String(d.toString()); } catch (e) { uri = null; }
     if (uri == null || !STORE_RX.test(uri)) return;
     try { action = xr.str(intent.getAction()); } catch (e) { action = ""; }
-    xr.evidence(api, [xr.maskLike(xr.trunc(uri, 120)), "action=" + action], { tags: ["store-redirect"], test: "MASTG-TEST-0382", items: ["CODE-04"], backtrace: xr.bt(undefined, BT) });
+    xr.evidence(api, [xr.maskLike(xr.trunc(uri, 120)), "action=" + action], { tags: ["store-redirect", "undetermined"], test: "MASTG-TEST-0382", items: ["CODE-04"], backtrace: xr.bt(undefined, BT) });
   }
 
   Java.perform(function () {

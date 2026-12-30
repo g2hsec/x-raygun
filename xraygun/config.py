@@ -5,6 +5,7 @@ import base64
 import ipaddress
 import os
 import re
+import shutil
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
@@ -20,6 +21,7 @@ DEFAULT_PORT = 8765
 DEFAULT_MAX_PARALLEL = 4     # engine.max_parallel: 동시에 실행하는 플러그인 스레드 수
 DEFAULT_DEVICE_POLL = 5      # engine.device_poll: 기기 연결 상태 확인 주기(초), 0 이면 감시 비활성
 MAX_PARALLEL_LIMIT = 64
+DEFAULT_STORE_INTERVAL = 3.0   # stores.interval: 저장소 변경 확인 주기(초)
 
 # hooks: 블록 열거값
 HOOK_MODES: tuple[str, ...] = ("attach", "spawn")
@@ -32,7 +34,7 @@ BRIDGE_FILES: tuple[str, ...] = ("java.js", "objc.js", "swift.js")
 # traffic: 블록 열거값
 PROXY_TOOLS: tuple[str, ...] = ("mitmproxy", "burp", "caido")
 TRANSPORTS: tuple[str, ...] = ("usb", "wifi", "wireguard", "manual")
-MASK_MODES: tuple[str, ...] = ("full", "partial")
+MASK_MODES: tuple[str, ...] = ("off", "partial", "full")
 LOOPBACK_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
 INGEST_TOKEN_ENV = "XRAYGUN_INGEST_TOKEN"   # 설정 파일의 traffic.ingest_token 보다 우선하는 환경 변수
 INGEST_TOKEN_MIN = 16
@@ -58,7 +60,7 @@ hooks:
   enabled: false                  # Frida 런타임 계측 서비스 사용 여부 (루팅/탈옥 점검 기기 + 호스트 frida 와 동일 버전의 frida-server 필요, xraygun doctor 로 확인)
   scripts_dir: hooks              # 저장 후킹 스크립트(*.js) 디렉터리 (프로젝트 파일 기준 상대 경로). 머리말 '// @xraygun autorun: true' 스크립트는 부착 시 자동 적용
   mode: attach                    # attach: 실행 중인 앱 프로세스에 부착 | spawn: 앱 재기동 후 초기화 구간(onCreate)부터 관측
-  autostart: true                 # 엔진 시작·기기 재연결 시 자동 부착. false 면 xraygun hooks attach 또는 대시보드 후킹 패널에서 시작
+  autostart: true                 # 엔진 시작·기기 재연결 시 자동 부착. false 면 xraygun hooks attach 또는 대시보드 후킹 탭에서 시작
   autobind: true                  # 저장 스크립트 머리말 items 의 항목에 hook.observe 점검 행 자동 연결
   builtin: auto                   # 내장 관측 스크립트 선택: auto(체크리스트가 참조하는 것만) | all | none | [이름 목록] (xraygun hooks list --builtin)
   bridges: lazy                   # Java/ObjC/Swift 브리지 주입: lazy(접근 시 로드) | prepend(스크립트 앞에 결합) | none(ESM 번들 자체 포함)
@@ -79,14 +81,20 @@ traffic:
   watch_dir:                      # 프록시 내보내기 파일 감시 디렉터리 (HAR, Burp 저장 항목 XML, Caido JSON/CSV, .mitm). 생성·변경 시 자동 가져오기
   auto_session: true              # 서버 시작 시 활성 캡처 세션이 없으면 자동 시작 (ca_trust=unknown). 신뢰 상태는 xraygun flows session update --ca-trust 로 기록
   first_party_hosts: []           # 1차(개발사 통제) 도메인 목록, 와일드카드 가능 (비우면 target.api_hosts, 그다음 정적 분석 호스트)
-  pii_markers: []                 # 점검자가 앱에 입력한 테스트 값(이메일·전화번호 등). 트래픽에서 일치 시 마스킹 후 마커 이름만 기록
-  mask_mode: full                 # 마스킹 수준: full | partial(JWT 헤더·클레임 유지, 서명만 마스킹)
+  pii_markers: []                 # 점검자가 앱에 입력한 테스트 값(이메일·전화번호 등). 트래픽에서 일치 시 마커 이름(marker:번호) 기록
+  mask_mode: "off"                # 트래픽·후킹 값의 저장 방식: off(원문 저장) | partial(JWT 헤더·클레임 유지, 서명만 마스킹) | full(비밀값·개인정보 전체 마스킹)
+
+stores:
+  watch: true                     # 서버를 켜 둔 동안 저장소(앱이 저장한 파일과 DB)의 변경을 계속 확인. 바뀐 파일만 다시 읽어 새로 저장된 값 표시, 기기에는 쓰지 않음. false 면 화면에서 켠 동안만 확인
+  interval: 3                     # 변경 확인 주기(초, 0.5–3600). 루팅 기기의 파일 목록을 이 간격으로 확인
 
 target:
   platform: android               # android | ios (소문자)
   package: com.example.app        # Android 패키지명 / iOS 번들 ID
-  device:                         # Android: adb 시리얼, iOS: UDID (비우면 첫 번째 기기). "demo": 시뮬레이션. 0 으로 시작하는 숫자 시리얼은 YAML 8진수 해석 방지를 위해 "따옴표"로 감쌈
+  device:                         # Android: adb 시리얼, iOS: UDID (비우면 연결된 기기가 하나일 때 그 기기, 2대 이상이면 지정할 때까지 점검 보류). "demo": 시뮬레이션. 0 으로 시작하는 숫자 시리얼은 YAML 8진수 해석 방지를 위해 "따옴표"로 감쌈
+  ssh:                            # iOS: xraygun ssh add 로 등록한 SSH 계정 이름 (탈옥 기기의 저장소를 바로 읽음). 비우면 등록한 계정이 하나일 때 그 계정, false 이면 저장한 덤프만 사용
   api_hosts: []                   # TLS 점검 대상 API 호스트 목록 (host 또는 host:port)
+  sensitive_names: []             # 이 앱에서 비밀값을 담는 이름 (저장 키·컬럼·로그 이름). 난독화한 이름을 확인했을 때 추가, * 사용 가능. 예: [k7, "usr_*_cd"]
   # --- Android 정적 분석 입력 ---
   apk:                            # APK 경로 (androguard 설치 시 매니페스트/META-INF 자동 분석)
   manifest:                       # apktool 로 디코딩한 AndroidManifest.xml 경로
@@ -133,6 +141,34 @@ class EngineConfig:
         return cfg
 
 
+@dataclass
+class StoresConfig:
+    """xraygun.yaml 의 stores 매핑: 저장소 화면의 변경 확인 설정 (stores.service.StoreService 가 interval 을, 엔진이 watch 를 사용)."""
+
+    watch: bool = True                         # 서버를 켜 둔 동안 변경 확인
+    interval: float = DEFAULT_STORE_INTERVAL   # 변경 확인 주기(초) 0.5 이상 3600 이하
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"watch": self.watch, "interval": self.interval}
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "StoresConfig":
+        """stores 매핑 정규화. 누락 키는 기본값, 알 수 없는 키·형식 오류는 ValueError."""
+        if raw is None:
+            return cls()
+        if not isinstance(raw, dict):
+            raise ValueError("stores 는 watch/interval 매핑이어야 함")
+        unknown = sorted(str(k) for k in raw if k not in cls.__dataclass_fields__)
+        if unknown:
+            raise ValueError(f"stores 에 알 수 없는 키: {', '.join(unknown)} (허용: watch, interval)")
+        cfg = cls()
+        if raw.get("watch") is not None:
+            cfg.watch = _bool_option("stores.watch", raw["watch"])
+        if raw.get("interval") is not None:
+            cfg.interval = _float_option("stores.interval", raw["interval"], 0.5, 3600)
+        return cfg
+
+
 def _int_option(key: str, value: Any, lo: int, hi: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{key} 은 {lo} 이상 {hi} 이하의 정수 (현재 값: {value!r})")
@@ -145,7 +181,7 @@ def _float_option(key: str, value: Any, lo: float, hi: float) -> float:
     """실수 옵션 정규화: 정수·실수를 받고(bool 제외) lo 이상 hi 이하 범위를 벗어나면 ValueError."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{key} 은 {lo} 이상 {hi} 이하의 실수 (현재 값: {value!r})")
-    if value < lo or value > hi:
+    if not lo <= value <= hi:                                                   # 숫자가 아닌 값(.nan)도 거부한다
         raise ValueError(f"{key} 은 {lo} 이상 {hi} 이하의 실수 (현재 값: {value!r})")
     return float(value)
 
@@ -354,8 +390,8 @@ def _builtin_script_names() -> set[str] | None:
 class HooksConfig:
     """xraygun.yaml 의 hooks 매핑: Frida 런타임 계측 서비스 설정 (hooks.HookService 가 그대로 사용).
 
-    경로 키(scripts_dir, bridges_dir)는 load_project 가 프로젝트 파일 기준으로 절대 경로로 바꾼다. 후킹 페이로드 마스킹은 항상
-    적용되며 설정 키가 없다.
+    경로 키(scripts_dir, bridges_dir)는 load_project 가 프로젝트 파일 기준으로 절대 경로로 바꾼다. 후킹 페이로드의 저장 방식은
+    traffic.mask_mode 를 따르며 hooks 에는 따로 키가 없다.
     """
 
     enabled: bool = False              # 후킹 서비스 생성 여부. false 면 hook.* 플러그인은 skip
@@ -373,7 +409,7 @@ class HooksConfig:
     device_timeout: int = 10           # 기기 탐색 대기(초) 1 이상 120 이하
     attach_timeout: int = 20           # 프로세스 탐색 + attach/spawn 예산(초) 5 이상 300 이하
     script_timeout: int = 30           # 스크립트 1개 create+load+init 예산(초) 5 이상 300 이하
-    resume_grace: int = 10             # spawn 모드 재개 유예(초) 0 이상 60 이하
+    resume_grace: int = 7              # spawn 모드 재개 유예(초) 0 이상 60 이하. Android 는 시작 뒤 10초 안에 재개하지 않은 앱을 강제 종료
     reconnect: bool = True             # attach 모드 재부착
     reconnect_delay: int = 5           # 첫 백오프(초) 1 이상 300 이하 (2배 증가, 상한 60초)
     reconnect_max: int = 10            # 연속 재부착 시도 상한 0 이상 100 이하 (0 이면 재부착 비활성)
@@ -498,7 +534,7 @@ class TrafficConfig:
     ingest_token 은 환경 변수 XRAYGUN_INGEST_TOKEN 이 설정 파일 값보다 우선한다.
     """
 
-    enabled: bool = False                  # 트래픽 서비스·/api/flows* 라우트·flow.* 플러그인·대시보드 패널 사용 여부
+    enabled: bool = False                  # 트래픽 서비스·/api/flows* 라우트·flow.* 플러그인·대시보드 트래픽 탭 사용 여부
     proxy_tool: str = "mitmproxy"          # mitmproxy | burp | caido
     proxy_listen: str = "127.0.0.1:8080"   # 기기가 접속할 프록시 리스너 host:port
     transport: str = "usb"                 # usb | wifi | wireguard | manual
@@ -506,7 +542,7 @@ class TrafficConfig:
     ingest_token: str | None = None        # POST /api/flows Bearer 토큰 (16자 이상)
     allow_remote_ingest: bool = False      # 루프백 외 피어 수락 (ingest_token 필수)
     max_flows: int = 5000                  # 메모리 링 100 이상 200000 이하
-    body_limit: int = 262144               # 메시지별 디스크 보존 마스킹 본문 바이트 0 이상 4194304 이하
+    body_limit: int = 262144               # 메시지별 디스크 보존 본문 바이트 0 이상 4194304 이하
     body_preview: int = 4096               # 메모리·목록 응답 미리보기 바이트 0 이상 65536 이하
     persist: bool = True                   # evidence_dir/flows/flows.jsonl 기록
     watch_dir: str | None = None           # 프록시 내보내기 감시 디렉터리
@@ -514,7 +550,7 @@ class TrafficConfig:
     first_party_hosts: list[str] = field(default_factory=list)  # 1차 도메인 (와일드카드 허용), 비우면 target.api_hosts
     ignore_hosts: list[str] = field(default_factory=list)       # 저장·판정에서 제외하는 호스트 글롭
     min_attribution: float = 0.6           # 귀속 점수 판정 임계 0.0 이상 1.0 이하
-    mask_mode: str = "full"                # full | partial
+    mask_mode: str = "off"                 # 트래픽·후킹 값의 저장 방식: off(원문) | partial | full
     pii_markers: list[str] = field(default_factory=list)        # 점검자 입력 테스트 값 (각 4자 이상), 값은 출력되지 않음
     tracker_list: str | None = None        # DuckDuckGo TDS / Exodus JSON 파일 (flow.hosts)
     foreground_sampler: bool = False       # 캡처 세션 중 1초 전면 앱 샘플링 (선택)
@@ -595,7 +631,8 @@ class TrafficConfig:
         if raw.get("min_attribution") is not None:
             cfg.min_attribution = _float_option("traffic.min_attribution", raw["min_attribution"], 0.0, 1.0)
         if raw.get("mask_mode") is not None:
-            cfg.mask_mode = _enum_option("traffic.mask_mode", raw["mask_mode"], MASK_MODES)
+            mode = "off" if raw["mask_mode"] is False else raw["mask_mode"]      # YAML 1.1 은 따옴표 없는 off 를 false 로 읽는다
+            cfg.mask_mode = _enum_option("traffic.mask_mode", mode, MASK_MODES)
         if raw.get("pii_markers") is not None:
             cfg.pii_markers = _pii_markers_option(raw["pii_markers"])
         if cfg.allow_remote_ingest and not cfg.ingest_token:
@@ -697,6 +734,23 @@ def _pii_markers_option(value: Any) -> list[str]:
     return markers
 
 
+SENSITIVE_NAMES_MAX = 200
+
+
+def _sensitive_names_option(value: Any) -> list[str]:
+    """target.sensitive_names: 비밀값을 담는 이름의 목록 (* 는 아무 글자). 모든 이름에 맞는 표기는 받지 않는다."""
+    if isinstance(value, (str, int)) and not isinstance(value, bool):
+        value = [value]
+    if not isinstance(value, (list, tuple)) or any(not isinstance(v, (str, int)) or isinstance(v, bool) for v in value):
+        raise ValueError(f"target.sensitive_names 는 이름 목록이어야 함: {value!r}")
+    names = list(dict.fromkeys(name for v in value if (name := str(v).strip())))
+    if wide := [n for n in names if not n.replace("*", "")]:
+        raise ValueError(f"target.sensitive_names 에 모든 이름과 일치하는 표기({wide[0]}) → 이름의 일부라도 지정")
+    if len(names) > SENSITIVE_NAMES_MAX or any(len(n) > 200 for n in names):
+        raise ValueError(f"target.sensitive_names 는 {SENSITIVE_NAMES_MAX}개, 이름마다 200자까지")
+    return names
+
+
 _PEM_CERT_RX = re.compile(rb"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", re.S)
 
 
@@ -739,10 +793,12 @@ class ProjectConfig:
     port: int = DEFAULT_PORT
     target: Target = field(default_factory=Target)
     base_dir: Path = field(default_factory=Path.cwd)
+    path: Path | None = None                    # 읽은 xraygun.yaml (시뮬레이션이면 없음)
     demo: bool = False
     engine: EngineConfig = field(default_factory=EngineConfig)
     hooks: HooksConfig = field(default_factory=HooksConfig)
     traffic: TrafficConfig = field(default_factory=TrafficConfig)
+    stores: StoresConfig = field(default_factory=StoresConfig)
     # load_project 가 모은 시작 경고 (오류가 아닌 설정 상태: 스크립트 디렉터리 없음, 감시 디렉터리 없음, 루프백 리스너 등).
     # CLI 는 serve/run 전에 출력하고, 엔진은 warnings= 로 받으면 시작 시 1회 로그로 남긴다
     warnings: list[str] = field(default_factory=list)
@@ -767,7 +823,8 @@ class ProjectConfig:
 
     @property
     def server_url(self) -> str:
-        """같은 장비에서 이 서버에 접속하는 주소 (대시보드 안내, 표식 .server.json, 중복 서버 확인, mitmdump 애드온 xraygun_url, CLI 세션 갱신 공용).
+        """같은 장비에서 이 서버에 접속하는 주소 (대시보드 안내, 표식 .server.json, 중복 서버 확인, mitmdump 애드온 xraygun_url 공용).
+        CLI 세션 갱신은 cli.running_project_server 가 표식의 주소, 그다음 이 주소를 확인한다.
         IPv6 는 대괄호('::1' → http://[::1]:8765), 모든 인터페이스 바인드는 루프백(0.0.0.0 → 127.0.0.1, :: → [::1])."""
         return f"http://{connect_host(self.host)}:{self.port}"
 
@@ -783,6 +840,7 @@ class ProjectConfig:
             "engine": self.engine.to_dict() if isinstance(self.engine, EngineConfig) else self.engine,
             "hooks": self.hooks.to_dict() if isinstance(self.hooks, HooksConfig) else self.hooks,
             "traffic": self.traffic.to_dict() if isinstance(self.traffic, TrafficConfig) else self.traffic,
+            "stores": self.stores.to_dict(),
             "target": self.target.to_dict(), "demo": self.demo, "warnings": list(self.warnings),
         }
 
@@ -886,7 +944,13 @@ def load_project(path: str | Path | None = None, *, demo: str | bool | None = No
         raise ValueError("target 은 매핑이어야 함")
     # platform·package 형식 등 target 검증 오류는 ValueError 로 전파되어 CLI 가 "프로젝트 설정 파일 해석 실패: ..." 로 표시
     target = Target.from_dict(raw_target)
+    ssh = target.extra.get("ssh")
+    if ssh is True or not isinstance(ssh, (str, int, float, type(None))):
+        raise ValueError("target.ssh 는 xraygun ssh add 로 등록한 계정 이름이나 false → 주소와 비밀번호는 설정 파일에 적지 않음")     # 잘못 적은 비밀번호를 되풀이하지 않는다
+    if target.extra.get("sensitive_names") is not None:
+        target.extra["sensitive_names"] = _sensitive_names_option(target.extra["sensitive_names"])
     engine = EngineConfig.from_dict(data.get("engine"))
+    stores = StoresConfig.from_dict(data.get("stores"))
     hooks = HooksConfig.from_dict(data.get("hooks"))
     raw_traffic = data.get("traffic")
     env_token = os.environ.get(INGEST_TOKEN_ENV, "").strip()
@@ -908,15 +972,26 @@ def load_project(path: str | Path | None = None, *, demo: str | bool | None = No
         port=port or int(server.get("port", DEFAULT_PORT)),
         target=target,
         base_dir=p.resolve().parent,
+        path=p.resolve(),
         engine=engine,
         hooks=hooks,
         traffic=traffic,
+        stores=stores,
     )
     # 상대 경로는 프로젝트 파일 기준으로 해석 (홈 디렉터리 경로 ~/ 확장 포함)
     for attr in ("apk", "manifest", "source_dir", "ipa", "app_dir", "evidence_dir"):
         v = getattr(cfg.target, attr)
         if v:
             setattr(cfg.target, attr, cfg.resolve(v))
+    extra = cfg.target.extra
+    for key in ("res_dir", "entitlements"):
+        if isinstance(extra.get(key), str) and extra[key]:
+            extra[key] = cfg.resolve(extra[key])
+    if isinstance(extra.get("sca_files"), list):
+        extra["sca_files"] = [cfg.resolve(str(f)) for f in extra["sca_files"] if f]
+    source = Path(cfg.target.source_dir) if cfg.target.source_dir else None
+    if source is not None and source.name == "sources" and (source.parent / "resources" / "AndroidManifest.xml").is_file():
+        cfg.target.source_dir = str(source.parent)            # jadx 출력의 sources 만 적으면 resources 의 문자열과 스크립트를 점검하지 못하므로 출력 폴더 전체를 본다
     if not cfg.target.evidence_dir:
         # 기본 증적 위치: state_file 과 같은 디렉터리의 evidence/, state_file 이 없으면 프로젝트 기준 .xraygun/evidence
         sp = cfg.state_path
@@ -943,3 +1018,33 @@ def write_project_template(path: str | Path, name: str = "앱 취약점 진단")
         raise FileExistsError(f"이미 존재하는 파일: {p}")
     p.write_text(render_project_template(name), encoding="utf-8")
     return p
+
+
+def save_target_ssh(path: str | Path, name: str) -> None:
+    """xraygun.yaml 의 target.ssh 만 바꾼다. 주석과 다른 줄은 그대로 두고, 바꾼 내용을 다시 해석해 다른 값이 달라지면 저장하지 않는다 (ValueError)."""
+    file = Path(path)
+    raw = file.read_bytes().decode("utf-8")
+    lines = raw.splitlines(keepends=True)
+    by_hand = f"xraygun.yaml 의 target 항목을 자동으로 고칠 수 없음 → target 아래에 ssh: \"{name}\" 을 직접 입력"
+    start = next((i for i, line in enumerate(lines) if re.match(r"target\s*:\s*(?:#.*)?$", line.rstrip())), None)
+    if start is None:
+        raise ValueError(by_hand)
+    end = next((i for i in range(start + 1, len(lines)) if re.match(r"[^\s#]", lines[i])), len(lines))
+    child = next((m[1] for line in lines[start + 1:end] if (m := re.match(r"([ ]+)[^\s#]", line))), "  ")
+    at = next((i for i in range(start + 1, end) if re.match(rf"{child}ssh\s*:", lines[i])), None)
+    newline = "\r\n" if lines[start].endswith("\r\n") else "\n"
+    if at is None:
+        after = next((i for i in range(start + 1, end) if re.match(rf"{child}device\s*:", lines[i])), start)
+        lines[after] = lines[after].rstrip("\r\n") + newline
+        lines.insert(after + 1, f'{child}ssh: "{name}"{newline}')
+    else:
+        comment = re.search(r"\s#.*$", lines[at].rstrip())
+        lines[at] = f'{child}ssh: "{name}"'.ljust(33 if comment else 0) + (comment[0] if comment else "") + newline
+    text = "".join(lines)
+    before, after_edit = yaml.safe_load(raw), yaml.safe_load(text)
+    if not isinstance(before, dict) or {**before, "target": {**(before.get("target") or {}), "ssh": name}} != after_edit:
+        raise ValueError(by_hand)
+    temporary = file.with_name(f".{file.name}.tmp")
+    temporary.write_bytes(text.encode("utf-8"))
+    shutil.copymode(file, temporary)
+    os.replace(temporary, file)

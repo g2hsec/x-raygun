@@ -31,7 +31,7 @@
     try {
       const klass = ObjC.classes[cls];
       if (!klass || !klass[sel]) return false;
-      Interceptor.attach(klass[sel].implementation, callbacks);
+      xr.attach(klass[sel].implementation, callbacks);
       hooked++;
       return true;
     } catch (e) { failed++; xr.log("warn", cls + " " + sel + " 후킹 실패: " + e); return false; }
@@ -40,7 +40,7 @@
     let target = Security ? Security.findExportByName(name) : null;
     if (!target) { try { target = Module.findGlobalExportByName(name); } catch (e) { target = null; } }
     if (!target) { failed++; xr.log("debug", "내보내기 미발견: " + name); return; }
-    try { Interceptor.attach(target, callbacks); hooked++; } catch (e) { failed++; xr.log("warn", name + " 후킹 실패: " + e); }
+    try { xr.attach(target, callbacks); hooked++; } catch (e) { failed++; xr.log("warn", name + " 후킹 실패: " + e); }
   }
   function pinEvent(api, args, tags, ret, bt) {
     xr.evidence(api, args, { ret: ret, tags: tags, test: "MASTG-TEST-0244", items: ["NETWORK-06"], backtrace: bt || [] });

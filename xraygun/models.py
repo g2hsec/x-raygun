@@ -14,6 +14,11 @@ CONTROL_CHARS_RX = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\
 # 저장 단계(후킹 수집기·플로우 미리보기)용: 줄 구조를 보존하려고 CR(0x0d)도 남긴다 (표면 출력은 CONTROL_CHARS_RX 로 CR 까지 표기)
 TEXT_CONTROL_CHARS_RX = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
+# 증적은 앱이 가진 값을 원문 그대로 남긴다. 값을 보여 주거나 파일로 내보내는 화면(대시보드·CLI·TUI·리포트)에 함께 싣는 경고
+RAW_VALUES_WARNING = ("경고: 증적에 비밀번호·토큰·개인정보 원문 포함 → 상태 파일·보고서·증적 폴더에도 원문 저장, "
+                      "화면 공유·파일 전달 전 확인, 점검 종료 후 삭제")
+RAW_VALUES_WARNING_SHORT = "경고: 증적에 비밀번호·토큰·개인정보 원문 포함 → 화면 공유·파일 전달 전 확인"       # 한 줄 폭이 좁은 TUI 용
+
 
 def escape_controls(text: Any, rx: re.Pattern[str] = CONTROL_CHARS_RX) -> str:
     """제어 문자·양방향 서식 문자를 \\xNN / \\uNNNN 표기로 (줄바꿈·탭 유지, 반복 적용해도 같은 결과). rx 로 대상 집합을 바꾼다
@@ -118,6 +123,7 @@ class CheckItem:
     mastg: list[str] = field(default_factory=list)   # 예: [MASTG-TEST-0200]
     mtop10: list[str] = field(default_factory=list)  # OWASP Mobile Top 10 2024, 예: [M9]
     tags: list[str] = field(default_factory=list)    # 자유 태그 (예: android-manifest, ios-ats)
+    manual_list: bool = False                        # 취약이나 오류가 아닌 동안 결과가 아니라 수동 점검표에 두는 항목 (findings.lane)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -134,6 +140,7 @@ class CheckResult:
     data: dict[str, Any] = field(default_factory=dict)
     check: str = ""
     ts: str = field(default_factory=now_iso)
+    quiet: bool = False  # 코드에서 찾아보았으나 나온 것이 없는 결과. 판정에는 그대로 쓰고 근거로는 보이지 않는다 (checks.base.searched)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -3,6 +3,8 @@
 실제 플러그인(source.grep, ios.binary_strings)에 조각의 params 를 그대로 넣어 임시 소스 트리·합성 Mach-O 에 대해 실행한다.
 - 양성 코퍼스: 패턴별 실제 취약(또는 보호 구현) 코드 한 줄씩 → 항목 모드에 따른 일치 상태(fail/review/pass)
 - 음성 코퍼스: 비슷한 식별자·범용 API·안전한 설정을 모은 트리 → 미일치 상태(pass 또는 absent_status), 일치 건수 0
+- 부재 판정의 근거: 구현 흔적 행의 support_only, 인자 출처가 드러나지 않는 호출(usage_patterns)과 앱 자체 네이티브 라이브러리(native_patterns)의
+  확인필요, 권장 구성(AndroidKeyStore + AES/GCM)의 양호 유지, 패턴 매핑의 알 수 없는 키를 막는 검증기 규칙
 - 서드파티 라이브러리 디렉터리(exclude_dirs) 의 일치는 집계하지 않음
 - jadx kotlin 표준 라이브러리는 exclude_prefixes(kotlin, kotlinx, sources/kotlin, sources/kotlinx) 로 제외하고 Gradle 소스 루트(app/src/main/kotlin) 는 검사
 - ios.binary_strings scope main (NETWORK-06, AUTH-06, AUTH-07, CRYPTO-13): 프레임워크 바이너리에만 있는 심볼은 앱 사용으로 세지 않음
@@ -13,8 +15,8 @@
   refs URL(UI-15), MASTG 소속 MASWE 교집합(CLB-01), --part 모드와 병합 파일 검증
 - RESILIENCE-15(REQ-03): hybrid 전환과 userdebug/eng·에뮬레이터 jdwp 노출 판정 절차
 - 후킹·트래픽 바인딩(P12, DESIGN §7): validate_checklist.py 의 hook.*·flow.* 규칙(스크립트 참조 해석·우회 스크립트 금지·태그 어휘·
-  주기와 timeout·session 형식·params 값 형식·요약 문구 표현 규칙·중복 이름·flow.pinning 항목 제한), 병합 체크리스트 수치(스펙 278,
-  주기 89, hook.* 48, flow.* 17), 모든 스크립트 참조의 내장 해석, howto 자동화 문단, export_checklist.py 의 scripts·(증적) 표기
+  주기와 timeout·session 형식·params 값 형식·요약 문구 표현 규칙·중복 이름·flow.pinning 항목 제한), 병합 체크리스트 수치(스펙 282,
+  주기 92, hook.* 48, flow.* 17), 모든 스크립트 참조의 내장 해석, howto 자동화 문단, export_checklist.py 의 scripts·(증적) 표기
 - 문장 표현 규칙(CKD-07): 항목 title·description·howto 와 모든 스펙 요약 문구·패턴 설명의 금지 기호(전각 포함)·서술형 종결(해요체 포함)·금지 단어
 - hook.observe 판정 의미(CKD-01..04): 병합 스펙을 실제 플러그인과 FakeHooksService 로 평가해 모든 pass 태그의 도달성, 스크립트 기본 태그의
   review/fail 목록 배제, STORAGE-05·AUTH-04/05/06·PLATFORM-10/12 의 판정·요약, 스펙 args 가 hooks.params 를 가리지 않음을 확인
@@ -109,8 +111,17 @@ def _ctx(target: Target, it: dict) -> CheckContext:
     return CheckContext(target=target, item=CheckItem(id=it["id"], group=it["group"], title=it["title"]), state={})
 
 
+IOS_FILES = (".swift", ".m", ".plist")
+
+
+def split_platforms(files: dict[str, str]) -> list[dict[str, str]]:
+    """코퍼스를 Android 파일과 iOS 파일로 나눈다. 구현 흔적 행은 점검 대상 플랫폼의 파일만 근거로 세기 때문이다."""
+    ios = {rel: text for rel, text in files.items() if rel.endswith(IOS_FILES)}
+    return [part for part in ({rel: text for rel, text in files.items() if rel not in ios}, ios) if part]
+
+
 def grep(tmp_path: Path, name: str, iid: str, files: dict[str, str]):
-    """조각 항목의 source.grep params 로 임시 소스 트리를 점검한다."""
+    """조각 항목의 source.grep params 로 임시 소스 트리를 점검한다. iOS 파일만 있으면 iOS 대상이다. 매니페스트는 트리 밖에 둔다."""
     clear_file_cache()
     root = tmp_path / f"src_{iid}_{next(_SEQ)}"
     for rel, content in files.items():
@@ -120,12 +131,16 @@ def grep(tmp_path: Path, name: str, iid: str, files: dict[str, str]):
     it = item(name, iid)
     params = check_params(it, "source.grep")
     assert params is not None, f"{iid} 에 source.grep 없음"
-    target = Target(platform="android", package="com.acme.app", source_dir=str(root))
+    params = {key: value for key, value in params.items() if key != "fail_as_review"}      # 센 일치를 확인필요로 적기 전의 판정
+    manifest = tmp_path / "AndroidManifest.xml"
+    manifest.write_text('<manifest package="com.acme.app"><application/></manifest>', encoding="utf-8")
+    ios = all(rel.endswith(IOS_FILES) for rel in files)
+    target = Target(platform="ios" if ios else "android", package="com.acme.app", source_dir=str(root), manifest=None if ios else str(manifest))
     return REGISTRY["source.grep"].fn(_ctx(target, it), params)
 
 
 def binstr(tmp_path: Path, name: str, iid: str, strings: list[str], symbols=("_main", "_objc_msgSend"),
-           frameworks: dict[str, list[str]] | None = None):
+           frameworks: dict[str, list[str]] | None = None, dylibs: tuple[str, ...] = mk.DEFAULT_DYLIBS):
     """조각 항목의 ios.binary_strings params 로 합성 Mach-O 번들을 점검한다.
 
     frameworks 는 {프레임워크 이름: 문자열 목록} 으로, Frameworks/<이름>.framework/<이름> dylib 를 함께 만든다
@@ -135,7 +150,7 @@ def binstr(tmp_path: Path, name: str, iid: str, strings: list[str], symbols=("_m
     (app / "Info.plist").write_bytes(plistlib.dumps({
         "CFBundleIdentifier": "com.acme.app", "CFBundleExecutable": "Acme", "CFBundleShortVersionString": "1.0",
         "CFBundleVersion": "1", "MinimumOSVersion": "15.0"}))
-    (app / "Acme").write_bytes(mk.build_macho(["Hello", *strings], list(symbols), pie=True, canary=True, arc=True))
+    (app / "Acme").write_bytes(mk.build_macho(["Hello", *strings], list(symbols), pie=True, canary=True, arc=True, dylibs=dylibs))
     for fw_name, fw_strings in (frameworks or {}).items():
         fw_dir = app / "Frameworks" / f"{fw_name}.framework"
         fw_dir.mkdir(parents=True)
@@ -170,8 +185,8 @@ POSITIVE: list[tuple[str, str, str, str]] = [
     # STORAGE-06 하드코딩 시크릿
     ("01_storage.yaml", "STORAGE-06", "Aws.java", 'static final String ACCESS_KEY = "AKIAIOSFODNN7EXAMPLE";\n'),
     ("01_storage.yaml", "STORAGE-06", "res/values/strings.xml",
-     '<string name="google_api_key">AIzaSyA1234567890abcdefghijklmnopqrstuv</string>\n'),
-    ("01_storage.yaml", "STORAGE-06", "keys.txt", "-----BEGIN RSA PRIVATE KEY-----\n"),
+     '<string name="maps_server_api_key">AIzaSyA1234567890abcdefghijklmnopqrstuv</string>\n'),      # 앱용 키는 확인필요: test_verdict_fixes_secrets
+    ("01_storage.yaml", "STORAGE-06", "keys.txt", "-----BEGIN RSA PRIVATE KEY-----\nMIIEfixtureFixture0123456789\n"),
     ("01_storage.yaml", "STORAGE-06", "Pay.kt", 'val stripe = "sk_live_abcdefghijklmnopqrstuvwxyz"\n'),
     ("01_storage.yaml", "STORAGE-06", "Cfg.java", 'String apiKey = "ZmFrZS1hcGkta2V5LXZhbHVl";\n'),
     ("01_storage.yaml", "STORAGE-06", "local.properties", "api_key=4f3c2e1d9a8b7c6d5e4f\n"),
@@ -195,7 +210,7 @@ POSITIVE: list[tuple[str, str, str, str]] = [
     ("02_crypto.yaml", "CRYPTO-01", "C.kt", 'val c = Cipher.getInstance("AES")\n'),
     ("02_crypto.yaml", "CRYPTO-01", "D.m", "CCCrypt(kCCEncrypt, kCCAlgorithmDES, kCCOptionPKCS7Padding, key, 8, iv, in, inLen, out, outLen, &moved);\n"),
     ("02_crypto.yaml", "CRYPTO-01", "E.swift", "let opts = CCOptions(kCCOptionECBMode)\n"),
-    ("02_crypto.yaml", "CRYPTO-01", "F.smali", 'const-string v0, "DES/ECB/PKCS5Padding"\n'),
+    ("02_crypto.yaml", "CRYPTO-01", "F.smali", 'const-string v0, "DES/ECB/PKCS5Padding"\n\n    invoke-static {v0}, Ljavax/crypto/Cipher;->getInstance(Ljava/lang/String;)Ljavax/crypto/Cipher;\n'),
     ("02_crypto.yaml", "CRYPTO-01", "G.java", 'Cipher c = Cipher.getInstance("RSA/ECB/NoPadding");\n'),
     ("02_crypto.yaml", "CRYPTO-01", "H.c", "RC4_set_key(&key, 16, k);\n"),
     ("02_crypto.yaml", "CRYPTO-01", "I.swift", "let aes = try AES(key: key, blockMode: ECB())\n"),
@@ -207,7 +222,8 @@ POSITIVE: list[tuple[str, str, str, str]] = [
     ("02_crypto.yaml", "CRYPTO-02", "E.swift", "let iv: [UInt8] = [0x00, 0x01, 0x02, 0x03]\n"),
     ("02_crypto.yaml", "CRYPTO-02", "F.swift", 'let aes = try AES(key: "0123456789abcdef", iv: "abcdefghijklmnop")\n'),
     ("02_crypto.yaml", "CRYPTO-02", "G.c", "unsigned char key[16] = { 0x01, 0x02, 0x03 };\n"),
-    ("02_crypto.yaml", "CRYPTO-02", "H.smali", 'const-string v0, "0123456789abcdef0123456789abcdef"\n'),
+    ("02_crypto.yaml", "CRYPTO-02", "H.smali", 'const-string v0, "0123456789abcdef0123456789abcdef"\ninvoke-virtual {v0}, Ljava/lang/String;->getBytes()[B\nmove-result-object v1\n'
+                                             "invoke-direct {v2, v1, v3}, Ljavax/crypto/spec/SecretKeySpec;-><init>([BLjava/lang/String;)V\n"),
     ("02_crypto.yaml", "CRYPTO-02", "I.m", 'CCCrypt(kCCEncrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding, "mysecretkey12345", 16, NULL, in, n, out, m, &moved);\n'),
     # CRYPTO-06 취약 서명 알고리즘 (review)
     ("02_crypto.yaml", "CRYPTO-06", "A.java", 'Signature s = Signature.getInstance("SHA1withRSA");\n'),
@@ -247,7 +263,7 @@ POSITIVE: list[tuple[str, str, str, str]] = [
     ("03_auth.yaml", "AUTH-09", "G.swift", "let signature = try key.signature(for: digest)\n"),
     # NETWORK-03 TLS 1.2 미만 허용
     ("04_network.yaml", "NETWORK-03", "A.java", 'sslSocket.setEnabledProtocols(new String[]{"TLSv1"});\n'),
-    ("04_network.yaml", "NETWORK-03", "B.java", 'SSLContext ctx = SSLContext.getInstance("TLSv1");\n'),
+    ("04_network.yaml", "NETWORK-03", "B.m", "SSLSetProtocolVersionMin(sslContext, kTLSProtocol1);\n"),
     ("04_network.yaml", "NETWORK-03", "C.kt", ".connectionSpecs(listOf(ConnectionSpec.COMPATIBLE_TLS))\n"),
     ("04_network.yaml", "NETWORK-03", "D.kt", ".tlsVersions(TlsVersion.TLS_1_0)\n"),
     ("04_network.yaml", "NETWORK-03", "E.swift", "config.tlsMinimumSupportedProtocolVersion = .TLSv10\n"),
@@ -412,12 +428,21 @@ def test_positive_line_matches(tmp_path, name, iid, filename, content):
     assert "→" in r.summary
 
 
+# 취약 패턴과는 맞지 않지만 값의 출처가 드러나지 않는 호출(변수 로그, 변수 키·IV)이 든 코퍼스: 일치 0건이어도 양호가 아니라 확인필요
+UNSEEN_VALUE_CORPUS = {"STORAGE-07", "CRYPTO-02"}
+# 앱의 C·C++ 소스에 관련 함수가 든 코퍼스: 자바·코틀린 표기의 패턴으로는 그 함수의 인자를 판단하지 못하므로 확인필요
+NATIVE_CALL_CORPUS = {"CRYPTO-06"}
+
+
 @pytest.mark.parametrize("name, iid", sorted(NEGATIVE), ids=[i for _, i in sorted(NEGATIVE)])
 def test_negative_corpus_has_no_hits(tmp_path, name, iid):
     params = check_params(item(name, iid), "source.grep")
     _, absent = expected_statuses(params)
-    r = grep(tmp_path, name, iid, NEGATIVE[(name, iid)])
-    assert r.status == absent, (iid, r.status, r.summary, r.evidence)
+    # smali 는 같은 클래스의 자바 파일 옆에 둔다: smali 로만 있는 앱 클래스가 있으면 자바 표기의 패턴은 부재를 증명하지 못한다
+    corpus = {"com/acme/app/Main.smali" if rel.endswith(".smali") else rel: text for rel, text in NEGATIVE[(name, iid)].items()}
+    r = grep(tmp_path, name, iid, {**corpus, "com/acme/app/Main.java": CLEAN_CLASS})
+    assert r.status == ("review" if iid in UNSEEN_VALUE_CORPUS | NATIVE_CALL_CORPUS else absent), (iid, r.status, r.summary, r.evidence)
+    assert bool(r.data.get("usage_hits")) is (iid in UNSEEN_VALUE_CORPUS), (iid, r.data)
     assert total_hits(r) == 0, (iid, r.data.get("counts"), r.evidence)
     assert "→" in r.summary
 
@@ -426,15 +451,21 @@ def test_positive_lines_together_count_each_once(tmp_path):
     """같은 항목의 양성 줄을 한 트리에 모으면 줄마다 한 번씩 집계된다 (패턴 간 중복 집계 없음)."""
     for name, iid in ITEMS_UNDER_TEST:
         files = {f: c for n, i, f, c in POSITIVE if (n, i) == (name, iid)}
-        r = grep(tmp_path, name, iid, files)
-        assert total_hits(r) == len(files), (iid, r.data.get("counts"))
+        results = [grep(tmp_path, name, iid, part) for part in split_platforms(files)]
+        assert sum(map(total_hits, results)) == len(files), (iid, [r.data.get("counts") for r in results])
+
+
+CLEAN_CLASS = "package com.acme.app;\npublic class Main { int add(int a, int b) { return a + b; } }\n"
 
 
 def test_exclude_dirs_skip_third_party_library_trees(tmp_path):
     """exclude_dirs 에 있는 라이브러리 디렉터리의 일치는 집계하지 않고, 앱 코드의 같은 줄은 집계한다."""
     line = 'prefs.edit().putString("password", pw).apply();\n'
-    lib = grep(tmp_path, "01_storage.yaml", "STORAGE-01", {"okhttp3/internal/Cache.java": line, "androidx/core/Prefs.java": line})
-    assert lib.status == "pass" and total_hits(lib) == 0
+    libs = {"okhttp3/internal/Cache.java": line, "androidx/core/Prefs.java": line}
+    only = grep(tmp_path, "01_storage.yaml", "STORAGE-01", libs)
+    assert only.status == "review" and total_hits(only) == 0          # 라이브러리만 있는 트리: 앱 코드 미확보
+    lib = grep(tmp_path, "01_storage.yaml", "STORAGE-01", libs | {"com/acme/app/Main.java": CLEAN_CLASS})
+    assert lib.status == "pass" and total_hits(lib) == 0 and lib.data["scanned"] == 1
     app = grep(tmp_path, "01_storage.yaml", "STORAGE-01", {"com/acme/app/Cache.java": line})
     assert app.status == "fail" and total_hits(app) == 1
 
@@ -532,7 +563,7 @@ def test_evidence_only_items_review_on_hit_and_on_absence(tmp_path, name, iid):
     hit = grep(tmp_path, name, iid, REVIEW_BOTH_WAYS[(name, iid)])
     assert hit.status == "review" and total_hits(hit) >= 1, (hit.summary, hit.evidence)
     assert hit.summary.startswith(params["fail_summary"]) and hit.summary.count("→") == 1
-    absent = grep(tmp_path, name, iid, {"Main.kt": "class Main\n"})
+    absent = grep(tmp_path, name, iid, {"com/acme/app/Main.java": CLEAN_CLASS})
     assert absent.status == "review" and total_hits(absent) == 0
     assert absent.summary == params["absent_summary"] and absent.evidence[0].startswith("점검 파일")
 
@@ -609,10 +640,12 @@ def test_library_exclusions_use_prefixes_for_jadx_kotlin_stdlib():
 def test_jadx_kotlin_stdlib_is_excluded_but_gradle_kotlin_root_is_scanned(tmp_path):
     """source_dir 가 jadx sources/ 이든 그 상위(jadx/)든 kotlin 표준 라이브러리는 제외되고, app/src/main/kotlin 과 앱 패키지는 검사된다."""
     line = 'Cipher c = Cipher.getInstance("DES/CBC/PKCS5Padding");\n'
-    stdlib = grep(tmp_path, "02_crypto.yaml", "CRYPTO-01", {
-        "kotlin/io/ConsoleKt.java": line, "kotlinx/coroutines/Dispatchers.java": line,
-        "sources/kotlin/collections/CollectionsKt.java": line, "sources/kotlinx/serialization/Json.java": line})
-    assert stdlib.status == "pass" and total_hits(stdlib) == 0 and stdlib.data["scanned"] == 0, stdlib.evidence
+    libs = {"kotlin/io/ConsoleKt.java": line, "kotlinx/coroutines/Dispatchers.java": line,
+            "sources/kotlin/collections/CollectionsKt.java": line, "sources/kotlinx/serialization/Json.java": line}
+    only = grep(tmp_path, "02_crypto.yaml", "CRYPTO-01", libs)
+    assert only.status == "review" and total_hits(only) == 0 and only.data["scanned"] == 0, only.evidence    # 앱 코드 미확보
+    stdlib = grep(tmp_path, "02_crypto.yaml", "CRYPTO-01", libs | {"sources/com/acme/app/Main.java": CLEAN_CLASS})
+    assert stdlib.status == "pass" and total_hits(stdlib) == 0 and stdlib.data["scanned"] == 1, stdlib.evidence
     app = grep(tmp_path, "02_crypto.yaml", "CRYPTO-01", {
         "app/src/main/kotlin/com/acme/Crypto.kt": line,      # Gradle 소스 루트 (디렉터리 이름 kotlin)
         "sources/com/acme/app/Legacy.java": line,             # jadx 앱 패키지
@@ -624,7 +657,7 @@ def test_jadx_kotlin_stdlib_is_excluded_but_gradle_kotlin_root_is_scanned(tmp_pa
 # --- validate_checklist.py 규칙 -----------------------------------------------------
 
 def _grep_check(**params) -> dict:
-    base = {"mode": "match_is_fail", "fail_summary": "취약 패턴 발견 → 영향", "pass_summary": "취약 패턴 없음 → 수동 확인",
+    base = {"mode": "match_is_fail", "support_only": True, "fail_summary": "취약 패턴 발견 → 영향", "pass_summary": "취약 패턴 없음 → 수동 확인",
             "patterns": [{"regex": "MODE_WORLD_READABLE", "desc": "world-readable"}]}
     base.update(params)
     return {"name": "source.grep", "params": base}
@@ -675,7 +708,7 @@ def test_validator_match_is_pass_absent_status_must_be_review_or_fail():
 
 
 def _bin_check(**params) -> dict:
-    base = {"mode": "match_is_review", "fail_summary": "심볼 참조 → 확인", "pass_summary": "심볼 없음 → 추정",
+    base = {"mode": "match_is_review", "support_only": True, "fail_summary": "심볼 참조 → 확인", "pass_summary": "심볼 없음 → 추정",
             "patterns": [{"regex": "CCCrypt", "desc": "CommonCrypto"}]}
     base.update(params)
     return {"name": "ios.binary_strings", "params": base}
@@ -798,7 +831,7 @@ def test_auth09_binary_summaries_carry_single_arrow_with_count(tmp_path):
     params = check_params(item("03_auth.yaml", "AUTH-09"), "ios.binary_strings")
     assert params["mode"] == "match_is_review" and "→" in params["fail_summary"]
     r = binstr(tmp_path, "03_auth.yaml", "AUTH-09", ["SecKeyCreateSignature"])
-    assert r.status == "review" and r.summary.count("→") == 1 and "(1건: 서명 생성·Secure Enclave API 참조: 1)" in r.summary
+    assert r.status == "review" and r.summary.count("→") == 1 and "(1건: 서명 생성 API 참조: 1)" in r.summary
 
 
 # --- RESILIENCE-15 (REQ-03) -----------------------------------------------------------
@@ -823,24 +856,24 @@ DEFAULT_TIMEOUT = getattr(gmodels, "DEFAULT_CHECK_TIMEOUT", 120)
 
 @pytest.mark.parametrize("timeout", [5, 120, 3600])
 def test_validator_accepts_timeout_within_range(timeout):
-    assert errors_for(checks=[_grep_check(), {"name": "adb.sqlite_scan", "interval": 120, "timeout": timeout}]) == []
+    assert errors_for(checks=[_grep_check(), {"name": "adb.sqlite_scan", "interval": 120, "timeout": timeout, "params": {"support_only": True}}]) == []
 
 
 @pytest.mark.parametrize("timeout", [4, 0, -1, 3601, "120", True, 12.5])
 def test_validator_rejects_timeout_out_of_range_or_wrong_type(timeout):
-    errs = errors_for(checks=[{"name": "adb.sqlite_scan", "timeout": timeout}])
+    errs = errors_for(checks=[{"name": "adb.sqlite_scan", "timeout": timeout, "params": {"support_only": True}}])
     assert len(errs) == 1 and "timeout 은 5 이상 3600 이하의 정수(초)" in errs[0], errs
 
 
 def test_validator_rejects_unknown_check_mapping_keys():
-    errs = errors_for(checks=[{"name": "adb.sqlite_scan", "timeut": 60}])
+    errs = errors_for(checks=[{"name": "adb.sqlite_scan", "timeut": 60, "params": {"support_only": True}}])
     assert len(errs) == 1 and "알 수 없는 키 timeut" in errs[0] and "timeout" in errs[0], errs
-    assert errors_for(checks=[{"check": "adb.sqlite_scan", "interval": 60, "timeout": 300, "params": {}}]) == []
+    assert errors_for(checks=[{"check": "adb.sqlite_scan", "interval": 60, "timeout": 300, "params": {"support_only": True}}]) == []
 
 
 def test_validator_keeps_interval_rule_alongside_timeout():
-    assert errors_for(checks=[{"name": "adb.sqlite_scan", "interval": 4}]) == ["STORAGE-01: interval 은 5 이상의 정수: 4"]
-    errs = errors_for(checks=[{"name": "adb.sqlite_scan", "interval": True, "timeout": 4}])
+    assert errors_for(checks=[{"name": "adb.sqlite_scan", "interval": 4, "params": {"support_only": True}}]) == ["STORAGE-01: interval 은 5 이상의 정수: 4"]
+    errs = errors_for(checks=[{"name": "adb.sqlite_scan", "interval": True, "timeout": 4, "params": {"support_only": True}}])
     assert len(errs) == 2 and "interval 은 5 이상의 정수" in errs[0] and "timeout 은 5 이상" in errs[1], errs
 
 
@@ -855,18 +888,18 @@ def test_validator_roster_and_registry_include_webview_debug_without_params():
 @pytest.mark.parametrize("plugin, key", [("adb.sqlite_scan", "include_wal"), ("adb.flag_secure", "strict_windows")])
 def test_validator_boolean_params_accept_only_yaml_booleans(plugin, key):
     for ok in (True, False):
-        assert errors_for(checks=[{"name": plugin, "params": {key: ok}}]) == []
+        assert errors_for(checks=[{"name": plugin, "params": {key: ok, "support_only": True}}]) == []
     for bad in ("yes", "true", 1, None):
-        errs = errors_for(checks=[{"name": plugin, "params": {key: bad}}])
+        errs = errors_for(checks=[{"name": plugin, "params": {key: bad, "support_only": True}}])
         assert len(errs) == 1 and f"{key} 는 true 또는 false" in errs[0], (bad, errs)
 
 
 def test_validator_sqlite_scan_and_flag_secure_param_keys():
     assert errors_for(checks=[{"name": "adb.sqlite_scan", "interval": 120, "timeout": 300,
-                               "params": {"include_wal": True, "max_bytes": 1024, "patterns": []}}]) == []
+                               "params": {"include_wal": True, "support_only": True, "max_bytes": 1024, "patterns": []}}]) == []
     errs = errors_for(checks=[{"name": "adb.flag_secure", "params": {"strict": True}}])
     assert len(errs) == 1 and "알 수 없는 params 키 strict" in errs[0], errs
-    errs = errors_for(checks=[{"name": "adb.sqlite_scan", "params": {"include_wal": True, "wal": False}}])
+    errs = errors_for(checks=[{"name": "adb.sqlite_scan", "params": {"include_wal": True, "support_only": True, "wal": False}}])
     assert len(errs) == 1 and "알 수 없는 params 키 wal" in errs[0], errs
 
 
@@ -915,7 +948,7 @@ def test_loader_timeout_rule_matches_models_default_and_minimum():
 def test_storage01_sqlite_scan_declares_wal_scan_and_timeout():
     it = item("01_storage.yaml", "STORAGE-01")
     spec = next(c for c in it["checks"] if isinstance(c, dict) and c["name"] == "adb.sqlite_scan")
-    assert spec["params"] == {"include_wal": True} and spec["interval"] == 120 and spec["timeout"] == 300
+    assert spec["params"] == {"include_wal": True, "support_only": True} and spec["interval"] == 120 and spec["timeout"] == 300
     assert "WAL" in it["howto"]
 
 
@@ -971,14 +1004,14 @@ from xraygun.hooks import scripts as hook_scripts  # noqa: E402
 ex = _load_module(ROOT / "scripts" / "export_checklist.py", "export_checklist_under_test")
 HOOK_SOURCE = (ROOT / "xraygun" / "checks" / "hook.py").read_text(encoding="utf-8")
 FLOW_SOURCE = (ROOT / "xraygun" / "checks" / "flow.py").read_text(encoding="utf-8")
-# DESIGN §7.2 의 우회 스크립트 이름 → D1 에 따라 YAML suspend_on 은 같은 이름을 덮는 글롭으로 기재
+# DESIGN §7.2 의 우회 스크립트 이름 → YAML suspend_on 은 같은 이름을 덮는 글롭으로 기재
 DESIGN_SUSPEND_NAMES = {"AUTH-04": ["bypass_biometric_ios"], "RESILIENCE-01": ["bypass_root_detection_android"],
                         "RESILIENCE-02": ["bypass_jailbreak_detection_ios"],
                         "RESILIENCE-18": ["bypass_debugger_detection_android", "bypass_debugger_detection_ios"]}
 POLITE_RX = re.compile(r"[가-힣](합니다|습니다|입니다|됩니다|세요|십시오|해요|예요)")
 # DESIGN §7.1 증적 전용 목록 + NETWORK-01 의 flow.cleartext(§7.2, 판정은 NETWORK-03) + AUTH-02 의 hook.observe(P13 결정 E1, 판정은 flow.session)
 EVIDENCE_ONLY_ITEMS = {"STORAGE-04", "CRYPTO-04", "CRYPTO-12", "NETWORK-01", "NETWORK-02", "NETWORK-03", "NETWORK-06", "PLATFORM-13",
-                       "PLATFORM-14", "PLATFORM-15", "CODE-09", "RESILIENCE-14", "PRIVACY-01", "PRIVACY-04", "AUTH-02"}
+                       "PLATFORM-14", "PLATFORM-15", "CODE-09", "RESILIENCE-14", "PRIVACY-01", "PRIVACY-04", "PRIVACY-09", "AUTH-02"}
 
 
 def _hook(**params) -> dict:
@@ -1047,7 +1080,7 @@ def test_validator_tables_cover_the_registered_hook_and_flow_plugins():
     assert vc.HOOK_PLUGINS == ("hook.observe", "hook.probe")
     assert vc.FLOW_PLUGINS == ("flow.cleartext", "flow.tls", "flow.pinning", "flow.sensitive", "flow.session", "flow.hosts", "flow.update")
     assert set(vc.HOOK_PLUGINS) | set(vc.FLOW_PLUGINS) <= vc.ROSTER and set(vc.HOOK_PLUGINS) | set(vc.FLOW_PLUGINS) <= set(REGISTRY)
-    assert vc.ROSTER == package_plugins() and len(package_plugins()) == 50
+    assert vc.ROSTER == package_plugins() and len(package_plugins()) == 54
     for name in vc.FLOW_PLUGINS:
         assert vc.FLOW_COMMON <= vc.PLUGIN_PARAM_KEYS[name], name
         assert vc.PATTERN_PARAMS[(name, "session")] is flow_model.SESSION_PARAM_RX
@@ -1156,6 +1189,7 @@ def test_validator_tag_vocabulary_matches_the_builtin_script_contract():
         for name, tags in vocab.items():
             expected.setdefault(name, set()).update(tags)
     expected.pop("custom_demo", None)
+    expected["logging_android"].add("verbose-platform")      # 시험 자료를 만든 뒤에 추가된 태그 (플랫폼·시스템 WebView 가 남긴 상세 로그)
     assert set(vc.SCRIPT_TAGS) == hook_scripts.builtin_names() == set(expected)
     assert {name: set(tags) for name, tags in vc.SCRIPT_TAGS.items()} == expected
     assert vc.COMMON_SCRIPT_TAGS == COMMON_TAGS
@@ -1307,25 +1341,30 @@ def test_validator_warns_when_a_builtin_script_does_not_route_to_the_item():
 
 
 def test_merged_checklist_spec_counts_after_hook_and_flow_bindings(capsys):
-    """병합 체크리스트 수치 (README/SPEC 수치의 근거): 항목 98, 스펙 278(주기 89), hook.* 48, flow.* 17, 플러그인 50, 내장 스크립트 59.
+    """병합 체크리스트 수치 (README/SPEC 수치의 근거): 항목 98, 스펙 282(주기 92), hook.* 48, flow.* 17, 플러그인 54, 내장 스크립트 59.
     P13 결정 E1 로 AUTH-02 에 증적 전용 hook.observe 가 더해져 276/88/47 → 277/89/48, CRYPTO-03 이 양 플랫폼이 되어 Android+iOS 공통 70 → 71,
-    리뷰 수정 F-1 로 CRYPTO-03 에 iOS 주 실행파일 SecKey 연산 심볼 점검(ios.binary_strings)이 더해져 277 → 278(1회성 188 → 189)."""
+    리뷰 수정 F-1 로 CRYPTO-03 에 iOS 주 실행파일 SecKey 연산 심볼 점검(ios.binary_strings)이 더해져 277 → 278(1회성 188 → 189),
+    로그아웃 뒤 남은 DB 를 보도록 AUTH-08 에 adb.sqlite_scan 이 더해져 278/89 → 279/90(기기 24 → 25),
+    CODE-01 에 manifest.min_sdk, CODE-06 에 apk.native_libs, RESILIENCE-07 에 apk.signing_cert 가 더해져 279 → 282(1회성 189 → 192),
+    iOS 저장소 점검 ios.storage_scan 이 STORAGE-01·02·05 와 AUTH-08 에 더해져 282/90 → 286/94(기기 25 → 29),
+    흔적이 없다는 것만 말하는 행(NETWORK-03·05 의 adb.proxy_settings, CODE-02·03 의 source.grep, RESILIENCE-17 의 ios.bundle_inventory)을 빼고 STORAGE-03 에
+    ios.bundle_inventory 를 더해 282/92(기기 27)."""
     items = merged_items()
     assert len(items) == 98
-    assert vc.spec_counts(items) == {"specs": 278, "periodic": 89, "hook": 48, "flow": 17}
+    assert vc.spec_counts(items) == {"specs": 282, "periodic": 92, "hook": 48, "flow": 17}
     names = Counter(str(c if isinstance(c, str) else c["name"]) for it in items for c in it.get("checks") or [])
     assert names["hook.observe"] == 47 and names["hook.probe"] == 1
-    assert names["source.grep"] == 94 and names["ios.binary_strings"] == 63
+    assert names["source.grep"] == 92 and names["ios.binary_strings"] == 63
     platforms = Counter("+".join(sorted(item_platforms(it))) for it in items)
     assert platforms == {"android+ios": 71, "android": 14, "ios": 13}
     periodic = [(it["id"], str(c["name"])) for it in items for c in it.get("checks") or [] if isinstance(c, dict) and c.get("interval")]
-    assert len({iid for iid, _ in periodic}) == 59 and sum(1 for _, n in periodic if n.startswith(("adb.", "ios."))) == 24
+    assert len({iid for iid, _ in periodic}) == 59 and sum(1 for _, n in periodic if n.startswith(("adb.", "ios."))) == 27
     assert len({iid for iid, n in periodic if n.startswith("hook.")}) == 48 and len({iid for iid, n in periodic if n.startswith("flow.")}) == 16
     assert {n: names[n] for n in vc.FLOW_PLUGINS} == {"flow.cleartext": 3, "flow.tls": 1, "flow.pinning": 3, "flow.sensitive": 3,
                                                        "flow.session": 2, "flow.hosts": 4, "flow.update": 1}
     registered = package_plugins()
-    assert len(registered) == 50 and registered - set(names) == {"adb.device_info", "ios.device_info"}   # 환경 수집 전용 2종 제외
-    assert len(set(names)) == 48 and set(names) <= registered
+    assert len(registered) == 54 and registered - set(names) == {"adb.device_info", "adb.proxy_settings", "ios.device_info"}   # 환경을 적어 두는 3종 제외
+    assert len(set(names)) == 51 and set(names) <= registered
     assert len(vc.builtin_scripts()) == 59 == len(hook_scripts.builtin_names())
     bound = {it["id"] for it, _c in merged_specs("hook.") + merged_specs("flow.")}
     assert len(bound) == 56 and all(it["method"] == "hybrid" for it in items if it["id"] in bound)
@@ -1333,7 +1372,7 @@ def test_merged_checklist_spec_counts_after_hook_and_flow_bindings(capsys):
     out = capsys.readouterr().out
     warned = [line.removeprefix("[warn] ") for line in out.splitlines() if line.startswith("[warn]")]
     assert warned == [] and "검증 통과" in out, out          # 모든 스펙 스크립트가 머리말 items 로 항목을 지목 (E1 iOS 라우팅 포함, 경고 0건)
-    assert "점검 스펙 278개 (주기 지정 89개, hook.* 48개, flow.* 17개), 내장 후킹 스크립트 59개" in out
+    assert "점검 스펙 282개 (주기 지정 92개, hook.* 48개, flow.* 17개), 내장 후킹 스크립트 59개" in out
 
 
 def test_merged_hook_and_flow_specs_keep_the_periodic_contract():
@@ -1363,11 +1402,12 @@ def test_every_hook_script_reference_in_the_merged_checklist_resolves_to_a_built
             assert not ref.startswith(("bypass_", "builtin:bypass_")), (it["id"], ref)
             assert set(vc.builtin_scripts()[ref].platforms) <= set(item_platforms(it)), (it["id"], ref)
             referenced.add(ref)
-    assert referenced == hook_scripts.builtin_names()                                  # 내장 스크립트 59개 전부 연결
+    observed = {m.name for m in hook_scripts.builtin_catalog() if m.mode != "technique"}    # 우회 스크립트는 수동 적용 (스펙이 참조하지 않음)
+    assert referenced == observed
     crypto12 = next(c for it, c in merged_specs("hook.observe") if it["id"] == "CRYPTO-12")
     assert crypto12["params"]["scripts"] == ["crypto_params_android", "biometric_android", "keychain_access_ios"]
     for platform in ("android", "ios"):
-        expected = sorted(n for n in hook_scripts.builtin_names() if n.endswith(f"_{platform}"))
+        expected = sorted(n for n in observed if n.endswith(f"_{platform}"))
         assert hook_scripts.auto_builtin_set(merged_items(), platform) == expected, platform
 
 
@@ -1424,7 +1464,7 @@ def test_export_labels_show_hook_scripts_and_evidence_only_specs():
     assert ex.check_labels(synthetic) == ["hook.observe (scripts=crypto_params_android, custom/x.js)",
                                           "hook.observe (scripts=logging_ios) (증적)", "flow.hosts", "flow.update"]
     summary = ex.spec_summary(merged_items())
-    assert (summary["specs"], summary["periodic"], summary["hook"], summary["flow"]) == (278, 89, 48, 17)
+    assert (summary["specs"], summary["periodic"], summary["hook"], summary["flow"]) == (282, 92, 48, 17)
     assert summary["scripts"] == hook_scripts.builtin_names()
     assert ("hook.observe (scripts=network_apis_android, network_apis_ios) (증적) (주기 30초) (상한 30초)"
             in ex.check_labels(by_id["AUTH-02"]))                                                  # E1: AUTH-02 증적 전용 행
@@ -1433,9 +1473,9 @@ def test_export_labels_show_hook_scripts_and_evidence_only_specs():
     assert ex.check_labels(by_id["CRYPTO-03"]) == ["source.grep", "ios.binary_strings",
                                                  "hook.observe (scripts=crypto_params_android, crypto_params_ios) (주기 30초) (상한 30초)"]
     text = (ROOT / "docs" / "CHECKLIST.md").read_text(encoding="utf-8")
-    assert "| 자동 점검 스펙 | 전체 278, 주기 지정 89, 후킹 hook.* 48, 트래픽 flow.* 17 |" in text
+    assert "| 자동 점검 스펙 | 전체 282, 주기 지정 92, 후킹 hook.* 48, 트래픽 flow.* 17 |" in text
     assert "| 플랫폼 | android+ios 71, android 전용 14, ios 전용 13 |" in text
-    assert "| 후킹 스크립트 | 59종 연결 |" in text and "사용 플러그인 48종" in text
+    assert "| 후킹 스크립트 | 59종 연결 |" in text and "사용 플러그인 51종" in text
     assert "hook.observe (scripts=storage_writes_android, storage_writes_ios, keychain_access_ios) (주기 20초) (상한 30초)" in text
     assert not POLITE_RX.search(text) and not re.search(r"[←↔⇒]", text)
 
@@ -1547,7 +1587,8 @@ def script_platform(name: str) -> str:
 def observe_item(iid: str, platform: str, *events, params: dict | None = None):
     """병합 체크리스트의 hook.observe params 를 실제 플러그인에 넣고 FakeHooksService 의 이벤트(부착 300초)로 평가한다."""
     p = dict(params if params is not None else hook_params(iid))
-    svc = FakeHooksService(scripts=[make_script(name=n) for n in p["scripts"]], events=list(events), platform=platform)
+    hooked = {"phase": "hooked", "hooked": 3, "failed": 0}    # 훅 적용 결과를 알리지 않은 스크립트의 미관측은 확인필요
+    svc = FakeHooksService(scripts=[make_script(name=n, progress=hooked) for n in p["scripts"]], events=list(events), platform=platform)
     ctx = CheckContext(target=Target(platform=platform, package="com.example.app", device="demo"),
                        item=CheckItem(id=iid, group=iid.split("-")[0], title=iid), state={}, hooks=svc)
     return OBSERVE(ctx, p)
@@ -1619,7 +1660,8 @@ def test_storage05_reads_deletes_and_device_only_acl_objects_do_not_block_a_pass
     acl_ok = hev(s, "SecAccessControlCreateWithFlags", ["keychain-bound", "user-presence"],
                  args=["protection=WhenPasscodeSetThisDeviceOnly", "flags=BiometryCurrentSet"], ret="SecAccessControlRef")
     r = observe_item("STORAGE-05", "ios", add, read, delete, acl_ok)
-    assert r.status == "pass" and r.summary == "Keychain 기록 1건 전부 ThisDeviceOnly 접근성 클래스 → 백업·다른 기기 이전 차단", r.summary
+    assert r.status == "pass" and r.data["support_only"] is True, r.summary
+    assert r.summary == "관측된 Keychain 기록 1건 전부 ThisDeviceOnly 접근성 클래스 → 관측 범위에서 이전 경로 미확인, 세션 이전 항목은 수동 확인"
     assert r.data["counts"]["review"] == 0 and r.data["events"] == 4
     # 접근성 클래스를 지정하지 않은 SecItemAdd(기본 WhenUnlocked, 접근 제어 객체 없음) → 확인필요
     r = observe_item("STORAGE-05", "ios", add, read, keychain_write("default"))
@@ -1669,7 +1711,7 @@ def test_auth05_biometric_only_settings_pass_and_device_credential_needs_review(
     strong = hev(BIO_A, PROMPT, ["biometric", "cryptoobject"], items=["AUTH-04", "AUTH-05"], args=["authenticators=BIOMETRIC_STRONG (15)", "cryptoObject=true"])
     negative = hev(BIO_A, "androidx.biometric.BiometricPrompt$PromptInfo$Builder.setNegativeButtonText", ["biometric"], items=["AUTH-05"], args=["<masked:2>"])
     r = observe_item("AUTH-05", "android", strong, negative)
-    assert r.status == "pass" and "DEVICE_CREDENTIAL 미포함" in r.summary and "→ 패스코드 폴백 미허용" in r.summary, r.summary
+    assert r.status == "pass" and "DEVICE_CREDENTIAL 미포함" in r.summary and "→ 관측된 설정은 패스코드 폴백 미허용" in r.summary, r.summary
     credential = hev(BIO_A, "androidx.biometric.BiometricPrompt$PromptInfo$Builder.setAllowedAuthenticators", ["biometric", "device-credential"],
                      items=["AUTH-05"], args=["BIOMETRIC_STRONG|DEVICE_CREDENTIAL (32783)"])
     r = observe_item("AUTH-05", "android", strong, negative, credential)
@@ -1718,7 +1760,7 @@ def test_platform10_validated_handlers_pass_and_registration_events_are_not_coun
     unchecked = hev(w, "com.example.app.LooseClient.shouldOverrideUrlLoading", ["url-handler", "unvalidated"], items=["PLATFORM-10"],
                     args=["https://evil.example/", "inspected=false"], ret="false")
     r = observe_item("PLATFORM-10", "android", register, checked, unchecked)
-    assert r.status == "review" and r.data["counts"]["review"] == 1 and "1건(관측 3건)" in r.summary, r.summary
+    assert r.status == "review" and r.data["counts"]["review"] == 1 and "1건(LooseClient.shouldOverrideUrlLoading; " in r.summary, r.summary
     r = observe_item("PLATFORM-10", "android", register)
     assert r.status == "review" and r.summary.startswith("URL 로드 판정 근거") and "판정 제외 이벤트 1건" in r.summary, r.summary
     f = "webview_file_access_ios"
@@ -1758,7 +1800,7 @@ def test_platform12_private_notifications_pass_and_plain_ones_need_review():
 import json  # noqa: E402
 
 FIXTURE_HOOKS = ROOT / "xraygun" / "demo" / "hooks"
-R13_STRICT = make_hook_event(script="strictmode_android", api="android.os.StrictMode.setVmPolicy", args=["[StrictMode.VmPolicy; mask=1835008]"],
+R13_STRICT = make_hook_event(script="strictmode_android", api="android.os.StrictMode$VmPolicy$Builder.penaltyLog", args=[],
                              tags=["strictmode"], items=["RESILIENCE-13"], test="MASTG-TEST-0264")
 
 
@@ -1778,20 +1820,24 @@ def test_resilience13_android_verbose_logs_reach_the_row_through_logging_android
     """SEM-01: 데모 고정 파일의 logging_android verbose 이벤트 2건(빌드 문자열·내부 경로, items 없음)은 RESILIENCE-13 에서 review 로 집계되고
     민감 로그(items STORAGE-07)는 세지 않는다. 상세 로그가 없으면 종전처럼 부재 pass, StrictMode 호출이 있으면 fail, iOS 는 logging_ios 로 같은 경로."""
     params = hook_params("RESILIENCE-13")
-    assert params["scripts"] == ["strictmode_android", "logging_android", "logging_ios"] and params["review_tags"] == ["verbose"]
+    assert params["scripts"] == ["strictmode_android", "logging_android", "logging_ios"] and params["review_tags"] == ["strictmode-policy", "verbose"]
     events = fixture_events("android", "logging_android")
     verbose = [e for e in events if "verbose" in e.tags]
     assert len(events) == 6 and len(verbose) == 2 and all(e.items == [] for e in verbose)
     assert all(e.items == ["STORAGE-07"] for e in events if "verbose" not in e.tags)
     r = observe_item("RESILIENCE-13", "android", *events)
     assert r.status == "review", r.summary
-    assert r.summary.startswith("상세 로그 2건(내부 경로·엔드포인트·버전 문자열) → 운영 빌드 포함 여부 확인"), r.summary
+    assert r.summary.startswith("StrictMode 정책 설정·상세 로그 2건(log, verbose) → 운영 빌드 포함 여부 확인"), r.summary
     assert r.data["scripts"] == ["strictmode_android", "logging_android"] and r.data["events"] == 2
     assert r.data["tags"] == {"log": 2, "verbose": 2} and r.data["counts"]["review"] == 2 and r.data["counts"]["fail"] == 0
     assert any("build=1.4.2-debug" in line for line in r.evidence) and any("/data/user/0/com.example.demoapp/files" in line for line in r.evidence)
     quiet = [e for e in events if "verbose" not in e.tags]                       # 민감 로그만 있는 세션: 상세 로그 미관측 → 종전처럼 부재 pass
     assert observe_item("RESILIENCE-13", "android", *quiet).status == "pass"
     assert observe_item("RESILIENCE-13", "android", *events, R13_STRICT).status == "fail"
+    library = make_hook_event(script="strictmode_android", api="android.os.StrictMode.setThreadPolicy", args=["[p]"], tags=["strictmode-lib"],
+                              items=["RESILIENCE-13"], test="MASTG-TEST-0264")
+    only = observe_item("RESILIENCE-13", "android", library)                     # 라이브러리의 호출은 앱의 디버그 설정이라는 근거가 아니다
+    assert only.status == "pass" and "앱 코드의 StrictMode 호출" in only.summary, only.summary
     storage07 = observe_item("STORAGE-07", "android", *events)                   # 같은 이벤트가 STORAGE-07 에도 그대로 닿는다 (공유 관측)
     assert storage07.status == "fail" and storage07.data["events"] == 6 and storage07.data["tags"]["verbose"] == 2
     ios = observe_item("RESILIENCE-13", "ios", *fixture_events("ios", "logging_ios"))
@@ -1856,9 +1902,9 @@ def test_validator_warns_when_a_header_linked_script_emitting_a_spec_tag_is_miss
 # 병합 순서는 머리말 params < hooks.params < 스펙 args 이므로 머리말 기본값과 같은 args 는 운영자의 hooks.params 덮어쓰기만 무력화한다.
 
 def documented_hook_params() -> set[tuple[str, str]]:
-    """README·docs/HOOKS.md·docs/SPEC.md 의 YAML 예시가 hooks.params 로 덮어쓰는 (스크립트, 키)."""
+    """공개 문서의 YAML 예시가 hooks.params 로 덮어쓰는 (스크립트, 키)."""
     found: set[tuple[str, str]] = set()
-    for rel in ("README.md", "docs/HOOKS.md", "docs/SPEC.md"):
+    for rel in DOC_FILES:
         text = (ROOT / rel).read_text(encoding="utf-8")
         for block in re.findall(r"```ya?ml\n(.*?)```", text, re.S):
             data = yaml.safe_load(block)
@@ -1871,7 +1917,7 @@ def documented_hook_params() -> set[tuple[str, str]]:
 def test_shipped_hook_spec_args_never_restate_header_defaults_or_shadow_documented_hooks_params():
     catalogue = vc.builtin_scripts()
     documented = documented_hook_params()
-    assert ("text_fields_android", "sensitive_hints") in documented                  # README 4.5절 예시
+    assert ("text_fields_android", "sensitive_hints") in documented                  # 설정 파일 장의 예시
     for it, c in merged_specs("hook.observe"):
         params = c.get("params") or {}
         args = params.get("args") or {}
@@ -1883,9 +1929,10 @@ def test_shipped_hook_spec_args_never_restate_header_defaults_or_shadow_document
         assert script in catalogue and key in catalogue[script].params, (script, key)  # 문서 예시 키는 실제 머리말 파라미터
 
 
-# --- 문서 정합성: README·docs/SPEC.md·docs/HOOKS.md·docs/CHECKLIST.md (SEC-14, CKD-05, CKD-06, CKD-08, CKD-09) -----------------
+# --- 문서 정합성: README·docs/guide·docs/SPEC.md·docs/HOOKS.md·docs/CHECKLIST.md (SEC-14, CKD-05, CKD-06, CKD-08, CKD-09) -----------------
 
-DOC_FILES = ("README.md", "docs/SPEC.md", "docs/HOOKS.md", "docs/CHECKLIST.md")
+GUIDE = tuple(p.relative_to(ROOT).as_posix() for p in sorted((ROOT / "docs" / "guide").glob("*/*.md")))
+DOC_FILES = ("README.md", "README.en.md", *GUIDE, "docs/SPEC.md", "docs/HOOKS.md", "docs/CHECKLIST.md")
 
 
 def doc_text(rel: str) -> str:
@@ -1990,9 +2037,8 @@ def test_docs_never_reverse_forward_the_server_port_to_the_device():
     for rel in DOC_FILES:
         text = doc_text(rel)
         assert not re.search(r"adb reverse tcp:8765|reverse tcp:\{?port\}? tcp:8765", text), rel
-    readme = doc_text("README.md")
-    assert "xraygun 서버 포트(기본 8765)는 점검 대상 기기로 `adb reverse` 하지 않는다" in readme
-    assert "`adb reverse` 는 프록시 리스너 포트(`xraygun proxy set --usb`)에만 쓴다" in readme
+    guide = doc_text("docs/guide/ko/security.md")
+    assert "서버 포트(기본 8765)를 `adb reverse` 나 다른 터널로 점검 기기에 연결하지 않는다" in guide and "`adb reverse` 는 프록시 포트에만 쓴다" in guide
     assert "서버 포트를 점검 대상 기기로 `adb reverse` 하면" in doc_text("docs/SPEC.md")
 
 
@@ -2083,7 +2129,7 @@ def test_merged_absent_pass_summaries_are_provisional():
     assert vc.validate(_merged_data(), part=False) == []
     quiet = [e for e in fixture_events("android", "logging_android") if "verbose" not in e.tags]
     r = observe_item("RESILIENCE-13", "android", *quiet)
-    assert r.status == "pass" and r.summary.startswith("StrictMode API·상세 로그 미관측(세션 ") and r.summary.endswith("주요 기능 수행 후 재평가"), r.summary
+    assert r.status == "pass" and r.summary.startswith("앱 코드의 StrictMode 호출·상세 로그 미관측(세션 ") and r.summary.endswith("주요 기능 수행 후 재평가"), r.summary
     assert vc.absent_pass_problem(r.summary) is None and "이상 없음" not in r.summary
 
 
@@ -2128,17 +2174,18 @@ def test_validator_placeholders_match_the_plugin_template_values():
 
 
 def test_platform09_fail_summary_names_the_combination_rule_of_the_scripts():
-    """SEM-13 나머지: webview_settings_android 는 setAllowFileAccess(true) 단독을 file-access(확인필요)로만 내고, 조합(file-access-combo)은
-    JavaScript 활성 + file 출처 격리 해제 플래그(AllowFileAccessFromFileURLs·AllowUniversalAccessFromFileURLs) 또는 접근 허용 상태의 실제
-    file://·content:// 로드에만 낸다. PLATFORM-09 취약 요약도 이 규칙을 그대로 적는다 (종전: '파일/콘텐츠 접근 허용 조합' 단독을 취약처럼 표기)."""
+    """SEM-13 나머지: webview_settings_android 는 setAllowFileAccess(true) 와 file:// 로드를 확인필요로만 내고, 조합(file-access-combo)은
+    JavaScript 활성 + file 출처 격리 해제 플래그(AllowFileAccessFromFileURLs·AllowUniversalAccessFromFileURLs)에만 낸다. PLATFORM-09 취약 요약도
+    이 규칙을 그대로 적는다 (종전: '파일/콘텐츠 접근 허용 조합' 단독을 취약처럼 표기, 앱에 든 도움말 페이지를 여는 것도 취약)."""
     item = next(it for it in merged_items() if it["id"] == "PLATFORM-09")
     spec = next(c for c in item["checks"] if c["name"] == "hook.observe")
     summary = spec["params"]["summary_fail"]
     assert "파일/콘텐츠 접근 허용 조합" not in summary
     assert "file 출처 격리 해제 설정(AllowFileAccessFromFileURLs·AllowUniversalAccessFromFileURLs)" in summary
-    assert "접근 허용 상태의 file://·content:// 로드 {k}건 → " in summary
+    assert "로드" not in summary
     source = (ROOT / "xraygun" / "hooks" / "builtin" / "webview_settings_android.js").read_text(encoding="utf-8")
-    assert "relaxedOrigin || (loadedFile && " in source and 'if (st.js && loadedContent && effective(st, "content")) out.push("content-access-combo");' in source
+    assert 'if (st.js && (relaxedOrigin || (loadedFile && (effective(st, "fileUrl") || effective(st, "universal"))))) out.push("file-access-combo");' in source
+    assert 'if (st.js && loadedContent && effective(st, "content") && effective(st, "universal")) out.push("content-access-combo");' in source
 
 
 # --- P13 결정 E1 (AUTH-02·NETWORK-06·CRYPTO-03·CRYPTO-12) 과 E2 card-field 어휘 ----------------------------------------------------------
@@ -2170,14 +2217,14 @@ def test_e1_auth02_evidence_only_row_collects_authorization_header_calls():
     assert (spec["interval"], spec["timeout"]) == (30, 30)
     events = fixture_events("android", "network_apis_android")
     auth = [e for e in events if "auth-header" in e.tags]
-    assert len(auth) == 1 and auth[0].items == ["AUTH-02"] and auth[0].args == ["Authorization", "Bearer <masked:36>"]
+    assert len(auth) == 1 and auth[0].items == ["AUTH-02"] and auth[0].args == ["Authorization", "Bearer dGVzdC1kZW1vLWJlYXJlci10b2tlbi0wMDAx"]
     r = observe_item("AUTH-02", "android", *events)
     assert r.status == "review", r.summary
-    assert r.summary == ("Authorization 계열 요청 헤더 설정 1건(값 마스킹) → 토큰 전달 경로 증적, 토큰 형식·수명·서버 측 인가는 "
+    assert r.summary == ("Authorization 계열 요청 헤더 설정 1건 → 토큰 전달 경로 증적, 토큰 형식·수명·서버 측 인가는 "
                          "flow.session·프록시 점검으로 확정"), r.summary
     assert r.data["counts"] == {"fail": 0, "review": 1, "pass": 0, "other": 4} and r.data["events"] == 5
     assert r.data["scripts"] == ["network_apis_android"] and r.data["tags"]["auth-header"] == 1
-    assert any("okhttp3.Request$Builder.header(Authorization, Bearer <masked:36>)" in line and line.endswith("[auth-header]")
+    assert any("okhttp3.Request$Builder.header(Authorization, Bearer dGVzdC1kZW1vLWJlYXJlci10b2tlbi0wMDAx)" in line and line.endswith("[auth-header]")
                for line in r.evidence), r.evidence
     assert not any("api.demo.test:443" in line for line in r.evidence)              # NETWORK-03 전용 힌트 이벤트는 후보 아님
     quiet = observe_item("AUTH-02", "android", *[e for e in events if "auth-header" not in e.tags])
@@ -2216,7 +2263,7 @@ def test_e1_ios_scripts_route_auth_header_and_pinning_candidate_events_to_the_e1
     r = observe_item("AUTH-02", "ios", *net_events)
     assert r.status == "review" and r.data["counts"]["review"] == 1 and r.data["events"] == 1, r.summary
     assert r.data["scripts"] == ["network_apis_ios"] and r.data["tags"]["auth-header"] == 1, r.data
-    assert r.summary == ("Authorization 계열 요청 헤더 설정 1건(값 마스킹) → 토큰 전달 경로 증적, 토큰 형식·수명·서버 측 인가는 "
+    assert r.summary == ("Authorization 계열 요청 헤더 설정 1건 → 토큰 전달 경로 증적, 토큰 형식·수명·서버 측 인가는 "
                          "flow.session·프록시 점검으로 확정"), r.summary
     assert any("-[NSURLSessionTask resume](GET, https://api.demo.test/v1/profile?fields=*, authHeaders=Authorization)" in line for line in r.evidence), r.evidence
     assert observe_item("NETWORK-03", "ios", *auth).data["events"] == 1          # 판정 행(NETWORK-03)도 같은 요청을 계속 본다
@@ -2252,8 +2299,8 @@ def test_e1_network06_collects_trust_manager_evidence_and_leaves_the_verdict_to_
     assert r.data["scripts"] == ["pinning_observe_android", "trust_eval_android"] and r.data["counts"]["review"] == 5
     assert any("UnsafeTrustManager.checkServerTrusted(RSA, chain=2" in line for line in r.evidence), r.evidence
     assert not any(".verify(" in line or "onReceivedSslError" in line for line in r.evidence)
-    assert r.summary == ("피닝 검증·신뢰 평가 호출 관측(CertificatePinner/TrustKit/SecTrust 비교·앱 정의 TrustManager·인증 챌린지 처리 5건) "
-                         "→ 프록시 실증(flow.pinning)으로 실효성 확정"), r.summary
+    assert r.summary == ("피닝 검증·신뢰 평가 관련 호출 5건(CertificatePinner.check, UnsafeTrustManager.checkServerTrusted, CertificatePinner$Builder.add; "
+                         "pin-config, trust-eval, custom-tm) → 프록시 실증(flow.pinning)으로 실효성 확정"), r.summary
     only_trust = observe_item("NETWORK-06", "android", *trust)
     assert only_trust.status == "review" and only_trust.data["events"] == 1, only_trust.summary
     n04 = observe_item("NETWORK-04", "android", *trust)
@@ -2435,7 +2482,8 @@ def test_e1_crypto12_keeps_keychain_access_ios_and_routes_only_key_usage_conditi
     assert all(("CRYPTO-12" in e.items) == bool(conditions & set(e.tags)) for e in events), [(e.api, e.tags, e.items) for e in events]
     r = observe_item("CRYPTO-12", "ios", *events)
     assert r.status == "review" and r.data["events"] == 3 and r.data["counts"]["review"] == 3, r.summary
-    assert r.summary == "Keystore/Keychain 키 사용 조건 설정 관측(인증 요구·StrongBox·Secure Enclave 3건) → 민감 키 전체 적용 여부 수동 확인", r.summary
+    assert r.summary == ("Keystore/Keychain 키 생성·사용 조건 호출 3건(SecAccessControlCreateWithFlags, SecItemAdd, SecItemCopyMatching; user-presence, "
+                         "keychain-bound, keychain) → 인증 요구·StrongBox·Secure Enclave 의 민감 키 전체 적용 여부 수동 확인"), r.summary
     assert any("authContext=kSecUseOperationPrompt" in line and "user-presence" in line for line in r.evidence), r.evidence
     assert not any("SecItemDelete" in line or "accessible=Always" in line for line in r.evidence), r.evidence
     # 같은 인증 컨텍스트 조회를 biometric_ios 가 keychain-bound 로 내도 이 행은 keychain_access_ios 의 user-presence 증적 하나만 집계 (중복 관측 없음)
@@ -2470,55 +2518,29 @@ def test_e2_card_field_is_in_both_text_field_vocabularies_and_platform11_reviews
     assert observe_item("PLATFORM-11", "ios", leaked).status == "fail"
 
 
-def test_readme_count_statements_follow_the_merged_checklist():
-    """README 의 체크리스트 수치 문장(개요 표, 실시간 표, 체크리스트 형식)은 병합 체크리스트에서 계산한 값과 같다. P13 결정 E1 과 리뷰 수정 F-1 로 스펙
-    278(주기 89: 기기 24·후킹 48·트래픽 17, 1회성 189), hook.observe 47·hook.probe 1(48개 항목), 플랫폼 공통 71·Android 전용 14·iOS 전용 13."""
+def test_documented_item_counts_follow_the_merged_checklist():
+    """README 와 `점검 항목과 표준` 장의 항목 수, 분류별 자동·수동 수, 표준 수는 병합 체크리스트에서 센 값과 같다."""
     items = merged_items()
-    counts = vc.spec_counts(items)
-    names = Counter(str(c if isinstance(c, str) else c["name"]) for it in items for c in it.get("checks") or [])
-    periodic = [(it["id"], str(c["name"])) for it in items for c in it.get("checks") or [] if isinstance(c, dict) and c.get("interval")]
-    device, one_shot = counts["periodic"] - counts["hook"] - counts["flow"], counts["specs"] - counts["periodic"]
-    hook_items = len({iid for iid, n in periodic if n.startswith("hook.")})
-    flow_items = len({iid for iid, n in periodic if n.startswith("flow.")})
-    platforms = Counter("+".join(sorted(item_platforms(it))) for it in items)
-    flat = re.sub(r"\s+", " ", doc_text("README.md"))
-    expected = [
-        (f"{len(items)}개 항목, 자동 점검 스펙 {counts['specs']}개(주기 {counts['periodic']}개: 기기 {device}·후킹 {counts['hook']}·트래픽 "
-         f"{counts['flow']}, 1회성 {one_shot}개)"),
-        f"Android + iOS 공통 {platforms['android+ios']}개, Android 전용 {platforms['android']}개, iOS 전용 {platforms['ios']}개",
-        f"주기(`interval`) 스펙 {counts['periodic']}개가 {len({iid for iid, _ in periodic})}개 항목에 있다 — 기기 폴링 {device}개",
-        f"후킹 `hook.*` {counts['hook']}개(15–30초), 트래픽 `flow.*` {counts['flow']}개(20–30초)",
-        (f"주기 스펙 {counts['periodic']}개는 기기 플러그인(`adb.*`·`ios.*` 동적 {device}개, `hook.*` {counts['hook']}개)과 트래픽 플러그인(`flow.*` "
-         f"{counts['flow']}개)"),
-        f"1회성 스펙 {one_shot}개 전체(`source.grep` {names['source.grep']}, `ios.binary_strings` {names['ios.binary_strings']},",
-        f"`hook.observe` {names['hook.observe']}개·`hook.probe` {names['hook.probe']}개({hook_items}개 항목)와 `flow.*` {counts['flow']}개({flow_items}개 항목)",
-        (f"병합 체크리스트에는 {counts['specs']}개 스펙(주기 {counts['periodic']}개 — 기기 `adb.*`·`ios.*` {device}개, 후킹 `hook.*` {counts['hook']}개, "
-         f"트래픽 `flow.*` {counts['flow']}개 — 와 1회성 {one_shot}개)"),
-    ]
-    missing = [s for s in expected if s not in flat]
-    assert not missing, missing
-    assert (counts["specs"], counts["periodic"], counts["hook"], counts["flow"], device, one_shot) == (278, 89, 48, 17, 24, 189)
-    assert {int(n) for n in re.findall(r"`hook\.\*` (\d+)개", flat)} == {counts["hook"]}
-    assert {int(n) for n in re.findall(r"주기 스펙 (\d+)개", flat)} == {counts["periodic"]}
+    manual = [it for it in items if it.get("manual_list")]
+    groups = Counter(it["id"].rsplit("-", 1)[0] for it in items)
+    listed = Counter(it["id"].rsplit("-", 1)[0] for it in manual)
+    for rel, total, left in (("README.md", rf"점검 항목은 {len(items)}개", rf"이 가운데 {len(manual)}개는"),
+                             ("README.en.md", rf"Of the {len(items)} check items", rf"{len(manual)} depend on")):
+        text = re.sub(r"\s+", " ", doc_text(rel))
+        assert re.search(total, text) and re.search(left, text), rel
+    for rel, total in (("docs/guide/ko/checks.md", f"점검 항목은 {len(items)}개이다"), ("docs/guide/en/checks.md", f"There are {len(items)} check items.")):
+        text = doc_text(rel)
+        assert total in text
+        rows = {m[1]: (int(m[2]), int(m[3]), int(m[4])) for m in re.finditer(r"^\| ([A-Z]+)[^|]*\| (\d+) \| (\d+) \| (\d+) \|", text, re.M)}
+        assert rows == {g: (n, n - listed[g], listed[g]) for g, n in groups.items()}, rel
+        assert str(len({w for it in items for w in it.get("maswe") or []})) in text and str(len({w for it in items for w in it.get("mastg") or []})) in text
 
 
-def test_readme_and_spec_label_every_attribution_device_fact_as_unverified():
-    """A14 회귀: 트래픽 귀속의 기기 의존 사실(F3 §5 목록과 FIX-flows 의 boot_id·후킹 버퍼 폴링)은 README 13절에 실기기 미검증으로 모두 적고, SPEC 13.12
-    에도 실기기 미검증 문단을 둔다 (종전: README 는 /proc/net/tcp·pm·NAT·WireGuard 주소·dumpsys 만, SPEC 은 표시 없음). 문서의 수치는 코드 상수와 같고,
-    iOS E1 행 라우팅 경고가 0건이므로 'iOS 행 미관측' 제한 항목은 README 에 남지 않는다."""
+def test_spec_labels_every_attribution_device_fact_as_unverified():
+    """A14 회귀: 트래픽 귀속의 기기 의존 사실 가운데 실기기로 확인하지 못한 것을 SPEC 13.12 에 적는다. 문서의 수치는 코드 상수와 같다."""
     from xraygun.flows import attribution as fattr, service as fsvc
     from xraygun.hooks import protocol as hproto, service as hsvc
 
-    readme = doc_text("README.md")
-    start = readme.index("- 트래픽 귀속은 세션·리스너·호스트 분류")
-    flat = re.sub(r"\s+", " ", readme[start:readme.index("\n- Burp 프로젝트 로깅 텍스트", start)])
-    assert "실기기 미검증" in flat
-    for needle in ("`/proc/net/tcp`·`tcp6`", "`adb root`·`su -c` 동작(Magisk 승인 대화상자 지연 포함)", "`/proc/sys/kernel/random/boot_id`",
-                   "`pm list packages -U` 출력 형식과 Android 8 미만 `dumpsys package` 대체 경로", "다중 사용자·업무 프로필 uid",
-                   "소켓 표 조회 비용(1초 간격, 대기 플로우가 있을 때만)", "300초 갱신 비용", "에뮬레이터(10.0.2.2)·테더링", "Included Applications",
-                   "10.0.0.1", "sockname = 원 목적지", "iOS WireGuard 앱의 앱별 터널 미지원", "프록시 플로우 시작 시각 차이(±2초 창)", "`skew_ms` 측정 정확도",
-                   "실제 인자 모양", "메모리 버퍼 폴링(0.5초)", "`dumpsys activity` 형식", "`evidence_count` 줄 기록 시점(100건마다·10초마다)"):
-        assert needle in flat, needle
     assert (fsvc.UID_LOOKUP_INTERVAL_S, fsvc.UID_PACKAGES_MAX_AGE_S, fsvc.HOOK_POLL_S, fattr.HOOK_JOIN_WINDOW_S) == (1.0, 300.0, 0.5, 2.0)
     assert (hproto.COUNT_LINE_EVERY, hsvc.STATUS_PUBLISH_SECONDS) == (100, 10)
     spec = re.sub(r"\s+", " ", doc_text("docs/SPEC.md"))
@@ -2529,4 +2551,299 @@ def test_readme_and_spec_label_every_attribution_device_fact_as_unverified():
         assert needle in section, needle
     warnings: list[str] = []
     assert vc.validate(_merged_data(), part=False, warnings_out=warnings) == [] and warnings == []
-    assert "iOS 의 AUTH-02·NETWORK-06 증적 전용 행" not in readme
+
+
+# --- 부재 판정의 근거 (보조 근거 표시, 인자 출처가 드러나지 않는 호출, 네이티브 코드) -------------------------------
+
+PRESENCE_PLUGINS = ("source.grep", "ios.binary_strings")
+KEYSTORE_GCM_JAVA = '''
+  SecretKey key() {
+    KeyGenerator g = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+    g.init(new KeyGenParameterSpec.Builder("app_key", 3).setBlockModes("GCM").setEncryptionPaddings("NoPadding").setKeySize(256).build());
+    return g.generateKey();
+  }
+  byte[] seal(byte[] b) { Cipher c = Cipher.getInstance("AES/GCM/NoPadding"); c.init(1, key()); this.iv = c.getIV(); return c.doFinal(b); }
+  byte[] open(byte[] b, byte[] iv) {
+    Cipher c = Cipher.getInstance("AES/GCM/NoPadding"); c.init(2, key(), new GCMParameterSpec(128, iv)); return c.doFinal(b);
+  }'''
+KEYSTORE_GCM_KOTLIN = '''
+  private fun key(): SecretKey {
+    val g = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+    g.init(KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+      .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setKeySize(256).build())
+    return g.generateKey()
+  }
+  fun open(b: ByteArray): ByteArray {
+    val iv = b.copyOfRange(0, 12)
+    val c = Cipher.getInstance("AES/GCM/NoPadding")
+    c.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, iv))
+    return c.doFinal(b, 12, b.size - 12)
+  }'''
+
+
+def part_of(iid: str) -> str:
+    return next(n for n in ALL_PARTS if any(i["id"] == iid for i in part(n)["items"]))
+
+
+def java(body: str) -> dict[str, str]:
+    return {"com/acme/app/Vault.java": f"package com.acme.app;\npublic class Vault {{\n{body}\n}}\n"}
+
+
+def kotlin(body: str) -> dict[str, str]:
+    return {"com/acme/app/Vault.kt": f"package com.acme.app\nclass Vault {{\n{body}\n}}\n"}
+
+
+def swift(body: str) -> dict[str, str]:
+    return {"Vault.swift": body + "\n"}
+
+
+def verdict(result, params: dict) -> str:
+    """행 결과. 항목을 단독으로 양호로 만들지 못하는 pass 는 support."""
+    return "support" if result.status == "pass" and (params.get("support_only") or (result.data or {}).get("support_only")) else result.status
+
+
+def grep_verdict(tmp_path: Path, iid: str, files: dict[str, str]):
+    """앱 클래스 여러 개가 있는 트리에 코드를 더해 항목의 source.grep 행을 판정한다."""
+    clean = {} if all(rel.endswith(IOS_FILES) for rel in files) else {
+        f"com/acme/app/Feature{i}.java": CLEAN_CLASS.replace("Main", f"Feature{i}") for i in range(3)}
+    r = grep(tmp_path, part_of(iid), iid, {**clean, **files})
+    return verdict(r, check_params(item(part_of(iid), iid), "source.grep")), r
+
+
+def test_presence_rows_of_static_patterns_are_supporting_evidence_only():
+    """코드에 이름이 있다는 사실은 보호가 동작한다는 근거가 아니다: 흔적을 양호로 읽는 정적 행은 모두 보조 근거로만 센다."""
+    rows = [(it["id"], c["name"], c["params"]) for name in ALL_PARTS for it in part(name)["items"] for c in it.get("checks") or []
+            if isinstance(c, dict) and c["name"] in PRESENCE_PLUGINS and (c.get("params") or {}).get("mode") == "match_is_pass"]
+    assert len(rows) > 40
+    assert [(i, n) for i, n, params in rows if params.get("support_only") is not True] == []
+
+
+# 결정적인 인자가 리터럴이 아니어서 취약 여부가 코드에 드러나지 않는 호출. jadx 출력처럼 상수 이름·생성 이름이 남는 표기를 포함한다
+UNSEEN_ARGUMENTS = [
+    ("CRYPTO-01", java("  void e() { Cipher c = Cipher.getInstance(Names.ALG); }")),
+    ("CRYPTO-01", java('  void e() { Cipher c = Cipher.getInstance("AES/" + mode + "/PKCS5Padding"); }')),
+    ("CRYPTO-01", java("  void e() { Cipher c = Cipher.getInstance(C0123a.m45a(new byte[]{12, 33, 7}, 91)); }")),
+    ("CRYPTO-01", java('  void e() { Cipher c = Cipher.getInstance("SEED/CBC/PKCS5Padding"); }')),
+    ("CRYPTO-01", kotlin('  fun e(m: String) = Cipher.getInstance("AES/$m/NoPadding")')),
+    ("CRYPTO-01", swift("let s = CCCrypt(op, alg, opt, k, 16, iv, d, n, o, m, &c)")),
+    ("CRYPTO-02", java('  private static final String K = "mySecretKey12345";\n  void e() { s = new SecretKeySpec(K.getBytes(), "AES"); }')),
+    ("CRYPTO-02", java("  byte[] iv = new byte[16];\n  void e() { s = new IvParameterSpec(iv); }")),
+    ("CRYPTO-02", java("  void e(byte[] bArr) { s = new GCMParameterSpec(128, bArr); }")),
+    ("CRYPTO-02", java('  void e() { s = new SecretKeySpec(\n      keyBytes, "AES"); }')),
+    ("CRYPTO-02", kotlin('  private val KEY = "mySecretKey12345"\n  fun s() = SecretKeySpec(KEY.toByteArray(), "AES")')),
+    ("CRYPTO-02", swift("let k = SymmetricKey(data: bytes)")),
+    ("CRYPTO-03", java('  void e() { b = new KeyGenParameterSpec.Builder("a", purposes); }')),
+    ("CRYPTO-03", java('  void e() { k = KeyPairGenerator.getInstance("RSA"); k.initialize(2048); }')),
+    ("CRYPTO-04", java("  void e() { d = MessageDigest.getInstance(H); }")),
+    ("CRYPTO-04", kotlin('  fun e(n: Int) = MessageDigest.getInstance("MD" + n)')),
+    ("CRYPTO-06", java("  void e() { s = Signature.getInstance(alg); }")),
+    ("CRYPTO-06", swift("let s = SecKeyCreateSignature(key, algorithm, d, &e)")),
+    ("CRYPTO-09", java('  static final int BITS = 1024;\n  void e() { KeyPairGenerator k = KeyPairGenerator.getInstance("RSA");\n    k.initialize(BITS); }')),
+    ("CRYPTO-09", java('  void e(String password) { s = new SecretKeySpec(password.getBytes(), "AES"); }')),
+    ("CRYPTO-09", swift("let a = [kSecAttrKeySizeInBits as String: bits]")),
+    ("NETWORK-01", java('  String u = scheme + "://" + host;')),
+    ("NETWORK-01", kotlin('  fun u(s: String, h: String) = "$s://$h/v1"')),
+    ("STORAGE-07", java('  void a(Response r) { Log.d("HTTP", r.body().string()); }')),
+    ("STORAGE-07", java("  void a() { i.setLevel(HttpLoggingInterceptor.Level.BODY); }")),
+    ("STORAGE-07", kotlin('  fun a(u: User) { Log.d("USER", "u=$u") }')),
+    ("STORAGE-07", swift('print("user \\(user)")')),
+]
+
+
+@pytest.mark.parametrize("iid, files", UNSEEN_ARGUMENTS, ids=lambda v: v if isinstance(v, str) else next(iter(v)).rsplit(".")[-1])
+def test_calls_with_an_argument_the_code_does_not_show_need_review(tmp_path, iid, files):
+    """취약한 값이 보이지 않아도 호출의 결정적인 인자가 변수·상수이면 부재가 증명되지 않는다: 위치를 증적으로 남기고 확인필요."""
+    status, r = grep_verdict(tmp_path, iid, files)
+    assert status == "review", (iid, status, r.summary)
+    assert r.data["usage_hits"] and total_hits(r) == 0, (iid, r.data)
+    assert any("Vault" in line for line in r.evidence), r.evidence
+
+
+@pytest.mark.parametrize("iid", ["CRYPTO-01", "CRYPTO-02", "CRYPTO-03", "CRYPTO-04", "CRYPTO-06", "CRYPTO-08", "CRYPTO-09"])
+@pytest.mark.parametrize("files", [java(KEYSTORE_GCM_JAVA), kotlin(KEYSTORE_GCM_KOTLIN)], ids=["java", "kotlin"])
+def test_keystore_backed_gcm_app_leaves_nothing_to_review(tmp_path, iid, files):
+    """대조 시험: 권장 구성(AndroidKeyStore 키, AES/GCM/NoPadding, 라이브러리가 만든 IV)에서는 확인할 위치가 나오지 않는다. 미발견은 보조 근거이다."""
+    status, r = grep_verdict(tmp_path, iid, files)
+    assert status == "support", (iid, r.summary, r.evidence)
+
+
+# 정상 코드에서 흔한 호출: 인자가 리터럴이거나 출처가 같은 줄에 드러난다
+ORDINARY_CALLS = [
+    ("CRYPTO-01", java('  void e() { Cipher c = Cipher.getInstance(\n    "AES/GCM/NoPadding"); Cipher d = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding"); }')),
+    ("CRYPTO-02", java('  void e() { s = new SecretKeySpec(factory.generateSecret(spec).getEncoded(), "AES"); g = new GCMParameterSpec(128, cipher.getIV()); }')),
+    ("CRYPTO-02", java('  static final String KEY_USER = "user"; static final int[] KEY_CODES = {19, 20};')),
+    ("CRYPTO-03", java('  void e() { k = KeyGenerator.getInstance("AES", ANDROID_KEYSTORE); d = MessageDigest.getInstance("SHA-256"); }')),
+    ("CRYPTO-04", java('  void e() { d = MessageDigest.getInstance("SHA-256"); s = DigestUtils.sha256Hex(x); }')),
+    ("CRYPTO-06", java('  void e() { s = Signature.getInstance("SHA256withECDSA"); t = Signature.getInstance("SHA256withRSA/PSS"); }')),
+    ("CRYPTO-08", java("  void e() { new SecureRandom().nextBytes(b); Collections.shuffle(list, new SecureRandom()); }")),
+    ("CRYPTO-09", java('  void e() { KeyPairGenerator k = KeyPairGenerator.getInstance("RSA");\n    k.initialize(3072); p = new ECGenParameterSpec("secp256r1"); }')),
+    ("STORAGE-07", java('  void a() { Log.d("BOOT", "앱 시작"); System.out.println("ready"); Timber.d("ok"); double b = Math.log(x); }')),
+    ("STORAGE-07", kotlin('  fun a() { println("start"); Log.d("USER", "opened") }')),
+]
+
+
+@pytest.mark.parametrize("iid, files", ORDINARY_CALLS, ids=lambda v: v if isinstance(v, str) else next(iter(v)).rsplit(".")[-1])
+def test_ordinary_calls_with_literal_arguments_leave_nothing_to_review(tmp_path, iid, files):
+    status, r = grep_verdict(tmp_path, iid, files)
+    assert status == "support", (iid, r.summary, r.evidence)
+
+
+# 표기만 다른 같은 약점 (대소문자, 다른 생성 API, 다른 언어 표기)
+VARIANT_SPELLINGS = [
+    ("CRYPTO-01", "fail", java('  void e() { Cipher c = Cipher.getInstance("aes/ecb/pkcs5padding"); }')),
+    ("CRYPTO-01", "fail", java('  void e() { Cipher c = Cipher.getInstance("AES", "BC"); }')),
+    ("CRYPTO-01", "fail", java('  void e() { Cipher c = Cipher.getInstance("PBEWithMD5AndDES"); }')),
+    ("CRYPTO-02", "fail", java('  void e() { k = new PBEKeySpec("passw0rd".toCharArray(), salt, 10000, 256); }')),
+    ("CRYPTO-03", "review", java('  void e() { b = new KeyGenParameterSpec.Builder("a", 15); }')),
+    ("CRYPTO-04", "review", java('  void e() { d = MessageDigest.getInstance("md5"); }')),
+    ("CRYPTO-04", "review", java("  void e() { s = DigestUtils.getMd5Digest(); }")),
+    ("CRYPTO-06", "review", java('  void e() { s = Signature.getInstance("SHA1WithRSA"); }')),
+    ("CRYPTO-08", "review", kotlin('  fun otp() = (1..6).map { (0..9).random() }.joinToString("")')),
+    ("CRYPTO-08", "review", java("  void e() { s = RandomStringUtils.randomAlphanumeric(16); }")),
+    ("CRYPTO-09", "fail", java('  void e() { KeyGenerator kg = KeyGenerator.getInstance("DES"); }')),
+    ("CRYPTO-09", "fail", swift("let k = SymmetricKey(size: SymmetricKeySize(bitCount: 64))")),
+    ("NETWORK-01", "review", java('  void a() { new URL("http", host, 80, "/"); }')),
+    ("NETWORK-01", "review", java('  String w = "ws://chat.acme.com/x";')),
+]
+
+
+@pytest.mark.parametrize("iid, want, files", VARIANT_SPELLINGS,
+                         ids=[f"{i}-{n}" for n, (i, _, _) in enumerate(VARIANT_SPELLINGS)])
+def test_variant_spellings_of_the_same_weakness_are_found(tmp_path, iid, want, files):
+    status, r = grep_verdict(tmp_path, iid, files)
+    assert status == want and total_hits(r) >= 1, (iid, status, r.summary)
+
+
+def native_app(strings: bytes) -> tuple[dict[str, str], bytes]:
+    return java('  static { System.loadLibrary("vault"); }\n  public native byte[] seal(byte[] bArr);'), b"\x7fELF" + b"\0" * 60 + strings
+
+
+NATIVE_NAMES = [("CRYPTO-01", b"EVP_des_ecb"), ("CRYPTO-01", b"AES_ECB_encrypt"), ("CRYPTO-02", b"AES_set_encrypt_key"), ("CRYPTO-04", b"MD5_Init"),
+                ("CRYPTO-06", b"RSA_sign"), ("CRYPTO-08", b"srand\0rand"), ("CRYPTO-09", b"RSA_generate_key_ex"), ("CODE-10", b"dlopen"),
+                ("RESILIENCE-13", b".debug_info")]
+
+
+def grep_native(tmp_path: Path, iid: str, strings: bytes) -> str:
+    files, library = native_app(strings)
+    root = tmp_path / f"native_{iid}_{next(_SEQ)}"
+    for rel, content in {**files, **{f"com/acme/app/Feature{i}.java": CLEAN_CLASS.replace("Main", f"Feature{i}") for i in range(3)}}.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(content, encoding="utf-8")
+    (root / "lib" / "arm64-v8a").mkdir(parents=True)
+    (root / "lib" / "arm64-v8a" / "libvault.so").write_bytes(library)
+    manifest = tmp_path / "AndroidManifest.xml"
+    manifest.write_text('<manifest package="com.acme.app"><application/></manifest>', encoding="utf-8")
+    clear_file_cache()
+    it = item(part_of(iid), iid)
+    params = check_params(it, "source.grep")
+    target = Target(platform="android", package="com.acme.app", source_dir=str(root), manifest=str(manifest))
+    return verdict(REGISTRY["source.grep"].fn(_ctx(target, it), params), params)
+
+
+@pytest.mark.parametrize("iid, name", NATIVE_NAMES, ids=[f"{i}-{n.decode().split(chr(0))[0]}" for i, n in NATIVE_NAMES])
+def test_native_library_of_the_app_is_part_of_the_absence_claim(tmp_path, iid, name):
+    """앱이 네이티브 메서드로 암호·로딩을 처리하면 자바 코드의 부재만으로 양호가 되지 않는다. 관련 이름이 없는 라이브러리도 암호 항목에는
+    근거가 아니다(정적 링크된 구현은 이름을 남기지 않음). 대조: 시스템 함수 이름이 반드시 남는 항목은 영향 없음.
+    RESILIENCE-13 행의 미발견은 심볼·런타임 로그를 증명하지 않고, CODE-10 은 사람이 확정하는 항목이므로 보조 근거이다."""
+    assert grep_native(tmp_path, iid, name + b"\0") == "review"
+    without = grep_native(tmp_path, iid, b"Java_com_acme_app_Vault_seal\0memcpy\0SHA256_Init\0branding\0.shstrtab\0")
+    assert without == ("review" if iid.startswith("CRYPTO") else "support" if iid in ("RESILIENCE-13", "CODE-10") else "pass")
+
+
+CRYPTO_ABSENCE = ["CRYPTO-01", "CRYPTO-02", "CRYPTO-03", "CRYPTO-04", "CRYPTO-06", "CRYPTO-08", "CRYPTO-09"]
+
+
+def test_every_deciding_crypto_source_row_treats_native_code_as_opaque():
+    """단독으로 양호를 만들 수 있는 source.grep 암호 행은 모두 native_opaque 를 켠다."""
+    deciding = [it["id"] for it in part(part_of("CRYPTO-01"))["items"] for c in it["checks"]
+                if c["name"] == "source.grep" and (p := c["params"]).get("mode") != "match_is_pass"
+                and not p.get("support_only") and p.get("absent_status", "pass") == "pass" and p.get("native_opaque") is not True]
+    assert deciding == []
+    assert all(check_params(item(part_of(i), i), "source.grep").get("native_opaque") is True for i in CRYPTO_ABSENCE)
+
+
+def test_stripped_native_crypto_keeps_the_key_usage_item_open(tmp_path):
+    assert grep_native(tmp_path, "CRYPTO-03", b"Java_com_acme_app_Vault_seal\0memcpy\0") == "review"
+
+
+BINARY_REVIEW = [
+    ("CRYPTO-01", ["_$s11CryptoSwift3AESC"]), ("CRYPTO-04", ["_$s11CryptoSwift3MD5C"]), ("CRYPTO-04", ["_$s9CryptoKit8InsecureO3MD5V"]),
+    ("CRYPTO-01", ["OpenSSL 1.1.1w  11 Sep 2023"]), ("AUTH-05", ["_SecAccessControlCreateWithFlags"]),
+]
+
+
+@pytest.mark.parametrize("iid, strings", BINARY_REVIEW, ids=[f"{i}-{s[0][:24]}" for i, s in BINARY_REVIEW])
+def test_ios_embedded_crypto_and_access_control_symbols_need_review(tmp_path, iid, strings):
+    """앱에 정적 링크된 암호 라이브러리와 Keychain 접근 제어는 시스템 함수 이름 없이도 남는다. 대조: 관련 심볼이 없는 실행파일은 확인필요가
+    아니다. 정적 링크한 암호 코드의 이름은 지워질 수 있고 인증 항목은 사람이 확정하므로 모두 보조 근거이다."""
+    params = check_params(item(part_of(iid), iid), "ios.binary_strings")
+    assert verdict(binstr(tmp_path, part_of(iid), iid, strings, symbols=("_main", "_objc_msgSend", *strings)), params) == "review"
+    clean = binstr(tmp_path, part_of(iid), iid, ["CryptoSettings", "AccessControlView"], dylibs=mk.DEFAULT_DYLIBS[:6])
+    assert verdict(clean, params) == "support"
+
+
+def test_scope_flags_are_set_only_on_rows_that_were_proven():
+    """smali_patterns 는 smali 표기를 실제로 찾는 행(PLATFORM-08, RESILIENCE-16)에만, framework_neutral 은 매니페스트가 단독으로 확정하는 항목에만 쓴다."""
+    def rows(key: str) -> set[str]:
+        return {it["id"] for it in merged_items() for c in it.get("checks") or [] if isinstance(c, dict) and c["name"] == "source.grep"
+                and (c.get("params") or {}).get(key) is True}
+    assert rows("smali_patterns") == {"PLATFORM-08", "RESILIENCE-16"}
+    assert rows("script_patterns") == set()
+    assert rows("framework_neutral") == {"STORAGE-08", "PLATFORM-01", "PRIVACY-01"}
+
+
+@pytest.mark.parametrize("params, fragment", [
+    ({"patterns": [{"regex": "abc", "desc": "이름", "다음 단어": None}]}, "다음 단어"),
+    ({"patterns": [{"regex": "abc", "desc": "이름", "flags": "x"}]}, "flags"),
+    ({"patterns": [{"regex": "abc", "desc": "이름", "확인 필요": None}]}, "알 수 없는 키 '확인 필요'"),
+    ({"usage_patterns": [{"regex": "("}]}, "usage_patterns 의 regex 정규식 오류"),
+    ({"native_patterns": [{"regex": "("}]}, "native_patterns 의 regex 정규식 오류"),
+    ({"usage_patterns": [{"regex": "a", "safe": ["b", "("]}]}, "usage_patterns 의 safe 정규식 오류"),
+    ({"usage_patterns": [{"regex": "a", "safe": []}]}, "safe"),
+    ({"usage_patterns": [{"regex": "a", "requires": ["b"]}]}, "requires"),
+    ({"usage_patterns": [{"regex": "a", "target_sdk_max": "29"}]}, "target_sdk_max"),
+    ({"patterns": [{"regex": "a", "desc": "이름", "safe": "b"}]}, "알 수 없는 키 'safe'"),
+    ({"native_patterns": [{"desc": "이름"}]}, "native_patterns"),
+    ({"usage_patterns": "abc"}, "usage_patterns"),
+    ({"smali_patterns": "yes"}, "smali_patterns"), ({"script_patterns": 1}, "script_patterns"),
+])
+def test_validator_checks_every_pattern_entry(params, fragment):
+    """따옴표 없는 desc 의 쉼표 뒷부분은 별도 키가 되어 설명이 잘린다: 패턴 매핑의 알 수 없는 키를 오류로 본다."""
+    errs = errors_for(checks=[_grep_check(**params)])
+    assert errs and any(fragment in e for e in errs), errs
+
+
+def test_validator_accepts_the_usage_and_native_pattern_lists():
+    entry = [{"regex": "getInstance", "desc": "호출", "flags": "i"}]
+    assert errors_for(checks=[_grep_check(usage_patterns=entry, native_patterns=entry, native_opaque=True, smali_patterns=True,
+                                          script_patterns=True)]) == []
+    usage = [{**entry[0], "safe": "a", "requires": "b", "target_sdk_max": 29}, {**entry[0], "safe": ["a", "b"]}]
+    assert errors_for(checks=[_grep_check(usage_patterns=usage)]) == []
+
+
+@pytest.mark.parametrize("value, ok", [(30, True), (0, False), ("many", False), (True, False)])
+def test_validator_min_sample_of_the_obfuscation_check(value, ok):
+    errors: list[str] = []
+    vc.check_typed_params("X-01: ", "source.obfuscation", {"min_sample": value}, errors)
+    assert (errors == []) is ok, errors
+
+
+def test_summaries_of_supporting_hook_rows_name_the_remaining_step():
+    """안전한 호출만 관측된 행은 관측 범위의 사실만 말한다: 판단 절에 남은 확인 절차를 함께 적는다."""
+    texts = [(it["id"], c["params"]["summary_pass"]) for it, c in merged_specs("hook.observe")
+             if c["params"].get("pass_tags") and c["params"].get("other_status") != "pass" and c["params"].get("summary_pass")]
+    assert len(texts) >= 8
+    assert [i for i, text in texts if "," not in text.split("→")[-1]] == []
+
+
+def test_auth03_one_time_code_and_apple_sign_in_are_not_password_autofill(tmp_path):
+    """OTP 자동 채움과 Apple 로그인은 비밀번호 관리자 지원의 흔적이 아니다. 대조: 비밀번호 컨텐츠 타입은 흔적으로 센다."""
+    other = binstr(tmp_path, "03_auth.yaml", "AUTH-03", ["textContentType", "_UITextContentTypeOneTimeCode", "ASAuthorizationController"])
+    assert other.status == "review" and total_hits(other) == 0, other.evidence
+    assert binstr(tmp_path, "03_auth.yaml", "AUTH-03", ["_UITextContentTypePassword"]).status == "pass"
+
+
+@pytest.mark.parametrize("iid, plugin", [("NETWORK-02", "source.grep"), ("CRYPTO-03", "ios.binary_strings")])
+def test_absence_of_a_known_api_list_is_supporting_evidence(iid, plugin):
+    """NETWORK-02 는 매니페스트·네트워크 보안 설정이, CRYPTO-03 은 프레임워크를 포함한 실제 키 사용이 결론을 정한다."""
+    assert check_params(item(part_of(iid), iid), plugin)["support_only"] is True

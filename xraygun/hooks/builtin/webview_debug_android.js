@@ -47,6 +47,7 @@
       const argsOut = ["enabled=" + enabled, "debuggable=" + info.debuggable, "targetSdk=" + info.targetSdk, "stage=" + xr.stage];
       xr.evidence("android.webkit.WebView.setWebContentsDebuggingEnabled", argsOut, { tags: tags, test: "MASTG-TEST-0227", items: ["RESILIENCE-16"], backtrace: xr.bt(undefined, BT) });
     });
+    xr.require(["android.webkit.WebView.setWebContentsDebuggingEnabled"]);
     if (xr.stage !== "early") {
       // attach 모드: Application.onCreate 의 setWebContentsDebuggingEnabled 호출은 이미 지났을 수 있다 → 부분 관측 (SEM-09)
       xr.log("warn", "attach 모드 → Application.onCreate 구간의 setWebContentsDebuggingEnabled 호출 미관측 가능, spawn 모드 권고");

@@ -1,11 +1,15 @@
 """x-raygun 명령행 인터페이스 (argparse). 진입점: `xraygun.cli:main`.
 
 명령 요약 (SPEC 9절)
-  init / serve / start / tui / watch / status / set / note / run / report / items / checks / checklists /
-  standards / pull / doctor
+  init / serve / start / tui / watch / set / note / run / report / items / checks / checklists / standards / pull / doctor
+  devices   (연결된 기기와 준비 상태, --use 로 점검할 기기 선택. cli_devices.py)
+  status / vulns [판정] / vuln <항목> / store [저장소] [표] / store --all / manual [번호 또는 항목]   (점검 결과 보기, 화면은 cli_views.py)
+  values {list,add,mark,remove}   (앱에 입력한 시험 값과 민감 표시. cli_values.py)
   hooks {init,list,lint,new,run,status,attach,detach,restart,import,load,unload,probe,events,pin,unpin}   (DESIGN §6.11)
   flows {import,list,show,stats,hosts,watch,session,mark,pin,unpin}
   proxy {status,set,clear,probe,restore,addon-path,guide} / ca {hash,check,push,install,uninstall}
+  dump {files,memory,dex,module,keychain}   (종류를 생략하면 최근 덤프 목록)
+  ssh {add,list,test,use,remove,trust,scan}   (탈옥 iPhone 의 SSH 계정과 저장소 읽기. cli_ssh.py)
 출력은 rich 표, 오류는 stderr 와 종료 코드 1. `--server` 기본값은 http://127.0.0.1:8765.
 오프라인 명령(-p/--demo)은 make_hooks/make_traffic 와 adb 백엔드로 서비스를 직접 만들고, 서버 명령(--server)은 REST 를 호출한다.
 무거운 모듈(엔진, 서버, 플러그인, 후킹·트래픽 패키지)은 각 명령 안에서 지연 import 한다.
@@ -15,9 +19,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import csv
 import errno
 import importlib.util
 import inspect
+import io as textio
 import json
 import os
 import re
@@ -29,19 +35,21 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Callable, Iterable, Iterator, Sequence
 from urllib.parse import quote
 
 import httpx
 import yaml
 from rich import box
+from rich.cells import cell_len
 from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-from . import __version__
+from . import __version__, cli_devices, cli_ssh, cli_values, cli_views, known
 from .checklist import Checklist, ChecklistError, builtin_checklists, load_checklist
 from .config import (
     DEFAULT_HOST,
@@ -54,18 +62,16 @@ from .config import (
     url_host,
     write_project_template,
 )
-from .models import METHOD_KO, SEVERITY_KO, STATUS_KO, now_iso
-from .report import CONTROL_CHARS_RX, escape_controls, session_markers_text, transport_label
+from .models import METHOD_KO, RAW_VALUES_WARNING, SEVERITY_KO, STATUS_KO, now_iso, single_line
+from .report import (CONTROL_CHARS_RX, SECTIONS, enrich_snapshot, escape_controls, render_json, section_ids, session_markers_text,
+                     transport_label)
 from .standards import lookup, maswe_index
 
 DEFAULT_SERVER = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}"
 DEFAULT_CHECKLIST = "mobile_masvs_ko"
 LOG_LEVELS: tuple[str, ...] = ("info", "ok", "warn", "fail", "error")
 MANUAL_STATUSES: tuple[str, ...] = ("pass", "fail", "review", "na", "pending")
-STATUS_STYLE: dict[str, str] = {
-    "pass": "green", "fail": "red", "review": "yellow", "pending": "dim", "running": "cyan",
-    "na": "dim italic", "error": "magenta",
-}
+STATUS_STYLE: dict[str, str] = {**cli_views.TONE, "fail": f"bold {cli_views.RED}"}          # 색은 취약에만. 경고와 오류는 굵은 글자로 구분한다
 # 항목 이벤트를 로그 레벨로 환산 (engine._LEVEL_BY_STATUS 와 동일 규칙)
 LEVEL_BY_STATUS: dict[str, str] = {
     "fail": "fail", "review": "warn", "error": "error", "pass": "ok", "pending": "info", "running": "info", "na": "info",
@@ -73,7 +79,8 @@ LEVEL_BY_STATUS: dict[str, str] = {
 STATUS_FROM_KO: dict[str, str] = {ko: en for en, ko in STATUS_KO.items()}
 
 # doctor 가 점검하는 외부 도구: (실행 파일, 용도, 플랫폼, 미설치 시 조치). 조치 문구는 Linux/macOS 와 Windows 설치 방법을 함께 적는다.
-IOS_TOOLS_PLATFORM_NOTE = "iOS 기기 점검(idevice* 도구)은 macOS/Linux 또는 WSL2 환경에서 수행 (libimobiledevice 공식 Windows 배포본 없음)"
+IOS_TOOLS_PLATFORM_NOTE = ("iOS 연결 확인과 기본 기기 정보는 도구 없이 동작 (usbmuxd 사용, Windows 포함, xraygun devices). 시스템 로그, 스크린샷, 앱 목록(idevice* 도구)은 "
+                           "macOS/Linux 또는 WSL2 환경에서 수행 (libimobiledevice 공식 Windows 배포본 없음)")
 LIBIMOBILEDEVICE_HINT = ("libimobiledevice 설치 후 PATH 등록 (Debian/Ubuntu: apt install libimobiledevice-utils, "
                          "macOS: brew install libimobiledevice; Windows: 공식 배포본 없음 → WSL2 의 Ubuntu 에 apt 설치 후 usbipd-win 으로 기기 연결)")
 DOCTOR_TOOLS: tuple[tuple[str, str, str, str], ...] = (
@@ -96,7 +103,7 @@ DOCTOR_TOOLS: tuple[tuple[str, str, str, str], ...] = (
     ("apksigner", "APK 서명자 지문 수집 (xraygun pull 의 artifact.json)", "android",
      "Android SDK Build-Tools 설치 후 build-tools/<버전> 을 PATH 등록 (Windows: %LOCALAPPDATA%\\Android\\Sdk\\build-tools\\<버전>); 선택 사항"),
 )
-ANDROGUARD_HINT = ("pip install 'xraygun[apk]' 또는 pip install androguard (APK 직접 분석에 필요, 선택 사항). "
+ANDROGUARD_HINT = ("x-raygun 폴더에서 pip install -e '.[apk]' 또는 pip install androguard (APK 직접 분석에 필요, 선택 사항). "
                    "Windows: 동일 명령 (py -m pip install androguard)")
 ANDROID_DEVICE_HINT = ("USB 디버깅 허용 후 'adb devices' 로 기기 확인, 시뮬레이션은 target.device: demo. "
                        "Windows: adb.exe 폴더를 PATH 에 등록 후 adb devices, OEM USB 드라이버(Google USB Driver) 설치 확인")
@@ -108,10 +115,10 @@ ENGINE_DEFAULTS: dict[str, Any] = {"max_parallel": 4, "device_poll": 5, "watch_i
 # 플랫폼(프로젝트 없으면 android)으로 바뀌며, 그 행의 조치에는 Windows 절을 둔다 (tests/test_p12_cli.py 가 검사).
 P12_DOCTOR_ROWS: tuple[tuple[str, str, str, str], ...] = (
     ("frida", "Frida 런타임 계측 (Python 패키지 17.x)", "project",
-     "pip install 'xraygun[hooks]' (frida 17.x; 기기 frida-server 와 동일 버전). Windows: 동일 명령 (win_amd64 휠), Android 는 adb 서버 경유, "
+     "x-raygun 폴더에서 pip install -e '.[hooks]' (frida 17.x; 기기 frida-server 와 동일 버전). Windows: 동일 명령 (win_amd64 휠), Android 는 adb 서버 경유, "
      "iOS 는 iTunes/Apple Devices 의 Apple Mobile Device Support(usbmuxd) 필요"),
     ("브리지 번들", "Java/ObjC/Swift 브리지 (Frida 17, 내장 번들)", "project",
-     "패키지 손상 → pip install --force-reinstall xraygun 또는 hooks.bridges_dir 지정. Windows: 동일"),
+     "패키지 손상 → x-raygun 폴더에서 pip install --force-reinstall --no-deps -e . 또는 hooks.bridges_dir 지정. Windows: 동일"),
     ("frida-server (기기)", "기기 frida-server 도달성·버전 (target.device)", "project",
      "루팅 Android: frida-server-{ver}-android-{abi}.xz 를 /data/local/tmp 에 push 후 su 로 실행; 탈옥 iOS: build.frida.re 저장소의 Frida 패키지 설치. "
      "Windows: adb.exe PATH, iOS 는 Apple Mobile Device Support 서비스 실행 확인"),
@@ -133,14 +140,14 @@ P12_DOCTOR_ROWS: tuple[tuple[str, str, str, str], ...] = (
      "Windows: mitmdump.exe 경로 PATH 등록 후 동일 명령"),
 )
 P12_DOCTOR_HINTS: dict[str, str] = {name: hint for name, _purpose, _platform, hint in P12_DOCTOR_ROWS}
-HOOKS_PACKAGE_MISSING = "후킹 패키지(xraygun.hooks) 없음 → 설치 상태 확인 (pip install --force-reinstall xraygun)"
-TRAFFIC_PACKAGE_MISSING = "트래픽 패키지(xraygun.flows) 없음 → 설치 상태 확인 (pip install --force-reinstall xraygun)"
-DEVICEPROXY_MISSING = "기기 프록시 모듈(xraygun.deviceproxy) 없음 → 설치 상태 확인 (pip install --force-reinstall xraygun)"
+HOOKS_PACKAGE_MISSING = "후킹 패키지(xraygun.hooks) 없음 → 설치 상태 확인 (x-raygun 폴더에서 pip install --force-reinstall --no-deps -e .)"
+TRAFFIC_PACKAGE_MISSING = "트래픽 패키지(xraygun.flows) 없음 → 설치 상태 확인 (x-raygun 폴더에서 pip install --force-reinstall --no-deps -e .)"
+DEVICEPROXY_MISSING = "기기 프록시 모듈(xraygun.deviceproxy) 없음 → 설치 상태 확인 (x-raygun 폴더에서 pip install --force-reinstall --no-deps -e .)"
 HOOKS_DISABLED_HINT = "후킹 서비스 비활성 (hooks.enabled: false) → xraygun.yaml 의 hooks.enabled: true"
 TRAFFIC_DISABLED_HINT = "트래픽 분석 비활성 (traffic.enabled: false) → xraygun.yaml 의 traffic.enabled: true"
 IOS_CLI_UNSUPPORTED = "iOS 는 CLI 설정 미지원 → xraygun proxy guide --ios 로 수동 절차 확인"
 # ca check --ssh (iOS 탈옥 기기 신뢰 저장소 확인, xraygun.deviceproxy_ios)
-DEVICEPROXY_IOS_MISSING = "iOS 신뢰 저장소 모듈(xraygun.deviceproxy_ios) 없음 → 설치 상태 확인 (pip install --force-reinstall xraygun)"
+DEVICEPROXY_IOS_MISSING = "iOS 신뢰 저장소 모듈(xraygun.deviceproxy_ios) 없음 → 설치 상태 확인 (x-raygun 폴더에서 pip install --force-reinstall --no-deps -e .)"
 IOS_SSH_HINT = ("탈옥 기기 SSH 확인: xraygun ca check --ssh root@<기기 IP> [--ssh-key <개인 키>] → 신뢰 저장소(TrustStore.sqlite3) 사본으로 "
                 "등록·전체 신뢰 판정 (백업·파일 시스템 덤프에서 꺼낸 사본은 --db <파일>)")
 SSH_OPTION_ORPHAN = "--ssh-key·--ssh-user 는 --ssh 와 함께 지정 (예: xraygun ca check --ssh root@192.168.0.20 --ssh-key <개인 키>)"
@@ -149,13 +156,13 @@ SSH_DEMO_UNSUPPORTED = "--ssh 는 시뮬레이션 프로젝트(--demo)에서 미
 DB_ANDROID_UNSUPPORTED = "--db 는 iOS 신뢰 저장소(TrustStore.sqlite3) 사본 전용 → Android 는 adb 로 확인 (xraygun ca check)"
 SSH_DB_CONFLICT = "--ssh 와 --db 는 함께 지정 불가 → 기기 직접 확인은 --ssh, 백업·덤프 사본 확인은 --db"
 YES_ORPHAN = "--yes 는 iOS 신뢰 저장소 판정(--ssh·--db)의 세션 기록 전용 (예: xraygun ca check --db TrustStore.sqlite3 --yes)"
-IOS_RECORD_SKIPPED_NONINTERACTIVE = "세션 기록 생략 (비대화형 입력, 확인 질의 불가) → --yes 로 재실행 또는 xraygun flows session update --ca-trust {trust}"
+IOS_RECORD_SKIPPED_NONINTERACTIVE = "세션 기록 생략 (비대화형 입력, 확인 질의 불가) → --yes 로 재실행 또는 {command}"
 IOS_RECORD_CONFIRM = "활성 캡처 세션에 ca_trust={trust} 기록 (iOS 신뢰 저장소 판정, 서버 {server})"
 IOS_CA_AUTO_UNSUPPORTED = "iOS 는 --ca-trust auto 미지원 → 인증서 신뢰 설정(전체 신뢰) 확인 후 --ca-trust system|none 지정"
 CA_FILE_UNSET = "traffic.ca_file 미설정 → --ca-trust 를 직접 지정 또는 ca_file 설정 (Burp cacert.der, Caido ca.crt)"
 CA_FILE_REQUIRED = ("프록시 CA 파일 미지정 → --file 로 경로 지정 또는 traffic.ca_file 설정 "
                     "(mitmproxy 기본값은 홈 디렉터리의 .mitmproxy/mitmproxy-ca-cert.pem, Burp cacert.der, Caido ca.crt)")
-TECHNIQUE_NOTE = "우회 스크립트 적용 → 관련 항목(NETWORK-06, RESILIENCE-01/02/18, AUTH-04) 판정 보류"
+TECHNIQUE_NOTE = "우회 스크립트 적용 → 우회한 보호 기능을 보는 항목은 적용하는 동안 판정 보류"
 PROBE_CONFIRM = "프로브 스크립트는 런타임 보호가 있는 앱을 종료시킬 수 있음 → 관측 완료 후 실행 (계속: y)"
 SESSION_LADDER: tuple[str, ...] = (
     "1) CA 미설치 상태로 캡처 → NETWORK-04",
@@ -189,6 +196,10 @@ MITMPROXY_DEFAULT_CA = Path.home() / ".mitmproxy" / "mitmproxy-ca-cert.pem"
 
 # status 표: 비고 열은 기본적으로 한 줄(말줄임)로 표시하고 --wide 에서만 전체를 접어 보여 준다.
 # STATUS_FIXED_WIDTH 는 비고·항목 외 열(ID 13, 심각도 6, 방식 9, 상태 12, 최근 점검 14)과 7개 열의 셀 패딩(14) 합계.
+STORE_ROWS = 100                            # xraygun store 가 표마다 보이는 행 수 (--full 은 전체)
+STORE_PAGE = 1000                           # GET /api/stores/table, /api/stores/values 한 번에 받는 행 수
+STORE_ALL_ROWS = 200                        # xraygun store --all 이 보이는 행 수 (--full 은 전체)
+STORE_POLL = 0.5                            # 저장소를 읽는 동안 상태 확인 주기(초)
 STATUS_NOTE_LIMIT = 120
 STATUS_NOTE_LIMIT_WIDE = 400
 STATUS_NOTE_MIN_WIDTH = 24
@@ -260,6 +271,17 @@ class _Parser(argparse.ArgumentParser):
         raise CliError(f"{argparse_error_ko(message)}\n{self.format_usage().rstrip()}")
 
 
+def _seconds(value: str) -> float:
+    """시간(초) 값 검사. nan 과 inf 도 float 로 읽히지만 기다리는 시간으로는 쓸 수 없다."""
+    try:
+        seconds = float(value)
+    except ValueError:
+        seconds = -1.0
+    if 0 <= seconds < 1e9:
+        return seconds
+    raise argparse.ArgumentTypeError(f"0 이상의 시간(초)이 아닌 값 {value!r}")
+
+
 def _demo_platform(value: str) -> str:
     """--demo [PLATFORM] 값 검사. --demo 바로 뒤의 위치 인자(파일·이름)를 플랫폼으로 삼키는 argparse 특성을 안내한다."""
     text = str(value).strip().lower()
@@ -288,20 +310,33 @@ def _oserror_ko(e: OSError) -> str:
 # report.escape_controls 로 \xNN 표기로 바꾼다 (줄바꿈·탭 유지). 표 셀은 SafeTable, 한 줄 출력은 _one_line.
 
 
-def _json_text(data: Any) -> str:
+def _json_text(data: Any, indent: int | None = 2) -> str:
     """--json 출력: json.dumps 가 남기는 C1·DEL·양방향 서식 문자도 \\u 표기로 (JSON 값은 같고 단말에는 제어 문자가 닿지 않는다)."""
-    text = json.dumps(data, ensure_ascii=False, indent=2)
+    text = json.dumps(data, ensure_ascii=False, indent=indent)
     return CONTROL_CHARS_RX.sub(lambda m: f"\\u{ord(m.group(0)):04x}", text)
 
 
+def _write(text: str) -> None:
+    """stdout 에 바로 쓴다. Windows 는 닫힌 파이프(| head)를 EINVAL 로 알리므로 BrokenPipeError 로 바꿔 main 이 조용히 끝내게 한다."""
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as e:
+        if e.errno != errno.EINVAL:
+            raise
+        raise BrokenPipeError(errno.EPIPE, "stdout 파이프 닫힘") from e
+
+
 EVENT_LINE_LIMIT = 2000                   # 후킹 이벤트·플로우 한 줄 출력 상한 (문자)
+PAGE_CHUNK = 200                          # 화면을 나누어 출력하는 줄 수
+SHORT_COLUMN, LONG_COLUMN = 20, 12        # 표에서 줄이지 않는 열의 폭, 긴 글이 든 열을 줄일 수 있는 최소 폭
 
 
 class SafeTable(Table):
-    """문자열 셀을 escape_controls 로 정리하는 rich Table (서버·앱 유래 값이 표 셀로 단말에 닿는 경로 차단)."""
+    """문자열 셀을 escape_controls 로 정리하는 rich Table (서버·앱 유래 값이 표 셀로 단말에 닿는 경로 차단). 탭은 rich 가 폭을 잘못 재어 뒤의 글자를 잘라 내므로 빈칸으로 바꾼다."""
 
     def add_row(self, *renderables: Any, **kwargs: Any) -> None:  # type: ignore[override]
-        super().add_row(*(escape_controls(r) if isinstance(r, str) else r for r in renderables), **kwargs)
+        super().add_row(*(escape_controls(r).expandtabs() if isinstance(r, str) else r for r in renderables), **kwargs)
 
 
 class _Console(Console):
@@ -324,7 +359,8 @@ def _console(stderr: bool = False) -> Console:
             width = int(os.environ.get("COLUMNS") or 160)
         except ValueError:
             width = 160
-    return _Console(file=stream, width=width, markup=False, emoji=False, highlight=False, soft_wrap=False)
+    # 단말이 아닌 출력에 FORCE_COLOR 를 쓰면 rich 가 Windows 콘솔 API 로 색을 보내 파일에는 색도 표시도 남지 않음 → ANSI 코드로 출력
+    return _Console(file=stream, width=width, markup=False, emoji=False, highlight=False, soft_wrap=False, legacy_windows=None if is_tty else False)
 
 
 class IO:
@@ -341,24 +377,58 @@ class IO:
 
     def raw(self, text: str) -> None:
         safe = escape_controls(text)
-        sys.stdout.write(safe if safe.endswith("\n") else safe + "\n")
-        sys.stdout.flush()
+        _write(safe if safe.endswith("\n") else safe + "\n")
 
     def json(self, data: Any) -> None:
-        sys.stdout.write(_json_text(data) + "\n")
-        sys.stdout.flush()
+        _write(_json_text(data) + "\n")
 
     def table(self, table: Table) -> None:
-        self.out.print(table)
+        """표 출력. 폭이 모자라면 긴 글이 든 열만 줄이고, 그래도 넘치면 긴 열을 행 아래에 적는다 (어느 열도 사라지지 않는다)."""
+        sizes = [_column_size(c) for c in table.columns]
+        if _fit_columns(table, sizes, self.out.width):
+            return self.out.print(table)
+        page = self.new_page(width=self.out.width)
+        page.stacked(_plain(table.title), [(_plain(c.header), full, full > least) for c, (full, least) in zip(table.columns, sizes)],
+                     [[[(s.text, s.style or "") for s in cell.render(self.out)] if isinstance(cell, Text) else [(str(cell), "")] for cell in row]
+                      for row in zip(*(c.cells for c in table.columns))])
+        self.page(page)
+        self.say("")
+
+    def new_page(self, args: argparse.Namespace | None = None, *, width: int | None = None) -> cli_views.Page:
+        """화면 한 벌. 단말이면 그 폭에 맞추고, 파일이나 다른 명령으로 넘길 때는 COLUMNS 를 지정한 경우에만 줄을 나눈다."""
+        tty = self.out.is_terminal
+        server, project = getattr(args, "server", DEFAULT_SERVER), getattr(args, "project", None)
+        suffix = dict.fromkeys(("status", "vulns", "vuln", "store", "manual", "run", "set"), f" --server {server}") if server != DEFAULT_SERVER else {}
+        suffix["values"] = f" --server {server}"            # values 는 주소를 적지 않으면 프로젝트 파일에서 서버를 찾는다
+        if project:
+            suffix["dump"] = f" -p {shlex.quote(project) if os.name != 'nt' else project if ' ' not in project else chr(34) + project + chr(34)}"
+        return cli_views.Page(width or (self.out.width if tty or os.environ.get("COLUMNS") else None), plain=not tty or self.out.no_color or self.out.color_system is None,
+                              full=bool(getattr(args, "full", False)), suffix=suffix)
+
+    def page(self, page: cli_views.Page) -> None:
+        if page.plain:
+            return self.raw(page.text)
+        for start in range(0, len(page.lines), PAGE_CHUNK):         # 긴 표를 Text 하나로 만들면 rich 가 느려진다
+            lines = page.lines[start:start + PAGE_CHUNK]
+            text = Text(no_wrap=True, overflow="ignore")
+            for line in lines:
+                for part, style in line:
+                    text.append(part, style or None)
+                text.append("\n")
+            self.out.print(text, soft_wrap=True, end="")
 
     # stderr 진단(오류·경고·안내)은 메시지 하나 = 물리 줄 하나 (soft wrap): 경로·주소·명령이 든 진단이 대부분이라 콘솔 폭 줄바꿈은
     # 복사한 경로·명령을 끊고 로그·grep 에서 메시지를 가른다 (설정 경고 '후킹 스크립트 디렉터리 없음: <경로> → xraygun hooks init 으로 생성').
 
     def error(self, msg: str) -> None:
-        self.err.print(Text(f"오류: {escape_controls(msg)}", style="bold red"), soft_wrap=True)
+        self.err.print(Text(f"오류: {escape_controls(msg)}", style="bold"), soft_wrap=True)
 
     def warn(self, msg: str) -> None:
-        self.err.print(Text(escape_controls(msg), style="yellow"), soft_wrap=True)
+        self.err.print(Text(escape_controls(msg)), soft_wrap=True)
+
+    def raw_values(self) -> None:
+        """값 원문이 나오는 명령의 경고 한 줄 (stderr: --json·리포트의 stdout 은 그대로)."""
+        self.warn(RAW_VALUES_WARNING)
 
     def note(self, msg: str) -> None:
         """안내 줄을 stderr 로 (--json 출력의 stdout 을 JSON 만으로 유지할 때)."""
@@ -371,6 +441,43 @@ def _table(title: str | None, *columns: str, **kwargs: Any) -> Table:
     for col in columns:
         t.add_column(col, overflow="fold")
     return t
+
+
+def _plain(cell: Any) -> str:
+    return cell.plain if isinstance(cell, Text) else str(cell or "")
+
+
+def _column_size(column: Any) -> tuple[int, int]:
+    """열의 (내용 전체가 보이는 폭, 줄일 수 있는 최소 폭). 짧은 열은 줄이지 않는다. min_width 를 정한 열은 그 폭까지, 그 밖의 긴 글은 낱말이 갈라지지 않는 폭까지 줄인다."""
+    lines = [line for cell in column.cells for line in _plain(cell).split("\n")]
+    content, head = max(map(cell_len, lines), default=0), _plain(column.header)
+    if column.max_width is not None:
+        content = min(content, column.max_width)
+    named = cell_len(head) if column.no_wrap else max(map(cell_len, head.split()), default=0)
+    if column.min_width is not None:
+        least = min(content, max(column.min_width, named))
+    elif column.no_wrap or content <= SHORT_COLUMN:
+        least = content
+    else:
+        least = max(LONG_COLUMN, min(SHORT_COLUMN, max((cell_len(word) for line in lines for word in line.split()), default=0)))
+    return max(content, named), max(least, named)
+
+
+def _fit_columns(table: Table, sizes: Sequence[tuple[int, int]], width: int) -> bool:
+    """표의 열 폭을 정한다. rich 는 모자란 폭을 모든 열에서 똑같이 빼서 시각이나 상태처럼 짧은 열이 빈칸이 된다. 한 줄에 담을 수 없으면 False."""
+    headers = [cell_len(_plain(c.header)) for c in table.columns]
+    if sum(max(full, head) for (full, _), head in zip(sizes, headers)) + 3 * len(sizes) + 1 <= width:
+        return True
+    widths, room = [full for full, _ in sizes], width - 2 * len(sizes) - 1          # 열 사이 두 칸
+    if sum(least for _, least in sizes) > room:
+        return False
+    while sum(widths) > room:
+        k = max((k for k, (_, least) in enumerate(sizes) if widths[k] > least), key=lambda k: widths[k])
+        widths[k] -= 1
+    table.padding = (0, 1, 0, 0)
+    for column, w in zip(table.columns, widths):
+        column.width = w
+    return True
 
 
 def _status_text(status: str) -> Text:
@@ -452,10 +559,12 @@ def _announce_server(cfg: ProjectConfig, io: IO) -> str:
     url = cfg.server_url
     if is_loopback_host(cfg.host) and not is_wildcard_host(cfg.host):
         io.say(f"대시보드: {url}", style="bold", soft_wrap=True)
+        io.raw_values()
         return url
     listen = cfg.listen_address
     io.say(f"대시보드: {url}" + (f" (수신 주소 {listen})" if url != f"http://{listen}" else ""), style="bold", soft_wrap=True)
-    io.warn(f"주의: {listen} 바인딩 → 인증 없는 대시보드가 네트워크에 노출됨, 신뢰할 수 있는 망에서만 사용")
+    io.warn(f"주의: {listen} 바인딩 → 인증 없는 대시보드와 증적 원문이 네트워크에 노출됨, 신뢰할 수 있는 망에서만 사용")
+    io.raw_values()
     return url
 
 
@@ -541,8 +650,11 @@ def _make_hooks_service(cfg: ProjectConfig) -> Any:
     if factory is None:
         return None
     kwargs: dict[str, Any] = {"evidence_dir": _evidence_dir(cfg), "project_dir": cfg.base_dir}
-    if "markers" in inspect.signature(factory).parameters:
+    accepted = inspect.signature(factory).parameters
+    if "markers" in accepted:
         kwargs["markers"] = list(getattr(cfg.traffic, "pii_markers", None) or [])
+    if "mask_mode" in accepted:
+        kwargs["mask_mode"] = cfg.traffic.mask_mode
     return factory(cfg.target, cfg.hooks, **kwargs)
 
 
@@ -575,7 +687,7 @@ def _server_marker_dir(cfg: ProjectConfig) -> Path:
     """표식 파일 디렉터리: state_file 이 있는 디렉터리(.xraygun/), state_file 이 없으면 증적 디렉터리의 상위.
 
     증적 디렉터리 안에는 두지 않는다: 그 안의 파일은 서버가 GET /evidence/<상대 경로> 로 전부 제공하므로 표식(pid·주소)이 증적처럼
-    내려받히고 README 의 '증적 디렉터리에는 증적만' 규칙과도 어긋난다."""
+    내려받히고 증적 디렉터리에는 증적만 둔다는 규칙과도 어긋난다."""
     state_path = cfg.state_path
     if state_path:
         return Path(state_path).parent
@@ -695,7 +807,9 @@ def _require_traffic_service(cfg: ProjectConfig) -> Any:
 def _build_engine(cfg: ProjectConfig, *, run_on_start: bool):
     """엔진 생성: engine 옵션과 후킹·트래픽 서비스(make_hooks/make_traffic, 비활성·패키지 없음이면 None)·설정 경고를 Engine 이 받는
     인자만 골라 전달한다. 후킹 서비스는 카탈로그를 먼저 만들어 엔진의 자동 연결(_autobind_hooks)이 스크립트 목록을 볼 수 있게 한다."""
+    from .dump.service import DumpService
     from .engine import Engine
+    from .stores.service import StoreService
 
     checklist = _load_checklist(cfg.checklist)
     accepted = inspect.signature(Engine.__init__).parameters
@@ -706,7 +820,8 @@ def _build_engine(cfg: ProjectConfig, *, run_on_start: bool):
     if callable(builder):
         builder()
     _connect_hook_feed(hooks_svc, traffic_svc)
-    extra = {"hooks": hooks_svc, "traffic": traffic_svc, "warnings": list(getattr(cfg, "warnings", None) or [])}
+    extra = {"hooks": hooks_svc, "traffic": traffic_svc, "dumps": DumpService(cfg), "stores": StoreService(cfg, hooks=hooks_svc, traffic=traffic_svc),
+             "watch_stores": cfg.stores.watch, "values": known.Keeper.of(cfg), "warnings": list(getattr(cfg, "warnings", None) or [])}
     options.update({k: v for k, v in extra.items() if k in accepted})
     return Engine(checklist, cfg.target, project_name=cfg.name, state_path=cfg.state_path, run_on_start=run_on_start, **options)
 
@@ -749,6 +864,9 @@ def _service_lines(engine: Any) -> list[str]:
 
 # --------------------------------------------------------------------------- REST 보조
 
+OLD_SERVER = "서버가 이 명령을 지원하지 않는 버전 → 서버를 이 버전의 'xraygun serve' 로 다시 시작"
+
+
 def _request(server: str, method: str, path: str, **kwargs: Any) -> httpx.Response:
     from .client import sync_client
 
@@ -768,6 +886,8 @@ def _request(server: str, method: str, path: str, **kwargs: Any) -> httpx.Respon
             detail = body.get("detail", detail)
             issues = [i for i in (body.get("issues") or []) if isinstance(i, dict)]
         message = f"서버 응답 오류 {r.status_code}: {detail}"
+        if r.status_code == 404 and detail == "Not Found" and path.startswith(("/api/stores", "/api/manual", "/api/values")):      # 이 버전의 404 는 한국어로 이유를 적는다
+            message = OLD_SERVER
         if issues:
             message += "\n" + "\n".join(issue_line(i) for i in issues)
         raise CliError(message, status=r.status_code, detail=str(detail), issues=issues)
@@ -865,12 +985,29 @@ def _print_config_warnings(cfg: ProjectConfig, io: IO) -> None:
         io.warn(f"설정 경고: {warning}")
 
 
+def _read_saved_state(engine: Any, io: IO) -> None:
+    """서버와 TUI 를 띄우기 전에 상태 파일을 읽고 트래픽 기록 파일을 읽을 수 있는지 본다: 읽지 못하면 한 줄 오류로 끝내고, 복원하지 못한 판정은 로그와
+    함께 표준 오류에도 알린다."""
+    from .savefile import StateFileError
+
+    store = getattr(engine.traffic, "store", None)
+    try:
+        notes = engine.read_state()
+        if store is not None:
+            store.check_files()
+    except StateFileError as e:
+        raise CliError(str(e)) from e
+    for note in notes:
+        io.warn(f"경고: {note}")
+
+
 def cmd_serve(args: argparse.Namespace, io: IO) -> int:
     cfg = _load_cfg(args, host=args.host, port=args.port)
     _check_bind(cfg.host, cfg.port)
     _refuse_duplicate_server(cfg)
     _print_config_warnings(cfg, io)
     engine = _build_engine(cfg, run_on_start=cfg.run_on_start and not args.no_run_on_start)
+    _read_saved_state(engine, io)
     from .server import create_app, make_uvicorn_server
 
     app = create_app(engine)
@@ -911,7 +1048,7 @@ def _raise_sigterm_exit(signum: int, frame: Any) -> None:
 def _sigterm_as_exit() -> Iterator[None]:
     """serve·start 실행 중 SIGTERM(kill, systemd·docker stop, 시험의 terminate())을 SystemExit(143)로 바꾼다. uvicorn 은 정상 종료를 마친 뒤
     받은 신호를 원래 처리기로 다시 보내는데, 기본 처리기(SIG_DFL)면 프로세스가 finally(서버 표식 삭제)를 거치지 않고 끝나 .server.json 이
-    남았다 (FINAL-FIX-1 잔여 1). start 에서는 내장 서버 작업(tui._serve_guard)이 이 SystemExit 를 받아 TUI 를 종료 코드 143 으로 닫는다.
+    남았다 (FINAL-FIX-1 잔여 1). start 에서는 내장 서버 작업(XraygunApp._serve_guard)이 이 SystemExit 를 받아 TUI 를 종료 코드 143 으로 닫는다.
     주 스레드가 아니거나 신호를 바꿀 수 없는 환경에서는 아무것도 하지 않는다."""
     try:
         previous = signal.signal(signal.SIGTERM, _raise_sigterm_exit)
@@ -938,6 +1075,7 @@ def cmd_start(args: argparse.Namespace, io: IO) -> int:
     _refuse_duplicate_server(cfg)
     _print_config_warnings(cfg, io)
     engine = _build_engine(cfg, run_on_start=cfg.run_on_start and not args.no_run_on_start)
+    _read_saved_state(engine, io)
     from .client import InProcessClient
     from .server import create_app, make_uvicorn_server
 
@@ -988,7 +1126,7 @@ def format_event(event: dict[str, Any], min_level: str = "info") -> str | None:
     if kind == "item":
         it = event.get("item") or {}
         st = it.get("state") or {}
-        status = st.get("status", "pending")
+        status = "running" if it.get("running") else st.get("status", "pending")
         level = LEVEL_BY_STATUS.get(status, "info")
         if not allowed(level):
             return None
@@ -1135,7 +1273,7 @@ async def _watch(server: str, min_level: str, timeout: float | None) -> None:
         async for ev in client.events():
             line = format_event(ev, min_level)
             if line:
-                print(escape_controls(line), flush=True)
+                _write(escape_controls(line) + "\n")
 
     try:
         if timeout:
@@ -1152,6 +1290,7 @@ async def _watch(server: str, min_level: str, timeout: float | None) -> None:
 def cmd_watch(args: argparse.Namespace, io: IO) -> int:
     import websockets
 
+    io.raw_values()
     try:
         asyncio.run(_watch(args.server, args.level, args.timeout))
     except KeyboardInterrupt:
@@ -1170,11 +1309,14 @@ def cmd_watch(args: argparse.Namespace, io: IO) -> int:
 # --------------------------------------------------------------------------- 명령: status
 
 def _kpi_line(summary: dict[str, Any]) -> str:
-    c = summary.get("counts") or {}
-    return (f"진행률 {summary.get('progress', 0.0) * 100:.0f}% ({summary.get('done', 0)}/{summary.get('applicable', 0)}) | "
+    """결과 항목의 수. 수동 점검표의 항목은 섞지 않고 뒤에 따로 적는다."""
+    shown, listed = summary.get("results") or summary, summary.get("manual_list") or {}
+    c, done, applicable = shown.get("counts") or {}, shown.get("done", 0), shown.get("applicable", 0)
+    return (f"진행률 {done / applicable * 100 if applicable else 0:.0f}% ({done}/{applicable}) | "
             f"양호 {c.get('pass', 0)} | 취약 {c.get('fail', 0)} (상 {summary.get('fail_high', 0)}) | "
             f"확인필요 {c.get('review', 0)} | 미점검 {c.get('pending', 0)} | 점검중 {c.get('running', 0)} | "
-            f"해당없음 {c.get('na', 0)} | 오류 {c.get('error', 0)}")
+            f"해당없음 {c.get('na', 0)} | 오류 {c.get('error', 0)}"
+            + (f" | 수동 점검표 {listed['total']}개 중 {listed['left']}개 남음" if listed.get("total") else ""))
 
 
 def _filter_items(items: list[dict[str, Any]], *, group: str | None = None, status: str | None = None,
@@ -1191,10 +1333,29 @@ def _filter_items(items: list[dict[str, Any]], *, group: str | None = None, stat
 
 
 def cmd_status(args: argparse.Namespace, io: IO) -> int:
+    """점검 결과 요약. --group, --status, --wide 는 항목을 한 줄씩 적은 표."""
     snap = _get_json(args.server, "/api/snapshot")
+    _check_groups(snap["checklist"], args.group)
     if args.json:
-        io.json(snap)
+        io.json({**snap, "items": _filter_items(snap["items"], group=args.group, status=_resolve_status(args.status, manual=False) if args.status else None)})
+        io.raw_values()
         return 0
+    if args.group or args.status or args.wide:
+        return _status_table(args, io, snap)
+    _need_findings(snap["items"][:1], "lane")
+    page = io.new_page(args)
+    cli_views.status(page, snap, _stores_if_any(args.server))
+    io.page(page)
+    return 0
+
+
+def _need_findings(items: Iterable[dict[str, Any]], key: str) -> None:
+    """근거를 정리해 보내지 않는 이전 버전 서버이면 오류. 그대로 그리면 근거를 찾지 못한 항목처럼 보인다."""
+    if any(key not in it for it in items):
+        raise CliError(OLD_SERVER)
+
+
+def _status_table(args: argparse.Namespace, io: IO, snap: dict[str, Any]) -> int:
     status = _resolve_status(args.status, manual=False) if args.status else None
     t = snap.get("target") or {}
     io.say(f"프로젝트: {snap.get('project', '')} / 체크리스트: {snap['checklist']['name']} (v{snap['checklist']['version']})", style="bold")
@@ -1205,11 +1366,11 @@ def cmd_status(args: argparse.Namespace, io: IO) -> int:
     if not items:
         io.say("표시할 항목 없음 (필터 조건 확인)")
         return 0
-    for g in snap["checklist"]["groups"]:
-        gi = [it for it in items if it.get("group") == g["id"]]
+    parts = [(f"{g.get('title', g['id'])} ({g['id']})", [it for it in items if it.get("group") == g["id"] and not cli_views.listed(it)]) for g in snap["checklist"]["groups"]]
+    for title, gi in [*parts, ("수동 점검표 (도구가 판단할 수 없어 직접 확인할 항목)", [it for it in items if cli_views.listed(it)])]:
         if not gi:
             continue
-        table = _table(f"{g.get('title', g['id'])} ({g['id']})", "ID", "항목", "심각도", "방식", "상태", "최근 점검", "비고")
+        table = _table(title, "ID", "항목", "심각도", "방식", "상태", "최근 점검", "비고")
         table.columns[0].no_wrap = True
         table.columns[4].no_wrap = True
         table.columns[5].no_wrap = True
@@ -1219,10 +1380,13 @@ def cmd_status(args: argparse.Namespace, io: IO) -> int:
             note_col.no_wrap = True
             note_col.overflow = "ellipsis"
             note_col.max_width = _status_note_width(io.out.width)
+            note_col.min_width = LONG_COLUMN
         for it in gi:
             st = it.get("state") or {}
-            running = it.get("running")
-            status_cell = _status_text("running") if running else _status_text(st.get("status", "pending"))
+            now = st.get("status", "pending")
+            status_cell = _status_text(now)
+            if it.get("running") and now != "running":
+                status_cell.append(" (점검중)", style="dim")
             if st.get("locked"):
                 status_cell.append(" (고정)", style="dim")
             table.add_row(it["id"], it.get("title", ""), SEVERITY_KO.get(it.get("severity"), it.get("severity", "")),
@@ -1232,6 +1396,400 @@ def cmd_status(args: argparse.Namespace, io: IO) -> int:
         io.table(table)
     io.say(f"항목 {len(items)}개 표시" + (f" (그룹 {args.group})" if args.group else "")
            + (f" (상태 {STATUS_KO.get(status, status)})" if status else ""))
+    return 0
+
+
+# --------------------------------------------------------------------------- 명령: vulns / vuln
+
+def _whole_top(item: dict[str, Any]) -> dict[str, Any] | None:
+    """목록의 대표 값은 서버가 120자로 줄여 보낸다 → 같은 근거 줄에서 전체 값을 다시 찾는다."""
+    from . import findings
+
+    top = item.get("top")
+    if not top:
+        return None
+    rows = findings.rows(item, item.get("state") or {})
+    row = next((r for r in rows if r["exposed"] == top["exposed"] and r["name"].startswith(top["name"]) and top["value"] in r["value"]), None)
+    return {**top, "value": row["value"], "spans": row["spans"]} if row else top
+
+
+VULNS_KEYS = ("id", "group", "title", "headline", "risk", "severity", "suspect", "finding_count", "exposed_count", "top")
+
+
+def _check_groups(checklist: dict[str, Any], wanted: str | None) -> None:
+    """--group 에 없는 분류가 있으면 오류. 그대로 두면 잘못 적은 분류가 '취약 0건' 으로 보인다."""
+    groups = {str(g["id"]).upper(): g for g in checklist["groups"]}
+    wrong = [g.strip() for g in (wanted or "").split(",") if g.strip() and g.strip().upper() not in groups]
+    if wrong or wanted is not None and not wanted.strip(", "):
+        raise CliError(f"없는 분류: {', '.join(wrong) or '(빈 값)'} → 쓸 수 있는 분류: " + ", ".join(f"{k}({cli_views.area(g)})" for k, g in groups.items()))
+
+
+def cmd_vulns(args: argparse.Namespace, io: IO) -> int:
+    wanted = "all" if args.status.strip().lower() in ("all", "전체") else _resolve_status(args.status, manual=False)
+    snap = _get_json(args.server, "/api/snapshot")
+    _need_findings(snap["items"], "lane")
+    _check_groups(snap["checklist"], args.group)
+    items = cli_views.ordered(_filter_items(snap.get("items", []), group=args.group))
+    items = [{**it, "top": _whole_top(it)} for it in items if wanted == "all" or cli_views.status_of(it) == wanted]
+    if args.json:                                           # 수동 점검표의 항목도 모두 싣고 lane 으로 구분한다
+        io.json({"status": wanted, "count": len(items), "items": [
+            {**{k: it.get(k) for k in VULNS_KEYS}, "status": cli_views.status_of(it), "locked": bool((it.get("state") or {}).get("locked")),
+             "note": (it.get("state") or {}).get("note") or "", "lane": it.get("lane")} for it in items]})
+    else:
+        page = io.new_page(args)
+        cli_views.vulns(page, snap, items, wanted)
+        io.page(page)
+    if any(it["top"] for it in items):
+        io.raw_values()
+    return 0
+
+
+def _get_item(server: str, item_id: str) -> dict[str, Any]:
+    """GET /api/items/{id}. 없는 번호이면 쓸 수 있는 번호를 함께 알린다."""
+    item_id = item_id.strip().upper()
+    try:
+        if item_id.strip("."):                              # 빈 번호와 점만 있는 번호는 다른 주소가 된다
+            return _get_json(server, f"/api/items/{quote(item_id, safe='')}")
+    except CliError as e:
+        if e.status != 404:
+            raise
+    ids = [str(it["id"]) for it in _get_json(server, "/api/items")]
+    near = [i for i in ids if i.rpartition("-")[0] == item_id.partition("-")[0]]
+    raise CliError(f"없는 항목: {item_id or '(빈 번호)'} → " + (f"쓸 수 있는 번호: {near[0]}부터 {near[-1]}" if near else "'xraygun vulns all' 로 번호 확인"))
+
+
+def cmd_vuln(args: argparse.Namespace, io: IO) -> int:
+    item = _get_item(args.server, args.item)
+    _need_findings([item], "findings")
+    if args.json:
+        io.json(item)
+        io.raw_values()
+        return 0
+    refs = [ref["path"] for r in item.get("findings") or [] if (ref := r.get("ref")) and ref.get("tab") == "stores"]
+    stores = (_stores_if_any(args.server) or {}).get("stores") or [] if refs else []
+    store = next((s["id"] for path in refs for s in stores for f in s["files"] if f["path"] == path), "" if stores else None)
+    page = io.new_page(args)
+    cli_views.vuln(page, item, cli_views.area({"id": item.get("group"), "title": item.get("group_title")}), store)
+    io.page(page)
+    if item.get("findings"):
+        io.raw_values()
+    return 0
+
+
+# --------------------------------------------------------------------------- 명령: store / manual
+
+def _stores_if_any(server: str) -> dict[str, Any] | None:
+    """저장소 목록. 저장소 기능이 없는 서버이면 None (다른 화면은 저장소 없이 그린다)."""
+    try:
+        return _get_json(server, "/api/stores")
+    except CliError as e:
+        if e.status is None:
+            raise
+        return None
+
+
+def _read_stores(server: str, io: IO, *, again: bool) -> dict[str, Any]:
+    """저장소 목록. 아직 읽지 않았거나 다시 읽으라고 하면 읽기를 시작하고 끝날 때까지 기다린다."""
+    data = _get_json(server, "/api/stores")
+    first = after = data["rev"]
+    if again or data["state"] == "idle":
+        asked = _request(server, "POST", "/api/stores/refresh").json()
+        first = asked["rev"]
+        after = first + (1 if asked["state"] == "reading" else 2)          # 읽기를 시작할 때와 끝낼 때 한 번씩 오른다
+        io.note("저장소 읽는 중")
+    told = time.monotonic()
+    while data["state"] == "reading" or data["rev"] < after:
+        time.sleep(STORE_POLL)
+        data = _get_json(server, "/api/stores")
+        if data["rev"] < first or data["state"] == "idle":  # 처음 상태로 돌아감: 기다리던 읽기는 끝나지 않는다
+            raise CliError("저장소 읽기가 끝나기 전에 멈춤 (서버가 다시 시작됨 또는 변경 확인을 끔) → 명령을 다시 실행")
+        done = data.get("progress") or {}
+        if done.get("total") and time.monotonic() - told > 2:
+            told = time.monotonic()
+            io.note(f"저장소 읽는 중: 파일 {done['done']}/{done['total']}")
+    return data
+
+
+def _pick_store(data: dict[str, Any], name: str) -> dict[str, Any]:
+    """저장소 하나: 짧은 이름(prefs)이나 화면에 보이는 이름(SharedPreferences). 이름은 앞부분만 적어도 된다."""
+    wanted, stores = name.strip().lower(), data["stores"]
+    tests: tuple[Callable[[dict[str, Any]], bool], ...] = (
+        lambda s: wanted in (s["id"], s["name"].lower()), lambda s: wanted in re.split(r",\s*", s["name"].lower()), lambda s: s["name"].lower().startswith(wanted))
+    if wanted and (found := next((s for test in tests for s in stores if test(s)), None)):
+        return found
+    raise CliError(f"없는 저장소: {name} → 쓸 수 있는 이름: {', '.join(s['id'] for s in stores)}")
+
+
+def _pick_tables(info: dict[str, Any], name: str | None) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """저장소의 (파일, 표) 목록. name 은 파일이나 표의 이름이며, 같은 이름이 없으면 그 글자가 든 이름을 모두 고른다."""
+    pairs = [(f, t) for f in info["files"] for t in f["tables"]]
+    if not name:
+        return pairs
+    wanted = name.strip().lower()
+    names = lambda f, t: [n.lower() for n in (t["id"], t["name"], f["name"], f["path"], cli_views.table_title(f, t["name"])) if n]
+    found = [p for p in pairs if wanted in names(*p)] or [p for p in pairs if any(wanted in n for n in names(*p))]
+    if not found:
+        have = ", ".join(cli_views.table_title(f, t["name"]) for f, t in pairs[:20]) + (f" 외 {len(pairs) - 20}개" if len(pairs) > 20 else "")
+        raise CliError(f"없는 표: {name} → " + (f"{info['name']} 의 표: {have}" if pairs else f"{info['name']} 에 표로 읽은 파일 없음"))
+    return found
+
+
+def _store_table(server: str, table_id: str, *, find: str = "", exposed: bool = False, limit: int | None = None, newest: int = 0) -> dict[str, Any]:
+    """표 하나의 행. limit 이 None 이면 전체. newest 는 새로 저장된 행을 그 수만큼 찾을 때까지만 뒤에서부터 받는다."""
+    table: dict[str, Any] = {}
+    rows: list[dict[str, Any]] = []
+    while True:
+        params = {"id": table_id, "q": find, "exposed": str(exposed).lower(), "offset": len(rows), "limit": min(STORE_PAGE, limit or STORE_PAGE), "desc": str(bool(newest)).lower()}
+        table = _request(server, "GET", "/api/stores/table", params=params).json()
+        rows += table["rows"]
+        if not table["rows"] or len(rows) >= (limit or table["total"]) or newest and sum(r["fresh"] for r in rows) >= newest:
+            break
+    table["rows"] = [r for r in rows if r["fresh"]] if newest else rows
+    _fill_values(server, table)
+    return table
+
+
+def _exported(server: str, table_id: str) -> list[list[str]]:
+    """표의 CSV 내보내기. 첫 줄은 열 이름, n 번 줄은 n 번 행."""
+    csv.field_size_limit(1 << 24)
+    text = _request(server, "GET", "/api/stores/export", params={"id": table_id}).content.decode("utf-8-sig")
+    return list(csv.reader(textio.StringIO(text, newline="")))
+
+
+def _fill_values(server: str, table: dict[str, Any]) -> None:
+    """서버가 2,000자에서 자른 값을 채운다."""
+    _fill_cells(server, table["id"], [(r["n"], k, c) for r in table["rows"] for k, c in enumerate(r["cells"]) if c["cut"]])
+
+
+def _fill_cells(server: str, table_id: str, cells: Sequence[tuple[int, int, dict[str, Any]]]) -> None:
+    """(행 번호, 열, 칸) 의 값을 CSV 내보내기에서 채운다 (칸마다 요청하지 않게 표에 한 번). 그 사이 바뀐 행은 cut 을 남긴다."""
+    lines = _exported(server, table_id) if cells else []
+    for n, k, cell in cells:
+        text = lines[n][k] if n < len(lines) and k < len(lines[n]) else ""
+        text = next((t for t in (text, text[1:]) if t.startswith(cell["v"])), "")       # 수식 방지용 ' 가 붙은 값은 떼고 비교
+        if text:
+            cell["v"], cell["cut"] = text, False
+
+
+def _all_values(server: str, *, store: str, find: str, marked: bool, limit: int | None) -> dict[str, Any]:
+    """모든 저장소의 값을 이은 목록 (GET /api/stores/values). limit 이 None 이면 전체. 여러 번에 나누어 받는 사이 저장소가 바뀌면 자리가 밀리므로 처음부터 다시 받는다."""
+    for last in (False, False, True):
+        rows: list[dict[str, Any]] = []
+        notes: dict[str, None] = {}                         # 쪽마다 다를 수 있는 안내를 겹치지 않게 모은다
+        at, rev, moved = 0, None, False
+        while True:
+            size = min(STORE_PAGE, limit - at) if limit else STORE_PAGE
+            page = _request(server, "GET", "/api/stores/values", params={"offset": at, "limit": size, "q": find, "store": store, "marked": str(marked).lower()}).json()
+            moved, rev = moved or rev not in (None, page["rev"]), page["rev"]
+            rows += page["rows"]
+            if page["note"]:
+                notes[page["note"]] = None
+            at += size                                      # 다시 읽지 못한 파일의 행은 빠져서 오므로 받은 수가 아니라 요청한 수만큼 옮긴다
+            if moved and not last or at >= min(limit or page["total"], page["total"]):
+                break
+        if not moved:
+            break
+    if moved:
+        notes["받는 동안 저장소가 바뀌어 겹치거나 빠진 행이 있을 수 있음"] = None
+    cut: dict[str, list[tuple[int, int, dict[str, Any]]]] = {}
+    for r in rows:
+        for c in (c for c in r["cells"] if c["cut"]):
+            cut.setdefault(r["ref"]["table"], []).append((r["ref"]["row"], c["col"], c))
+    for table_id, cells in cut.items():
+        _fill_cells(server, table_id, cells)
+    return {"total": page["total"], "rev": page["rev"], "note": ", ".join(notes), "rows": rows}
+
+
+def cmd_store(args: argparse.Namespace, io: IO) -> int:
+    find = (args.find or "").strip()
+    if args.find is not None and not find:
+        raise CliError("빈 검색어 → --find 뒤에 찾을 글자 지정")
+    if args.csv and (args.json or args.watch):
+        raise CliError("--csv 는 --json, --watch 와 함께 지정 불가")
+    if args.timeout is not None and not args.watch:
+        raise CliError("--timeout 은 --watch 와 함께 지정")
+    if args.all and (args.table or args.csv or args.watch):
+        raise CliError("--all 은 표 이름, --csv, --watch 와 함께 지정 불가 → 표 하나는 --all 없이 xraygun store db users 처럼 지정")
+    data = _read_stores(args.server, io, again=args.refresh)
+    info = _pick_store(data, args.store) if args.store else None
+    if args.all:
+        return _store_all(args, io, data, info, find)
+    if args.csv:
+        if info is None:
+            raise CliError("내보낼 저장소 지정 필요 → 예: xraygun store db users --csv users.csv")
+        return _store_csv(args, io, info, find)
+    if args.watch:
+        return _store_watch(args, io, data, find)
+    failed = 1 if data["state"] == "error" else 0
+    if info is None and not find and not args.exposed:
+        if args.json:
+            io.json(data)
+        else:
+            page = io.new_page(args)
+            cli_views.stores(page, _get_json(args.server, "/api/snapshot"), data, _get_json(args.server, "/api/manual")["entries"])
+            io.page(page)
+        return failed
+    limit = None if args.full or args.json else STORE_ROWS
+    picked: list[tuple[dict[str, Any], list[tuple[dict[str, Any], dict[str, Any]]]]] = []
+    for s in [info] if info else data["stores"]:
+        sheets = [(f, _store_table(args.server, t["id"], find=find, exposed=args.exposed, limit=limit)) for f, t in _pick_tables(s, args.table) if t["exposed"] or not args.exposed]
+        picked.append((s, [(f, t) for f, t in sheets if t["total"] or not (find or args.exposed)]))
+    if args.json:
+        io.json({"store": info, "find": find, "exposed": args.exposed, "tables": [t for _, sheets in picked for _, t in sheets]})
+    else:
+        filters = _store_filters(args, find)
+        page = io.new_page(args)
+        if info:
+            cli_views.store(page, info, picked[0][1], _get_json(args.server, "/api/manual")["entries"], filters, whole=not args.table)
+        else:
+            cli_views.matches(page, [(s, sheets) for s, sheets in picked if sheets], filters)
+        io.page(page)
+    if any(sheets for _, sheets in picked):
+        io.raw_values()
+    return failed
+
+
+def _store_filters(args: argparse.Namespace, find: str) -> str:
+    return ", ".join(t for t in ("표시된 값이 있는 행만" if args.exposed else "", f"찾는 글자 '{single_line(find)}'" if find else "") if t)
+
+
+def _store_all(args: argparse.Namespace, io: IO, data: dict[str, Any], info: dict[str, Any] | None, find: str) -> int:
+    """--all: 저장소와 표를 하나씩 열지 않고 모든 값을 이어서 본다. 로그는 맨 뒤에 온다."""
+    got = _all_values(args.server, store=info["id"] if info else "", find=find, marked=args.exposed, limit=None if args.full or args.json else STORE_ALL_ROWS)
+    if args.json:                                           # mark 는 values mark --name 에 그대로 쓰는 이름
+        rows = [{**r, "cells": [{**c, "mark": cli_views.mark_name(r, c)} for c in r["cells"]]} for r in got["rows"]]
+        io.json({"store": info["id"] if info else None, "find": find, "exposed": args.exposed, **got, "rows": rows})
+    else:
+        page = io.new_page(args)
+        cli_views.values(page, got, {s["id"]: s["kind"] for s in data["stores"]}, single_line(info["name"]) if info else "모든 저장소의 값", _store_filters(args, find))
+        io.page(page)
+    if got["rows"]:
+        io.raw_values()
+    return 1 if data["state"] == "error" else 0
+
+
+def _store_csv(args: argparse.Namespace, io: IO, info: dict[str, Any], find: str) -> int:
+    """표 하나를 CSV 로 저장한다. 거르지 않으면 서버가 만든 파일 그대로."""
+    pairs = _pick_tables(info, args.table)
+    if len(pairs) != 1:
+        raise CliError("CSV 로 저장할 표 하나 지정 필요 → " + (f"{info['id']} 의 표: {', '.join(cli_views.table_title(f, t['name']) for f, t in pairs)}" if pairs else "표로 읽은 파일 없음"))
+    file, meta = pairs[0]
+    if find or args.exposed:
+        table, lines = _store_table(args.server, meta["id"], find=find, exposed=args.exposed), _exported(args.server, meta["id"])
+        out = textio.StringIO(newline="")
+        csv.writer(out).writerows([lines[0], *(lines[r["n"]] for r in table["rows"] if r["n"] < len(lines))])
+        count, body = table["total"], out.getvalue().encode("utf-8-sig")
+    else:
+        count, body = meta["shown"], _request(args.server, "GET", "/api/stores/export", params={"id": meta["id"]}).content
+    path = Path(args.csv)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+    except OSError as e:
+        raise CliError(f"CSV 저장 실패: {_oserror_ko(e)}") from e
+    io.say(f"CSV 저장: {path} ({cli_views.table_title(file, meta['name'])}, {count:,}행, {len(body):,} bytes)", soft_wrap=True)
+    io.raw_values()
+    return 0
+
+
+def _store_watch(args: argparse.Namespace, io: IO, data: dict[str, Any], find: str) -> int:
+    """--watch: 앱을 쓰는 동안 새로 생기거나 바뀐 행을 이어서 보인다. 저장소 이벤트가 오면 새 행이 있는 표만 다시 받는다."""
+    seen: dict[str, Counter[tuple[str, ...]]] = {}
+    turned_on = not data["watch"]
+    page_args = argparse.Namespace(**{**vars(args), "project": None})
+
+    def look(show: bool) -> None:
+        nonlocal turned_on
+        now = _get_json(args.server, "/api/stores")
+        if show and not now["watch"]:                       # 다른 화면이나 명령에서 끈 경우
+            _request(args.server, "POST", "/api/stores/watch", json={"on": True})
+            turned_on = True
+            io.note("변경 확인이 꺼져 있어 다시 켬")
+        for s in [_pick_store(now, args.store)] if args.store else now["stores"]:
+            for f, t in _pick_tables(s, args.table) if s["files"] or not args.table else ():
+                table = _store_table(args.server, t["id"], find=find, exposed=args.exposed, newest=t["fresh"]) if t["fresh"] else {"rows": []}
+                before, seen[t["id"]] = seen.get(t["id"], Counter()), Counter(tuple(c["v"] for c in r["cells"]) for r in table["rows"])
+                left = seen[t["id"]] - before
+                rows = []
+                for r in reversed(table["rows"]):
+                    key = tuple(c["v"] for c in r["cells"])
+                    if left[key] > 0:
+                        left[key] -= 1
+                        rows.append(r)
+                if not show or not rows:
+                    continue
+                if args.json:
+                    for r in rows:
+                        _write(_json_text({"at": now_iso(), "store": s["id"], "path": f["path"], "table": t["name"], "n": r["n"],
+                                           "cells": [{"name": c["name"], **{k: v[k] for k in ("v", "x", "t")}} for c, v in zip(table["cols"], r["cells"])]}, None) + "\n")
+                else:
+                    page = io.new_page(page_args)
+                    cli_views.changes(page, f, table, rows)
+                    io.page(page)
+
+    look(False)                                             # 이미 새 행으로 표시된 것은 시작할 때 보이지 않는다
+    if turned_on:
+        _request(args.server, "POST", "/api/stores/watch", json={"on": True})
+    io.raw_values()
+    io.note(f"새로 생기거나 바뀐 행을 이어서 출력 ({data['interval']:g}초마다 확인), 끝내려면 Ctrl+C")
+    try:
+        return _run_follow(args.server, want=("stores", "snapshot"), timeout=args.timeout, printer=lambda ev: look(True) if ev.get("state") != "reading" else None, io=io)
+    finally:
+        if turned_on:
+            with contextlib.suppress(CliError):
+                _request(args.server, "POST", "/api/stores/watch", json={"on": False})
+
+
+def _manual_items(snap: dict[str, Any]) -> list[dict[str, Any]]:
+    """수동 점검표의 항목과 확인 방법(how). 확인 방법은 이 버전의 항목 설명에서 읽는다 (스냅샷에는 싣지 않음)."""
+    from . import knowledge
+
+    platform = str((snap.get("target") or {}).get("platform") or "android")
+    return [{**it, "how": (knowledge.explain(str(it["id"]), platform) or {}).get("retest") or ""} for it in snap["items"] if cli_views.listed(it)]
+
+
+def cmd_manual(args: argparse.Namespace, io: IO) -> int:
+    """직접 확인할 것: 수동 점검표의 항목과 도구가 읽지 못하는 저장소."""
+    data = _get_json(args.server, "/api/manual")
+    entries = [{"no": n, **m} for n, m in enumerate(data["entries"], 1)]
+    saving = args.result is not None or args.note is not None
+    if not args.entry:
+        if saving:
+            raise CliError("결과를 저장할 번호 필요 → 예: xraygun manual 9 --result fail --note \"비고\"")
+        snap = _get_json(args.server, "/api/snapshot")
+        items = _manual_items(snap)
+        if args.json:
+            left = sum(not cli_views.checked(it) for it in items)
+            io.json({**data, "entries": entries, "checklist": {"total": len(items), "left": left, "items": [
+                {**{k: it.get(k) for k in ("id", "group", "title", "headline", "severity", "finding_count", "how")}, "status": cli_views.status_of(it),
+                 "locked": bool((it.get("state") or {}).get("locked")), "note": (it.get("state") or {}).get("note") or ""} for it in items]}})
+        else:
+            page = io.new_page(args)
+            cli_views.manuals(page, snap, entries, items, [it for it in snap["items"] if it.get("manual_list") and not cli_views.listed(it)])
+            io.page(page)
+        return 0
+    wanted = args.entry.strip().lower()
+    entry = next((m for m in entries if wanted in (str(m["no"]), m["id"])), None)
+    if entry is None and re.fullmatch(r"[a-z_]+-\d+", wanted):                 # 수동 점검표의 항목
+        if saving:
+            raise CliError(f"점검 항목의 결과는 set 으로 저장 → xraygun set {wanted.upper()} {'pending' if args.result == 'none' else args.result or 'pass'} --note \"비고\"")
+        args.item = args.entry
+        return cmd_vuln(args, io)
+    if entry is None:
+        raise CliError(f"없는 번호: {args.entry} → 1부터 {len(entries)}, 목록은 xraygun manual")
+    if saving:                                              # 하나만 지정하면 다른 하나는 저장된 값을 유지
+        body = {"result": entry["result"] if args.result is None else None if args.result == "none" else args.result, "note": entry["note"] if args.note is None else args.note}
+        entry = {"no": entry["no"], **_request(args.server, "POST", f"/api/manual/{quote(entry['id'], safe='')}", json=body).json()}
+    if args.json:
+        io.json(entry)
+    elif saving:
+        io.say(f"저장: {entry['no']}번 {entry['name']} → {STATUS_KO.get(entry['result'] or '', '판정 없음')}" + (f", 비고: {_one_line(entry['note'], 200)}" if entry["note"] else ""))
+        io.say("점검 항목의 판정은 바뀌지 않음" + (f" → 바꾸려면 xraygun set {entry['items'][0]} {entry['result']}" if entry["result"] and entry["items"] else ""), soft_wrap=True)
+    else:
+        titles = {it["id"]: cli_views.headline(it) for it in _get_json(args.server, "/api/items")}
+        page = io.new_page(args)
+        cli_views.manual(page, entry["no"], entry, data["tools"], titles)
+        io.page(page)
     return 0
 
 
@@ -1279,7 +1837,7 @@ def cmd_run(args: argparse.Namespace, io: IO) -> int:
             _request(args.server, "POST", f"/api/items/{item_id}/run", params={"unlock": "true"} if unlock else None)
         except CliError as e:
             if e.status == 409:
-                io.error(f"{item_id}: {e.detail} → --include-locked 지정 시 잠금 해제 후 실행")
+                io.error(f"{item_id}: 직접 정한 판정이 고정되어 있어 실행하지 않음 → 고정을 풀고 다시 점검하려면 --include-locked 추가")
             else:
                 io.error(f"{item_id}: {e}")
             rc = 1
@@ -1289,8 +1847,17 @@ def cmd_run(args: argparse.Namespace, io: IO) -> int:
 
 
 def _enrich_report_snapshot(server: str, snap: dict[str, Any]) -> dict[str, Any]:
-    """report --json: 서버의 캡처 세션 목록(/api/flows/sessions)과 호스트 인벤토리(/api/flows/hosts)를 스냅샷 traffic 에 덧붙인다
-    (서버의 /api/report.md 가 report.enrich_snapshot 으로 하는 것과 같은 보강, §8.6 세션 표·호스트 표). 조회 실패는 무시한다."""
+    """report --json: 서버의 캡처 세션 목록(/api/flows/sessions)과 호스트 인벤토리(/api/flows/hosts)를 스냅샷 traffic 에, 직접 확인한
+    저장소(/api/manual)와 덤프 목록(/api/dumps)을 스냅샷에 덧붙인다 (서버의 /api/report.md 가 report.enrich_snapshot 으로 하는 것과 같은
+    보강, §8.6 세션 표·호스트 표). 조회 실패는 무시한다."""
+    def listed(path: str, key: str) -> list[dict[str, Any]] | None:
+        try:
+            return _get_json(server, path)[key]
+        except CliError:                                    # 그 기능이 없는 서버 → 보고서에서 그 부분만 빠진다
+            return None
+
+    checked = listed("/api/manual", "entries")
+    snap = enrich_snapshot(snap, dumps=listed("/api/dumps", "dumps"), stores=None if checked is None else [m for m in checked if m["result"] or m["note"]])
     traffic = snap.get("traffic") if isinstance(snap, dict) else None
     if not isinstance(traffic, dict):
         return snap
@@ -1335,21 +1902,28 @@ def _annotate_report_pins(server: str, snap: dict[str, Any]) -> None:
 
 def cmd_report(args: argparse.Namespace, io: IO) -> int:
     if args.format == "json":
-        from .report import render_json
-
+        if args.sections is not None:
+            raise CliError("--sections 는 Markdown 보고서 전용 → --format md 로 실행")
         text = render_json(_enrich_report_snapshot(args.server, _get_json(args.server, "/api/snapshot")))
     else:
-        text = _request(args.server, "GET", "/api/report.md").text
+        try:
+            sections = section_ids(args.sections)
+        except ValueError as e:
+            raise CliError(str(e)) from e
+        text = _request(args.server, "GET", "/api/report.md", params={} if args.sections is None else {"sections": ",".join(sections)}).text
+        if len(sections) < len(SECTIONS) and "\n- 실은 내용: " not in text:      # 절을 고르지 못하는 이전 버전 서버는 전체를 보낸다
+            raise CliError("서버가 --sections 를 지원하지 않는 버전 → 서버를 이 버전의 'xraygun serve' 로 다시 시작")
     if args.output:
         path = Path(args.output)
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
         except OSError as e:
-            raise CliError(f"리포트 저장 실패: {e}") from e
-        io.say(f"리포트 저장: {path} ({args.format}, {len(text.encode('utf-8'))} bytes)", soft_wrap=True)
-        return 0
-    io.raw(text)
+            raise CliError(f"보고서 저장 실패: {e}") from e
+        io.say(f"보고서 저장: {path} ({args.format}, {len(text.encode('utf-8'))} bytes)", soft_wrap=True)
+    else:
+        io.raw(text)
+    io.raw_values()
     return 0
 
 
@@ -1358,6 +1932,7 @@ def cmd_report(args: argparse.Namespace, io: IO) -> int:
 def cmd_items(args: argparse.Namespace, io: IO) -> int:
     checklist = _checklist_for(args)
     payloads = [dict(it.to_dict(), group_title=checklist.group_title(it.group)) for it in checklist.items]
+    _check_groups(checklist.to_dict(), args.group)
     items = _filter_items(payloads, group=args.group, platform=args.platform)
     if args.json:
         io.json({"checklist": checklist.to_dict(), "items": items})
@@ -1593,6 +2168,7 @@ def cmd_pull(args: argparse.Namespace, io: IO) -> int:
         raise CliError(f"APK 추출은 Android 대상에서만 지원 (현재 platform: {t.platform})")
     try:
         from .checks.adb import AdbError, android_user, base_apk, build_artifact, decompile, is_config_split, pull_apk
+        from .cli_devices import write_target
     except ImportError as e:
         raise CliError(f"APK 추출 보조 함수(xraygun.checks.adb.pull_apk / decompile)를 불러올 수 없음: {e}") from e
 
@@ -1606,6 +2182,10 @@ def cmd_pull(args: argparse.Namespace, io: IO) -> int:
         raise CliError(f"adb 사용 불가: {why}")
     if getattr(args, "list", False):
         return _pull_list(adb, user, io, as_json=bool(getattr(args, "json", False)))
+    if getattr(args, "json", False) and getattr(args, "update", False):
+        raise CliError("--json 과 --update 는 함께 쓸 수 없음 → --update 로 설정을 고친 뒤 --json 으로 다시 실행")
+    if getattr(args, "update", False) and cfg.demo:
+        raise CliError("--update 는 프로젝트 설정 파일(-p FILE)이 있을 때만 사용 가능")
     if not t.package:
         raise CliError("target.package (패키지명) 미설정 → xraygun pull --list 로 설치 패키지를 확인해 기재")
     out_dir = Path(args.out) if args.out else _default_pull_dir(cfg)
@@ -1698,14 +2278,13 @@ def cmd_pull(args: argparse.Namespace, io: IO) -> int:
         for m in rel_manifests:
             io.say(f"      - {m}", soft_wrap=True)
     if args.update:
-        if cfg.demo:
-            raise CliError("--update 는 프로젝트 설정 파일(-p FILE)이 있을 때만 사용 가능")
         values: dict[str, Any] = dict(rel)
         if rel_manifests:
             values["extra"] = {"manifests": rel_manifests}
-        path = update_project_target(args.project or DEFAULT_PROJECT_FILE, values)
+        path = Path(args.project or DEFAULT_PROJECT_FILE)
+        kept = write_target(path, values)
         keys = list(rel) + (["extra.manifests"] if rel_manifests else [])
-        io.say(f"설정 파일 갱신: {path} (target.{', target.'.join(keys)}) - YAML 재직렬화로 주석은 유지되지 않음", soft_wrap=True)
+        io.say(f"설정 파일 갱신: {path} (target.{', target.'.join(keys)}){'' if kept else ' - YAML 재직렬화로 주석은 유지되지 않음'}", soft_wrap=True)
     else:
         io.say("설정 반영: 위 값을 xraygun.yaml 의 target 에 기재하거나 --update 옵션으로 자동 갱신")
     return 0
@@ -1747,10 +2326,10 @@ def doctor_rows(cfg: ProjectConfig | None) -> list[dict[str, Any]]:
 
             backend = make_ios(t.device)
             ok, why = backend.available()
-            rows.append({"component": "iOS 기기", "purpose": "libimobiledevice 연결 상태 (target.device)", "platform": "ios",
+            rows.append({"component": "iOS 기기", "purpose": "iOS 연결 상태 (target.device)", "platform": "ios",
                          "installed": ok, "status": ("연결됨 (시뮬레이션)" if t.device == "demo" else "연결됨") if ok else "미연결",
                          "detail": backend.description if ok else f"{backend.description}: {why}",
-                         "hint": "" if ok else "USB 연결 후 기기에서 신뢰 설정, 'idevice_id -l' 로 UDID 확인, 시뮬레이션은 target.device: demo"})
+                         "hint": "" if ok else "USB 연결 후 기기에서 신뢰 설정, xraygun devices 로 연결 상태와 UDID 확인, 시뮬레이션은 target.device: demo"})
         monitor = _engine_options(cfg)
         rows.append({"component": "기기 모니터", "purpose": "기기 연결 상태 감시 주기 (engine.device_poll, 서버 실행 중 동작)",
                      "platform": t.platform, "installed": True, "status": f"{monitor['device_poll']}초 주기",
@@ -1980,7 +2559,7 @@ def _android_proxy_rows(cfg: ProjectConfig) -> list[dict[str, Any]]:
         return rows
     trust = str(check.get("ca_trust") or "unknown")
     label = {"system": f"시스템({check.get('effective_dir')})", "user": "사용자", "none": "미설치", "unknown": "확인 불가"}[trust]
-    lines = [str(line) for line in (check.get("lines") or [])]
+    lines = _name_session_server(cfg, check.get("lines") or [])
     # 표에는 판정 줄만 (저장소별 확인 줄 전체는 표 아래 '상세' 블록과 --json 의 lines 에)
     verdict = next((line for line in lines if line.startswith("CA 신뢰 판정")), lines[-1] if lines else "")
     verdict = verdict.split(" → ", 1)[0]            # 조치 부분(세션 기록 명령)은 상세 블록에만
@@ -2043,8 +2622,10 @@ def cmd_doctor(args: argparse.Namespace, io: IO) -> int:
             if explicit:
                 raise
     rows = doctor_rows(cfg)
+    from . import devices
+    found = devices.scan(cfg.target if cfg else None)
     if args.json:
-        io.json({"project": cfg.to_dict() if cfg else None, "rows": rows})
+        io.json({"project": cfg.to_dict() if cfg else None, "rows": rows, "devices": found})
         return 0
     title = "진단 환경 점검"
     if cfg:
@@ -2056,7 +2637,7 @@ def cmd_doctor(args: argparse.Namespace, io: IO) -> int:
     table = _table(title, *headers)
     table.columns[0].no_wrap = True
     for r in rows:
-        style = "green" if r["installed"] else ("yellow" if cfg is None or r["platform"] != cfg.target.platform else "red")
+        style = "" if r["installed"] else ("dim" if cfg is None or r["platform"] != cfg.target.platform else "bold")
         cells = [r["component"], r["purpose"], r["platform"], Text(r["status"], style=style)]
         if show_detail:
             cells.append(r["detail"])
@@ -2067,11 +2648,16 @@ def cmd_doctor(args: argparse.Namespace, io: IO) -> int:
         io.say("상세", style="bold")
         for r in detailed:
             for line in r["lines"]:
-                io.say(f"  {r['component']}: {line}")
+                io.say(f"  {r['component']}: {line}", soft_wrap=True)
     missing = [r["component"] for r in rows if not r["installed"]]
     inactive = [r["component"] for r in rows if str(r.get("status") or "").startswith("비활성")]
+    io.say(f"연결된 기기 {len(found['devices'])}대 (자세히: xraygun devices)", style="bold")
+    for d in found["devices"]:
+        io.say(f"  {devices.summary(d)}", soft_wrap=True)
+    for line in [p["message"] for p in found["problems"]] + found["hints"] + [d["message"] for d in found["devices"] if d["message"]]:
+        io.say(f"  {line}", soft_wrap=True)
     if cfg is None:
-        io.say("기기 연결 상태는 프로젝트 설정(-p FILE 또는 --demo)이 있을 때 점검")
+        io.say("점검 대상 기기의 사용자, 프록시, 후킹 상태는 프로젝트 설정(-p FILE 또는 --demo)이 있을 때 점검")
     io.say(IOS_TOOLS_PLATFORM_NOTE)
     if inactive:
         io.say(f"비활성 {len(inactive)}건: {', '.join(inactive)} → hooks.enabled / traffic.enabled 설정으로 활성화 (미설치 집계 제외)")
@@ -2304,9 +2890,8 @@ def _lint_targets(args: argparse.Namespace, cfg: ProjectConfig | None, mod: Any)
             raise CliError(f"스크립트 파일 없음: {p}")
         targets.append(("project", p))
     if not args.files:
-        if cfg is not None:
-            _seed_demo_scripts(cfg)
-            targets += [("project", Path(m.path)) for m in mod.scan_scripts(cfg.hooks.scripts_dir) if not m.disabled]
+        _seed_demo_scripts(cfg)
+        targets += [("project", Path(m.path)) for m in mod.scan_scripts(str(_scripts_dir(cfg))) if not m.disabled]
         if args.builtin:
             targets += [("builtin", Path(m.path)) for m in mod.builtin_catalog()]
     return targets
@@ -2355,7 +2940,7 @@ def cmd_hooks_lint(args: argparse.Namespace, io: IO) -> int:
             for issue in shown:
                 line = issue.line if issue.line is not None else "-"
                 io.say(f"{r.name}:{line}: {level_ko.get(issue.level, issue.level)}: {issue.message}",
-                       style="red" if issue.level == "error" else ("yellow" if issue.level == "warning" else None))
+                       style="bold" if issue.level == "error" else None)
         if compile_check is None:
             io.say("구문 검사 생략 (frida 미설치 또는 frida.attach(0) 불가) → 정규식 검사만 수행")
     failed = sum(1 for r in results if not r.ok)
@@ -2429,7 +3014,7 @@ class _CliBridge:
         self.logs.append((level, msg, item_id, category))
         if not self.quiet:
             self.io.say(f"[{datetime.now().strftime('%H:%M:%S')}] {level.upper():<5} {msg}",
-                        style="red" if level in ("error", "fail") else ("yellow" if level == "warn" else None))
+                        style=STATUS_STYLE["fail"] if level == "fail" else "bold" if level == "error" else None)
 
     async def publish(self, event: dict[str, Any]) -> None:
         self.published.append(event)
@@ -2609,6 +3194,7 @@ async def _hooks_run_async(svc: Any, bridge: _CliBridge, *, duration: float, scr
         errors.append(f"스크립트 적용 미완료 ({loaded}/{total}, 예산 {int(load_budget)}초 초과) → hooks.load_budget 상향 또는 스크립트 init 단축")
     else:
         errors.append(f"부착 실패: {status.get('state_ko') or status.get('state')} ({status.get('diagnostic') or status.get('detail') or '-'})")
+    observed = svc.status().get("state_ko")                 # 서비스를 멈추면 '미부착' 이 되므로 관찰을 끝낸 때의 상태를 표 제목에 쓴다
     bridge.mark_stop()
     try:
         await svc.stop()
@@ -2625,7 +3211,7 @@ async def _hooks_run_async(svc: Any, bridge: _CliBridge, *, duration: float, scr
         exc = task.exception() if not task.cancelled() else None
         if exc is not None:
             errors.append(f"서비스 오류: {type(exc).__name__}: {exc}")
-    return {"attached": attached, "status": svc.status(), "errors": errors}
+    return {"attached": attached, "status": svc.status(), "errors": errors, "state_ko": observed}
 
 
 def _hooks_run_rows(svc: Any, status: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2693,12 +3279,13 @@ def cmd_hooks_run(args: argparse.Namespace, io: IO) -> int:
         if evidence:
             io.say(f"증적: {evidence}", soft_wrap=True)
         return 1
-    state_ko = status.get("state_ko") or HOOK_STATE_KO.get(str(status.get("state")), status.get("state"))
+    state_ko = result.get("state_ko") or status.get("state_ko") or HOOK_STATE_KO.get(str(status.get("state")), status.get("state"))
     table = _table(f"관찰 결과 ({state_ko})", "스크립트", "관찰", "판정 메시지", "파일")
     table.columns[0].no_wrap = True
     for r in rows:
         table.add_row(r["name"], f"{r['events']}건" + (f" (오류 {r['errors']})" if r["errors"] else ""), "\n".join(r["verdicts"]) or "-", str(r["files"]))
     io.table(table)
+    io.raw_values()
     if evidence:
         io.say(f"증적: {evidence}", soft_wrap=True)
     for err in result["errors"]:
@@ -2721,7 +3308,7 @@ def _print_hook_status(status: dict[str, Any], io: IO, *, scripts_table: bool = 
     skew_text = f"시각 차이 {skew}ms" if skew is not None else "시각 차이 미측정"
     io.say(f"세션 {status.get('session_id') or '-'} / {restored_text} / 재부착 {status.get('reconnects', 0)}회 / {skew_text}")
     if status.get("diagnostic"):
-        io.say(f"진단: {status['diagnostic']}", style="yellow")
+        io.say(f"진단: {status['diagnostic']}", style="bold")
     if not scripts_table:
         return
     scripts = status.get("scripts") or []
@@ -2833,7 +3420,7 @@ def cmd_hooks_load(args: argparse.Namespace, io: IO) -> int:
     io.say(_script_entry_line(result))
     technique = result.get("mode") == "technique" or args.name in (result.get("bypass_active") or [])
     if technique:
-        io.say(TECHNIQUE_NOTE, style="yellow")
+        io.say(TECHNIQUE_NOTE, style="bold")
     return 0
 
 
@@ -2860,7 +3447,7 @@ def _confirm(io: IO, prompt: str) -> bool:
 
 def cmd_hooks_probe(args: argparse.Namespace, io: IO) -> int:
     if not args.yes and not _confirm(io, PROBE_CONFIRM):
-        io.say("프로브 실행 취소 (--yes 로 확인 생략)")
+        io.say("탐지 시험 취소 (--yes 로 확인 생략)")
         return 0
     status = _hook_post(args.server, "probe")
     if args.json:
@@ -2879,15 +3466,15 @@ def _hook_events_params(args: argparse.Namespace) -> dict[str, Any]:
     return params
 
 
-async def _follow_events(server: str, *, want: str, timeout: float | None, printer: Callable[[dict[str, Any]], None]) -> None:
-    """WS 이벤트 중 want 유형만 printer 로 넘긴다 (hooks events --follow / flows watch)."""
+async def _follow_events(server: str, *, want: tuple[str, ...], timeout: float | None, printer: Callable[[dict[str, Any]], None]) -> None:
+    """WS 이벤트 중 want 유형만 printer 로 넘긴다 (hooks events --follow / flows watch / store --watch)."""
     from .client import WsClient
 
     client = WsClient(server)
 
     async def consume() -> None:
         async for ev in client.events():
-            if ev.get("type") == want:
+            if ev.get("type") in want:
                 printer(ev)
 
     try:
@@ -2902,7 +3489,7 @@ async def _follow_events(server: str, *, want: str, timeout: float | None, print
         await client.close()
 
 
-def _run_follow(server: str, *, want: str, timeout: float | None, printer: Callable[[dict[str, Any]], None], io: IO) -> int:
+def _run_follow(server: str, *, want: tuple[str, ...], timeout: float | None, printer: Callable[[dict[str, Any]], None], io: IO) -> int:
     import websockets
 
     try:
@@ -2935,10 +3522,13 @@ def cmd_hooks_events(args: argparse.Namespace, io: IO) -> int:
                     continue
                 if wanted_item and wanted_item != ev.get("item") and wanted_item not in (ev.get("items") or []):
                     continue
-                print(hook_event_line(ev), flush=True)
+                _write(hook_event_line(ev) + "\n")
 
-        return _run_follow(args.server, want="hook_events", timeout=args.timeout, printer=printer, io=io)
+        io.raw_values()
+        return _run_follow(args.server, want=("hook_events",), timeout=args.timeout, printer=printer, io=io)
     payload = _request(args.server, "GET", "/api/hooks/events", params=params).json()
+    if payload.get("events"):
+        io.raw_values()
     if args.json:
         io.json(payload)
         return 0
@@ -3011,8 +3601,9 @@ def cmd_hooks(args: argparse.Namespace, io: IO) -> int:
 
 def _report_lines(report: dict[str, Any]) -> list[str]:
     kind = str(report.get("kind") or "")
-    lines = [f"{report.get('file')}: {report.get('imported', 0)}건 수락, 중복 {report.get('merged', 0)}, 거부 {report.get('invalid', 0)} "
-             f"({IMPORT_KIND_KO.get(kind, kind)})"]
+    assigned = int(report.get("assigned") or 0)
+    lines = [f"{report.get('file')}: {report.get('imported', 0)}건 수락, " + (f"세션에 넣음 {assigned}건, " if assigned else "")
+             + f"중복 {report.get('merged', 0)}, 거부 {report.get('invalid', 0)} ({IMPORT_KIND_KO.get(kind, kind)})"]
     notes = [str(n) for n in (report.get("notes") or [])]
     if kind == "burp_log" and not any("추정" in n for n in notes):
         notes.insert(0, "Burp 로그 형식 추정 해석 → 응답 매칭은 순서 기반, 실측 샘플로 검증 필요")
@@ -3056,23 +3647,23 @@ def cmd_flows_import(args: argparse.Namespace, io: IO) -> int:
             reports = asyncio.run(_import_offline(svc, args.files, kind=args.kind, session=args.session, responses=args.responses,
                                                   force=bool(getattr(args, "force", False))))
         except Exception as e:  # noqa: BLE001 - 서비스 거부 문구 그대로
-            detail = getattr(e, "detail", None) or str(e)
+            detail = getattr(e, "detail", None) or (_oserror_ko(e) if isinstance(e, OSError) else str(e))
             raise CliError(f"가져오기 실패: {detail}") from e
     else:
         for f in args.files:
             reports.append(_request(args.server, "POST", "/api/flows/import",
                                     json={"path": str(Path(f).resolve()), "kind": args.kind, "session": args.session,
-                                          "responses": args.responses, "force": bool(getattr(args, "force", False))}).json())
+                                          "responses": str(Path(args.responses).expanduser().resolve()) if args.responses else None, "force": bool(getattr(args, "force", False))}).json())
     rejected_only = [r for r in reports
-                     if int(r.get("imported") or 0) == 0 and int(r.get("merged") or 0) == 0 and int(r.get("invalid") or 0) > 0]
+                     if not any(int(r.get(k) or 0) for k in ("imported", "assigned", "merged")) and int(r.get("invalid") or 0) > 0]
     rc = 2 if rejected_only else 0
     if args.json:
         io.json(reports)
     else:
         for report in reports:
             _print_lines(io, _report_lines(report), soft_wrap=True)                # 첫 줄이 파일 경로
-        total = sum(int(r.get("imported") or 0) for r in reports)
-        io.say(f"가져오기 완료: 파일 {len(reports)}개, 플로우 {total}건"
+        total, assigned = (sum(int(r.get(k) or 0) for r in reports) for k in ("imported", "assigned"))
+        io.say(f"가져오기 완료: 파일 {len(reports)}개, 플로우 {total}건" + (f", 세션에 넣음 {assigned}건" if assigned else "")
                + (" (오프라인: 서버 미감지, 프로젝트 저장소에 직접 기록)" if offline else " → xraygun flows list 로 확인"))
     if rejected_only:
         rejected = sum(int(r.get("invalid") or 0) for r in rejected_only)
@@ -3112,18 +3703,21 @@ def _flow_filters(args: argparse.Namespace) -> dict[str, Any]:
 
 def cmd_flows_list(args: argparse.Namespace, io: IO) -> int:
     payload = _request(args.server, "GET", "/api/flows", params=_flow_filters(args)).json()
+    if payload.get("flows"):
+        io.raw_values()
     if args.json:
         io.json(payload)
         return 0
     rows = payload.get("flows") or []
-    table = _table(f"플로우 (총 {payload.get('total', len(rows))}건)", "시각", "종류", "메서드", "호스트", "경로", "상태", "TLS", "귀속", "플래그", "세션")
-    for column in table.columns:     # 행 1개 = 줄 1개: 폭이 모자라면 넓은 열(호스트·경로·플래그)부터 말줄임, 단어 중간 접힘 없음
+    table = _table(f"플로우 (총 {payload.get('total', len(rows))}건)", "ID", "시각", "종류", "메서드", "호스트", "경로", "상태", "TLS", "귀속", "플래그", "세션")
+    for column in table.columns:     # 행 1개 = 줄 1개: 폭이 모자라면 경로와 플래그만 말줄임, 단어 중간 접힘 없음
         column.no_wrap = True
         column.overflow = "ellipsis"
+    table.columns[5].min_width, table.columns[9].min_width = 7, 6
     for r in rows:
         kind = str(r.get("kind") or "")
         status = r.get("status")
-        table.add_row(_clock(r.get("ts")), FLOW_KIND_KO.get(kind, kind), str(r.get("method") or "-"), str(r.get("host") or "-"),
+        table.add_row(str(r.get("id") or "-"), _clock(r.get("ts")), FLOW_KIND_KO.get(kind, kind), str(r.get("method") or "-"), str(r.get("host") or "-"),
                       _one_line(r.get("path"), 60) or "-", str(status) if status is not None else ("실패" if r.get("tls_failed") else "-"),
                       str(r.get("tls_version") or "-"), FLOW_ATTR_KO.get(str(r.get("attr")), str(r.get("attr") or "-")),
                       ", ".join(str(t) for t in (r.get("tags") or [])) or "-", str(r.get("session") or "-"))
@@ -3135,6 +3729,8 @@ def cmd_flows_list(args: argparse.Namespace, io: IO) -> int:
 
 def cmd_flows_show(args: argparse.Namespace, io: IO) -> int:
     flow = _request(args.server, "GET", f"/api/flows/{args.flow_id}", params={"body": "full" if args.body else "preview"}).json()
+    if flow.get("mask_mode", "off") == "off":
+        io.raw_values()
     if args.json:
         io.json(flow)
         return 0
@@ -3236,12 +3832,13 @@ def cmd_flows_watch(args: argparse.Namespace, io: IO) -> int:
     def printer(event: dict[str, Any]) -> None:
         for row in event.get("added") or []:
             if isinstance(row, dict) and (not wanted or row.get("session") == wanted):
-                print(flow_row_line(row), flush=True)
+                _write(flow_row_line(row) + "\n")
         warning = (event.get("stats") or {}).get("warning")
         if warning:
-            print(escape_controls(f"[{_clock(event.get('ts'))}] 주의: {warning}"), flush=True)
+            _write(escape_controls(f"[{_clock(event.get('ts'))}] 주의: {warning}") + "\n")
 
-    return _run_follow(args.server, want="flows", timeout=args.timeout, printer=printer, io=io)
+    io.raw_values()
+    return _run_follow(args.server, want=("flows",), timeout=args.timeout, printer=printer, io=io)
 
 
 def _session_line(sess: dict[str, Any], platform: str | None = None) -> str:
@@ -3282,11 +3879,11 @@ def _resolve_auto_trust(args: argparse.Namespace, io: IO) -> dict[str, Any]:
         raise CliError(str(e)) from e
     adb = _adb_backend(cfg)
     check = dp.android_ca_check(adb, identity, state=dp.load_device_state(_evidence_dir(cfg)))
-    for line in check.get("lines") or []:
+    for line in _name_session_server(cfg, check.get("lines") or [], server=args.server):
         if getattr(args, "json", False):
             io.note(line)                               # --json: stdout 은 세션 JSON 만, 기기 확인 내용은 stderr
         else:
-            io.say(line)
+            io.say(line, soft_wrap=True)
     return {"ca_trust": check.get("ca_trust") or "unknown", "ca_hash": identity.hash, "ca_fingerprint": identity.sha256}
 
 
@@ -3346,7 +3943,7 @@ def cmd_flows_session(args: argparse.Namespace, io: IO) -> int:
         io.say(f"캡처 세션 시작: {_session_line(sess, platform)}", style="bold")
         _print_lines(io, SESSION_LADDER)
         if sess.get("platform") == "ios":
-            io.say(IOS_TRUST_REMINDER, style="yellow")
+            io.say(IOS_TRUST_REMINDER, style="bold")
         return 0
     if action == "stop":
         sess = _request(server, "POST", "/api/flows/session", json={"action": "stop", "id": args.session_id}).json()
@@ -3441,7 +4038,8 @@ def _ios_guide_lines(cfg: ProjectConfig | None, tool: str | None) -> list[str]:
     dp = _deviceproxy_module()
     tool_name = tool or (cfg.traffic.proxy_tool if cfg is not None else "mitmproxy")
     listen = cfg.traffic.proxy_listen if cfg is not None else None
-    return dp.ios_guidance(tool_name, listen=listen)
+    lines = dp.ios_guidance(tool_name, listen=listen)
+    return lines if cfg is None else _name_session_server(cfg, lines)
 
 
 def cmd_proxy_status(args: argparse.Namespace, io: IO) -> int:
@@ -3451,7 +4049,7 @@ def cmd_proxy_status(args: argparse.Namespace, io: IO) -> int:
         if args.json:
             io.json({"platform": cfg.target.platform, "manual": True, "lines": lines})
             return 0
-        _print_lines(io, lines)
+        _print_lines(io, lines, soft_wrap=True)
         return 0
     dp = _deviceproxy_module()
     adb = _adb_backend(cfg)
@@ -3470,7 +4068,7 @@ def cmd_proxy_status(args: argparse.Namespace, io: IO) -> int:
     for err in status.get("errors") or []:
         io.warn(err)
     if probe is not None:
-        io.say(probe.get("line") or "-", style="green" if probe.get("ok") else "yellow")
+        io.say(probe.get("line") or "-", style=None if probe.get("ok") else "bold")
     return 0
 
 
@@ -3528,7 +4126,7 @@ def cmd_proxy_probe(args: argparse.Namespace, io: IO) -> int:
     if args.json:
         io.json(result)
         return 0
-    io.say(result.get("line") or "-", style="green" if result.get("ok") else "yellow")
+    io.say(result.get("line") or "-", style=None if result.get("ok") else "bold")
     return 0 if result.get("ok") else 1
 
 
@@ -3577,7 +4175,7 @@ def addon_argv(cfg: ProjectConfig | None, *, phase: str = "capture", listen_host
              "--set", "xraygun_session=auto"]
     if traffic is not None and traffic.transport == "wireguard":
         parts += ["--mode", "wireguard"]
-    if traffic is not None and traffic.mask_mode and traffic.mask_mode != "full":
+    if traffic is not None and traffic.mask_mode and traffic.mask_mode != "off":
         parts += ["--set", f"xraygun_mask_mode={traffic.mask_mode}"]
     # 수집 토큰은 명령줄에 싣지 않는다: --set xraygun_token=$VAR 도 셸이 값을 펼쳐 프로세스 목록(ps, /proc/<pid>/cmdline)에 남는다.
     # 애드온은 xraygun_token 이 비면 환경 변수 XRAYGUN_INGEST_TOKEN 을 읽는다 (INGEST_TOKEN_NOTES 안내).
@@ -3596,7 +4194,7 @@ def cmd_proxy_addon_path(args: argparse.Namespace, io: IO) -> int:
     cfg = _optional_cfg(args)
     path = addon_path()
     if not path.is_file():
-        raise CliError(f"애드온 파일 없음: {path} → 설치 상태 확인 (pip install --force-reinstall xraygun)")
+        raise CliError(f"애드온 파일 없음: {path} → 설치 상태 확인 (x-raygun 폴더에서 pip install --force-reinstall --no-deps -e .)")
     listen_host = args.listen_host
     if listen_host is None and cfg is not None and cfg.traffic.transport in ("wifi", "wireguard") and cfg.traffic.listen_is_loopback:
         dp = None
@@ -3612,7 +4210,8 @@ def cmd_proxy_addon_path(args: argparse.Namespace, io: IO) -> int:
     if cfg is not None and cfg.traffic.ingest_token:
         notes.extend(INGEST_TOKEN_NOTES)
     if args.phase == "tls-floor":
-        notes.append("TLS 하향 단계: 캡처 세션에 --tls-floor-lowered 지정 (xraygun flows session start --tls-floor-lowered) → NETWORK-03 flow.tls 평가")
+        notes.append("TLS 하향 단계: 앱이 프록시 CA 를 신뢰하는 상태에서 캡처 세션에 --tls-floor-lowered 지정 "
+                     "(xraygun flows session start --ca-trust auto --tls-floor-lowered, iOS 는 --ca-trust system) → NETWORK-03 flow.tls 평가")
     if listen_host and cfg is not None and cfg.traffic.listen_is_loopback and listen_host != cfg.traffic.listen_host:
         notes.append(f"Wi-Fi/WireGuard 전송: 리스너를 {listen_host} 에 바인드 (traffic.proxy_listen 도 같은 주소로 지정 권고)")
     if args.json:
@@ -3632,7 +4231,7 @@ def cmd_proxy_guide(args: argparse.Namespace, io: IO) -> int:
     lines: list[str] = []
     addresses = dp.host_lan_addresses()
     if ios:
-        lines += dp.ios_guidance(tool, listen=cfg.traffic.proxy_listen if cfg is not None else None)
+        lines += _ios_guide_lines(cfg, tool)
     else:
         listen = cfg.traffic.proxy_listen if cfg is not None else "127.0.0.1:8080"
         port = cfg.traffic.listen_port if cfg is not None else 8080
@@ -3650,7 +4249,7 @@ def cmd_proxy_guide(args: argparse.Namespace, io: IO) -> int:
     if args.json:
         io.json({"ios": ios, "tool": tool, "lines": lines, "lan_addresses": addresses})
         return 0
-    _print_lines(io, lines)
+    _print_lines(io, lines, soft_wrap=True)
     return 0
 
 
@@ -3669,7 +4268,7 @@ def cmd_proxy(args: argparse.Namespace, io: IO) -> int:
 def cmd_ca_hash(args: argparse.Namespace, io: IO) -> int:
     dp = _deviceproxy_module()
     try:
-        identity = dp.ca_identity(args.file)
+        identity = dp.ca_identity(str(Path(args.file).expanduser()))
     except ValueError as e:
         raise CliError(str(e)) from e
     if args.json:
@@ -3729,6 +4328,8 @@ def _report_ios_trust(args: argparse.Namespace, cfg: ProjectConfig, io: IO, resu
     trust = str(result.get("ca_trust") or "unknown")
     decided = trust in ("system", "none")
     extra = {"ca_hash": identity.hash, "ca_fingerprint": identity.sha256}
+    *lines, record_command = _name_session_server(cfg, [*(result.get("lines") or []), result.get("record_command") or ""])
+    result = dict(result, lines=lines, record_command=record_command)
     if args.json:
         if getattr(args, "yes", False) and decided:
             result = dict(result, recorded=_record_session_trust(cfg, trust, extra))
@@ -3741,10 +4342,11 @@ def _report_ios_trust(args: argparse.Namespace, cfg: ProjectConfig, io: IO, resu
         _update_active_session_trust(cfg, io, trust, extra)
         return 0
     if not _stdin_interactive():  # 스크립트·파이프 실행: 질의에서 멈추지 않고 기록 명령만 안내
-        io.say(IOS_RECORD_SKIPPED_NONINTERACTIVE.format(trust=trust))
+        io.say(IOS_RECORD_SKIPPED_NONINTERACTIVE.format(command=_session_update_hint(running_project_server(cfg), trust)), soft_wrap=True)
         return 0
-    if not _confirm(io, IOS_RECORD_CONFIRM.format(trust=trust, server=cfg.server_url)):
-        io.say(f"세션 기록 생략 → xraygun flows session update --ca-trust {trust}")
+    server = running_project_server(cfg)
+    if not _confirm(io, IOS_RECORD_CONFIRM.format(trust=trust, server=server or cfg.server_url)):
+        io.say(f"세션 기록 생략 → {_session_update_hint(server, trust)}", soft_wrap=True)
         return 0
     _update_active_session_trust(cfg, io, trust, extra)
     return 0
@@ -3770,7 +4372,7 @@ def cmd_ca_check(args: argparse.Namespace, io: IO) -> int:
         if args.json:
             io.json({"platform": cfg.target.platform, "manual": True, "lines": lines})
             return 0
-        _print_lines(io, lines)
+        _print_lines(io, lines, soft_wrap=True)
         return 0
     if ssh_spec:
         raise CliError(SSH_ANDROID_UNSUPPORTED)
@@ -3780,10 +4382,11 @@ def cmd_ca_check(args: argparse.Namespace, io: IO) -> int:
     identity, _path = _ca_identity_for(cfg, args.file)
     adb = _adb_backend(cfg)
     check = dp.android_ca_check(adb, identity, state=dp.load_device_state(_evidence_dir(cfg)))
+    check = dict(check, lines=_name_session_server(cfg, check.get("lines") or []))
     if args.json:
         io.json(check)
         return 0
-    _print_lines(io, check.get("lines") or [])
+    _print_lines(io, check["lines"], soft_wrap=True)
     return 0
 
 
@@ -3799,14 +4402,39 @@ def cmd_ca_push(args: argparse.Namespace, io: IO) -> int:
     return 0
 
 
+def _session_update_hint(server: str | None, trust: str) -> str:
+    """세션의 신뢰 단계를 직접 기록하는 명령. --server 가 없으면 기본 주소에 기록하는데 그곳에는 다른 프로젝트의 서버가 떠 있을 수 있으므로
+    이 프로젝트의 서버 주소를 함께 적고, 실행 중이 아니면(None) 서버부터 시작하도록 안내한다."""
+    prefix = "이 프로젝트의 서버 시작 후 " if server is None else ""
+    return f"{prefix}xraygun flows session update --server {shell_join([server or 'URL'])} --ca-trust {trust}"
+
+
+def _name_session_server(cfg: ProjectConfig, lines: Iterable[str], *, server: str | None = None) -> list[str]:
+    """판정·안내 줄의 세션 기록 명령에 서버 주소를 적는다: server, 없으면 이 프로젝트의 서버(실행 중인 주소, 그다음 설정의 주소). 기본 주소만 쓰면 그대로 둔다.
+    주소 확인은 명령이 든 줄이 있을 때 1회만 한다 (서버가 꺼져 있으면 Windows 에서 확인마다 약 1.7초)."""
+    lines = [str(line) for line in lines]
+    command = "xraygun flows session update"
+    addresses = {server} if server else {_server_marker_url(cfg) or DEFAULT_SERVER, cfg.server_url}
+    if addresses == {DEFAULT_SERVER} or not any(f"{command} --ca-trust" in line for line in lines):
+        return lines
+    target = shell_join([server or running_project_server(cfg) or cfg.server_url])
+    return [line.replace(f"{command} --ca-trust", f"{command} --server {target} --ca-trust") for line in lines]
+
+
 def _record_session_trust(cfg: ProjectConfig, trust: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
-    """실행 중인 서버(cfg.server_url, IPv6 대괄호 표기)의 활성 캡처 세션 ca_trust 갱신 → {ok, session, ca_trust, server, error}.
-    extra 는 함께 기록할 세션 필드(ca_hash·ca_fingerprint). 서버가 없거나 거부하면 ok False 와 error 문구."""
+    """실행 중인 서버(running_project_server, IPv6 대괄호 표기)의 활성 캡처 세션 ca_trust 갱신 → {ok, session, ca_trust, server, error}.
+    extra 는 함께 기록할 세션 필드(ca_hash·ca_fingerprint). 서버가 없거나 거부하면 ok False 와 error 문구.
+    같은 증적 디렉터리를 쓰는 서버에만 기록한다: 기본 주소에 다른 프로젝트의 서버가 떠 있으면 시뮬레이션(--demo)이나 다른 앱의 판정이
+    그 세션의 신뢰 단계를 바꿔 NETWORK-04/05/06 판정이 틀어진다."""
     body: dict[str, Any] = {"action": "update", "ca_trust": trust}
     body.update({k: v for k, v in (extra or {}).items() if v is not None})
-    out: dict[str, Any] = {"ok": False, "session": None, "ca_trust": trust, "server": cfg.server_url, "error": None}
+    server = running_project_server(cfg)
+    out: dict[str, Any] = {"ok": False, "session": None, "ca_trust": trust, "server": server or cfg.server_url, "error": None}
+    if server is None:
+        out["error"] = f"서버 연결 실패 또는 다른 프로젝트의 서버: {cfg.server_url}"
+        return out
     try:
-        sess = _request(cfg.server_url, "POST", "/api/flows/session", json=body).json()
+        sess = _request(server, "POST", "/api/flows/session", json=body).json()
     except CliError as e:
         out["error"] = str(e)
         return out
@@ -3819,7 +4447,7 @@ def _update_active_session_trust(cfg: ProjectConfig, io: IO, trust: str = "syste
     서버가 없거나 거부하면 안내만 하고 False."""
     rec = _record_session_trust(cfg, trust, extra)
     if not rec["ok"]:
-        io.say(f"활성 세션 갱신 생략 ({rec['error']}) → xraygun flows session update --ca-trust {trust}")
+        io.say(f"활성 세션 갱신 생략 ({rec['error']}) → {_session_update_hint(running_project_server(cfg), trust)}", soft_wrap=True)
         return False
     io.say(f"활성 캡처 세션 갱신: {rec['session']} ca_trust={trust}")
     return True
@@ -3845,12 +4473,13 @@ def cmd_ca_install(args: argparse.Namespace, io: IO) -> int:
         result = dp.android_ca_install(adb, identity, str(args.confirm), evidence_dir=evidence)
     except ValueError as e:
         raise CliError(str(e)) from e
+    result = dict(result, lines=_name_session_server(cfg, result.get("lines") or []))
     if args.json:
         io.json(result)
         return 0 if result.get("ok") else 1
-    _print_lines(io, result.get("lines") or [])
+    _print_lines(io, result["lines"], soft_wrap=True)
     if result.get("ok"):
-        _update_active_session_trust(cfg, io)
+        _update_active_session_trust(cfg, io, "system", {"ca_hash": identity.hash, "ca_fingerprint": identity.sha256})     # 주입 뒤 저장소 확인을 통과한 CA
         return 0
     return 1
 
@@ -3864,6 +4493,85 @@ def cmd_ca_uninstall(args: argparse.Namespace, io: IO) -> int:
         return 0 if result.get("ok") else 1
     _print_lines(io, result.get("lines") or [])
     return 0 if result.get("ok") else 1
+
+
+# --------------------------------------------------------------------------- 명령: dump (앱 파일·메모리)
+
+def cmd_dump(args: argparse.Namespace, io: IO) -> int:
+    kind = getattr(args, "dump_cmd", None)
+    args.project = getattr(args, "project", None) or args.dump_project         # -p 를 종류 앞에 적은 경우
+    args.json = getattr(args, "json", False) or args.dump_json
+    if not kind:
+        return _dump_overview(args, io)
+    from .dump import DumpError
+    from .dump.runner import DumpOptions, run_dump
+    from .dump.store import DUMP_DIR, MANIFEST
+
+    cfg = _load_cfg(args)
+    if str(cfg.target.device or "") == "demo":
+        raise CliError("시뮬레이션 프로젝트는 덤프 미지원 → 실제 기기를 연결한 프로젝트 파일 지정 (-p)")
+    options = DumpOptions(kind=kind, process=getattr(args, "process", None), max_mb=args.max_mb, everything=getattr(args, "all", False),
+                          external=getattr(args, "external", False), search=list(getattr(args, "search", None) or []),
+                          patterns=list(getattr(args, "hex", None) or []), markers=getattr(args, "markers", False),
+                          save=getattr(args, "save", False), deep=getattr(args, "deep", False), names=list(getattr(args, "names", None) or []))
+    def say(line: str) -> None:                         # 앱이 정한 이름이 든 문구: 줄을 끼워 넣지 못하게 한 줄로 표시
+        if args.json:
+            io.note(single_line(line))
+        else:
+            io.say(single_line(line), soft_wrap=True)
+    def show(path: Path, manifest: dict[str, Any]) -> None:
+        if args.json:
+            io.json({**manifest, "path": str(path)})
+        else:
+            _print_dump(io, path, manifest, args)
+        io.raw_values()
+    evidence, opened = _evidence_dir(cfg), []
+    if problem := known.Keeper.of(cfg).fill():          # 등록한 값도 --markers 의 검색 목록에 넣는다
+        io.warn(problem)
+    try:
+        store, manifest = run_dump(cfg, options, evidence, say, adb=_project_adb(cfg) if cfg.target.platform == "android" else None, opened=opened.append)
+    except DumpError as e:
+        raise CliError(str(e)) from e
+    except KeyboardInterrupt:                           # Ctrl-C 로 멈춰도 그때까지 찾은 값과 저장한 파일을 보인다
+        folder = Path(evidence).absolute() / DUMP_DIR / opened[0] if opened else None
+        if folder and (folder / MANIFEST).is_file():
+            show(folder, json.loads((folder / MANIFEST).read_text(encoding="utf-8")))
+        raise
+    show(store.path, manifest)
+    if manifest["error"]:
+        io.error(manifest["error"] + (" (저장한 파일은 유지)" if manifest["files"] else ""))
+        return 1
+    return 0
+
+
+def _dump_overview(args: argparse.Namespace, io: IO) -> int:
+    """종류를 생략한 dump: 쓸 수 있는 종류와 최근 결과. 증적 폴더만 읽으므로 기기와 서버가 없어도 된다."""
+    if not args.project and not Path(DEFAULT_PROJECT_FILE).exists():
+        raise CliError("dump 하위 명령 필요: files, memory, dex, module, keychain (xraygun dump --help) → 최근 결과를 보려면 -p 로 프로젝트 파일 지정")
+    from .dump.service import DumpService
+
+    cfg = _load_cfg(args)
+    cfg.target.evidence_dir = _evidence_dir(cfg)
+    service = DumpService(cfg)
+    state = service.status()
+    data = {"kinds": state["kinds"], "reason": state["reason"], "dumps": service.dumps()}
+    target = {"platform": cfg.target.platform, "package": cfg.target.package, "folder": str(Path(cfg.target.evidence_dir).absolute() / "dump")}
+    if args.json:
+        io.json({**target, **data})
+        return 0
+    server = running_project_server(cfg)
+    page = io.new_page(args)
+    cli_views.dumps(page, _get_json(server, "/api/snapshot") if server else None, target, data)
+    io.page(page)
+    return 0
+
+
+def _print_dump(io: IO, path: Path, manifest: dict[str, Any], args: argparse.Namespace | None = None) -> None:
+    page = io.new_page(args)
+    cli_views.dumped(page, str(manifest.get("kind") or ""), str(path), manifest)
+    io.page(page)
+    if manifest["files"]:
+        io.warn("주의: 덤프 파일은 앱의 원본 값(자격증명·개인정보 포함) → 점검 종료 후 삭제, 저장소·보고서에 첨부 금지")
 
 
 CA_HANDLERS: dict[str, Callable[[argparse.Namespace, IO], int]] = {
@@ -3920,14 +4628,48 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("watch", help="이벤트 스트림을 한 줄씩 출력 (기록, CI 용)")
     _add_server_option(sp)
     sp.add_argument("--level", default="info", choices=LOG_LEVELS, help="출력 최소 레벨 (info < ok < warn < fail < error)")
-    sp.add_argument("--timeout", type=float, default=None, metavar="SEC", help="지정 시간(초) 경과 후 종료 (기본: 무제한)")
+    sp.add_argument("--timeout", type=_seconds, default=None, metavar="SEC", help="지정 시간(초) 경과 후 종료 (기본: 무제한)")
 
-    sp = sub.add_parser("status", help="현재 점검 상태 표")
+    sp = sub.add_parser("status", help="점검 결과 요약 (--group, --status, --wide 는 항목 표)")
+    _add_server_option(sp)
+    sp.add_argument("--group", help="항목 표: 그룹 ID 필터 (쉼표 구분)")
+    sp.add_argument("--status", help="항목 표: 상태 필터 (pass|fail|review|pending|na|error|running 또는 한글 표시명)")
+    sp.add_argument("--wide", action="store_true", help="항목 표: 비고 전체 표시 (기본: 한 줄로 말줄임)")
+    sp.add_argument("--json", action="store_true", help="스냅샷 JSON 출력 (--group, --status 는 items 에 적용)")
+
+    sp = sub.add_parser("vulns", help="판정별 항목 목록 (기본: 취약)")
+    sp.add_argument("status", nargs="?", default="fail", metavar="STATUS", help="fail|review|pass|na|pending|error|running|all 또는 한글 표시명 (기본 fail)")
     _add_server_option(sp)
     sp.add_argument("--group", help="그룹 ID 필터 (쉼표 구분)")
-    sp.add_argument("--status", help="상태 필터 (pass|fail|review|pending|na|error|running 또는 한글 표시명)")
-    sp.add_argument("--wide", action="store_true", help="비고 전체 표시 (기본: 한 줄로 말줄임)")
-    sp.add_argument("--json", action="store_true", help="스냅샷 JSON 원문 출력")
+    _add_full(sp, "값을 줄이지 않고 끝까지 표시")
+    _add_json(sp)
+
+    sp = sub.add_parser("vuln", help="항목 하나: 무슨 취약점이고 왜 취약한지, 찾은 근거, 고치는 방법")
+    sp.add_argument("item", metavar="ITEM", help="항목 ID (예: STORAGE-01)")
+    _add_server_option(sp)
+    _add_full(sp, "값을 줄이지 않고 끝까지 표시, 점검 조건 포함")
+    _add_json(sp)
+
+    sp = sub.add_parser("store", help="앱이 저장한 값을 표로 (저장소 생략 시 목록, --all 은 모든 값을 한 목록으로)")
+    sp.add_argument("store", nargs="?", metavar="STORE", help="저장소 이름 (예: prefs, db, log). 이름은 xraygun store 로 확인")
+    sp.add_argument("table", nargs="?", metavar="TABLE", help="파일이나 표 이름 (예: auth.xml, users). 일부만 적어도 됨")
+    _add_server_option(sp)
+    sp.add_argument("--all", action="store_true", help="모든 저장소의 값을 한 목록으로 (저장소를 지정하면 그 저장소만). 파일로 넘기면 값마다 한 줄")
+    sp.add_argument("--exposed", "--marked", action="store_true", help="표시된 값이 있는 행만 (도구가 찾은 값, 직접 민감 표시한 값)")
+    sp.add_argument("--find", metavar="TEXT", help="이 글자가 든 행만 (저장소를 생략하면 모든 저장소에서 찾기)")
+    _add_full(sp, f"모든 행과 값을 끝까지 표시 (기본: 표마다 {STORE_ROWS}행, --all 은 {STORE_ALL_ROWS}행)")
+    sp.add_argument("--csv", metavar="FILE", help="표 하나를 CSV 파일로 저장")
+    sp.add_argument("--watch", action="store_true", help="앱을 쓰는 동안 새로 생기거나 바뀐 행을 이어서 출력 (Ctrl+C 로 종료)")
+    sp.add_argument("--timeout", type=_seconds, default=None, metavar="SEC", help="--watch 종료 시간(초, 기본 무제한)")
+    sp.add_argument("--refresh", action="store_true", help="기기에서 다시 읽은 뒤 표시")
+    _add_json(sp, "JSON 출력 (모든 행과 값 전체, --watch 는 행마다 한 줄)")
+
+    sp = sub.add_parser("manual", help="직접 확인할 것: 수동 점검표의 항목, 도구가 읽지 못하는 저장소([수동])의 경로와 탐색 방법")
+    sp.add_argument("entry", nargs="?", metavar="N", help="저장소의 번호나 이름, 또는 점검 항목 ID (생략 시 목록)")
+    _add_server_option(sp)
+    sp.add_argument("--result", choices=("fail", "review", "pass", "none"), help="저장소를 직접 확인한 결과 저장 (none 은 지우기). 점검 항목의 결과는 xraygun set 으로 저장")
+    sp.add_argument("--note", metavar="TEXT", help="결과와 함께 남길 비고")
+    _add_json(sp)
 
     sp = sub.add_parser("set", help="수동 판정 설정")
     sp.add_argument("item", metavar="ITEM", help="항목 ID")
@@ -3948,9 +4690,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--include-locked", action="store_true", help="수동 판정 고정 항목도 포함 (잠금 해제)")
     _add_server_option(sp)
 
-    sp = sub.add_parser("report", help="리포트 저장 (Markdown / JSON)")
+    sp = sub.add_parser("report", help="보고서 저장 (Markdown / JSON)")
     sp.add_argument("-o", "--output", metavar="FILE", help="출력 파일 (생략 시 표준 출력)")
-    sp.add_argument("--format", default="md", choices=("md", "json"), help="리포트 형식 (기본 md)")
+    sp.add_argument("--format", default="md", choices=("md", "json"), help="보고서 형식 (기본 md)")
+    sp.add_argument("--sections", metavar="ID,...", help="Markdown 보고서에 넣을 절 (기본 전체): " + ", ".join(f"{k}({v})" for k, v in SECTIONS.items()))
     _add_server_option(sp)
 
     sp = sub.add_parser("items", help="체크리스트 항목과 표준 매핑 나열 (오프라인)")
@@ -3983,15 +4726,23 @@ def build_parser() -> argparse.ArgumentParser:
     _add_project_options(sp)
     sp.add_argument("--json", action="store_true", help="JSON 출력")
 
+    cli_devices.add_parser(sub, _add_project_options)
+    cli_values.add_parser(sub, _add_project_options)
+    cli_ssh.add_parser(sub, _add_project_options)
     _add_hooks_parser(sub)
     _add_flows_parser(sub)
     _add_proxy_parser(sub)
     _add_ca_parser(sub)
+    _add_dump_parser(sub)
     return p
 
 
 def _add_json(sp: argparse.ArgumentParser, help_text: str = "JSON 출력") -> None:
     sp.add_argument("--json", action="store_true", help=help_text)
+
+
+def _add_full(sp: argparse.ArgumentParser, help_text: str) -> None:
+    sp.add_argument("--full", action="store_true", help=help_text)
 
 
 def _add_hooks_parser(sub: Any) -> None:
@@ -4023,7 +4774,7 @@ def _add_hooks_parser(sub: Any) -> None:
     sp = hs.add_parser("run", help="서버 없이 부착 → 관찰 → 요약 표 (증적: evidence_dir/hooks/<session>/)")
     _add_project_options(sp)
     sp.add_argument("--script", action="append", metavar="REF", help="부착 후 적용할 스크립트 참조 (반복 가능)")
-    sp.add_argument("--duration", type=float, default=HOOKS_RUN_DURATION, metavar="SEC", help=f"관찰 시간(초, 기본 {HOOKS_RUN_DURATION})")
+    sp.add_argument("--duration", type=_seconds, default=HOOKS_RUN_DURATION, metavar="SEC", help=f"관찰 시간(초, 기본 {HOOKS_RUN_DURATION})")
     sp.add_argument("--mode", choices=("attach", "spawn"), default=None, help="부착 방식 (기본: hooks.mode)")
     _add_json(sp)
 
@@ -4071,7 +4822,7 @@ def _add_hooks_parser(sub: Any) -> None:
     sp.add_argument("--since", type=int, default=0, metavar="SEQ", help="이 seq 이후만")
     sp.add_argument("--limit", type=int, default=100, metavar="N", help="최대 건수 (기본 100)")
     sp.add_argument("--follow", action="store_true", help="WS hook_events 이벤트를 실시간 출력")
-    sp.add_argument("--timeout", type=float, default=None, metavar="SEC", help="--follow 종료 시간(초, 기본 무제한)")
+    sp.add_argument("--timeout", type=_seconds, default=None, metavar="SEC", help="--follow 종료 시간(초, 기본 무제한)")
     _add_json(sp)
 
     for name, help_text in (("pin", "후킹 이벤트를 항목의 수동 지정 증적으로 기록"), ("unpin", "수동 지정 증적 해제")):
@@ -4095,7 +4846,7 @@ def _add_flows_parser(sub: Any) -> None:
     _add_server_option(sp)
     sp.add_argument("--kind", choices=IMPORT_KINDS, default=None, help="형식 (생략 시 자동 판별)")
     sp.add_argument("--responses", metavar="FILE", help="Burp 로그 응답 파일")
-    sp.add_argument("--session", metavar="ID", help="배정할 캡처 세션 id")
+    sp.add_argument("--session", metavar="ID", help="배정할 캡처 세션 id (이미 세션 없이 가져온 파일이면 저장된 기록을 이 세션에 넣음)")
     sp.add_argument("--force", action="store_true", help="같은 내용(sha256 일치)을 이미 가져온 파일도 다시 가져오기 (플로우 중복 계수 주의)")
     _add_json(sp)
 
@@ -4115,7 +4866,7 @@ def _add_flows_parser(sub: Any) -> None:
     sp = fs.add_parser("show", help="플로우 상세")
     sp.add_argument("flow_id", metavar="ID", help="플로우 id")
     _add_server_option(sp)
-    sp.add_argument("--body", action="store_true", help="마스킹된 본문 전체 포함 (body=full)")
+    sp.add_argument("--body", action="store_true", help="본문 전체 포함 (body=full)")
     _add_json(sp)
 
     for name, help_text in (("stats", "트래픽 통계"), ("hosts", "호스트 인벤토리")):
@@ -4127,7 +4878,7 @@ def _add_flows_parser(sub: Any) -> None:
     sp = fs.add_parser("watch", help="WS flows 이벤트를 한 줄씩 출력")
     _add_server_option(sp)
     sp.add_argument("--session", metavar="ID", help="세션 필터")
-    sp.add_argument("--timeout", type=float, default=None, metavar="SEC", help="종료 시간(초, 기본 무제한)")
+    sp.add_argument("--timeout", type=_seconds, default=None, metavar="SEC", help="종료 시간(초, 기본 무제한)")
 
     sp = fs.add_parser("session", help="캡처 세션 start | stop | update | resume ID | status")
     sp.add_argument("action", choices=("start", "stop", "update", "resume", "status"), help="세션 명령")
@@ -4242,12 +4993,48 @@ def _add_ca_parser(sub: Any) -> None:
     _add_json(sp)
 
 
+def _add_dump_parser(sub: Any) -> None:
+    dump = sub.add_parser("dump", help="앱 파일·메모리·DEX·네이티브 모듈·Keychain 덤프 (evidence_dir/dump/ 에 저장, 종류 생략 시 최근 결과)")
+    dump.add_argument("-p", "--project", dest="dump_project", metavar="FILE", help=f"프로젝트 설정 파일 (기본 {DEFAULT_PROJECT_FILE})")
+    dump.add_argument("--json", dest="dump_json", action="store_true", help="JSON 출력")
+    ds = dump.add_subparsers(dest="dump_cmd", metavar="종류", parser_class=_Parser)
+
+    def common(name: str, help_text: str) -> argparse.ArgumentParser:
+        sp = ds.add_parser(name, help=help_text)
+        _add_project_options(sp, demo=False)
+        sp.add_argument("--process", metavar="NAME|PID", help="부착할 프로세스 (기본: target.extra.process, 없으면 앱의 메인 프로세스)")
+        sp.add_argument("--max-mb", dest="max_mb", type=int, default=None, metavar="N", help="저장 합계 상한 MiB (기본: 종류별 상한)")
+        _add_full(sp, "찾은 값과 저장한 파일을 줄이지 않고 모두 표시")
+        _add_json(sp)
+        return sp
+
+    sp = common("files", "앱 데이터 디렉터리 전체 (Android: adb + run-as/su, iOS: 앱 컨테이너·App Group, Frida 필요)")
+    sp.add_argument("--external", action="store_true", help="Android 외부 저장소의 앱 디렉터리 포함 (Android/data, media, obb)")
+
+    sp = common("memory", "메모리 검색·저장 (Frida 필요, 앱 실행 상태)")
+    sp.add_argument("--search", action="append", metavar="TEXT", help="메모리에서 찾을 문자열 (반복 가능, UTF-8 과 UTF-16 검색)")
+    sp.add_argument("--hex", action="append", metavar="BYTES", help="바이트 패턴 (예: '30 82 ?? ?? 30', 반복 가능)")
+    sp.add_argument("--markers", action="store_true", help="등록한 시험 값(xraygun values, traffic.pii_markers) 검색")
+    sp.add_argument("--save", action="store_true", help="쓰기 가능한 메모리(힙·스택·익명 구역)를 파일로 저장하고 민감 문자열 검색")
+    sp.add_argument("--all", action="store_true", help="--save 에 파일 매핑 포함")
+
+    sp = common("dex", "Android: 메모리에 적재된 DEX 저장 (패킹 해제본 확인용, 지워진 헤더 복구)")
+    sp.add_argument("--deep", action="store_true", help="매직이 지워진 DEX 도 헤더 구조로 검색 (느림)")
+    sp.add_argument("--all", action="store_true", help="운영체제 DEX 포함")
+
+    sp = common("module", "적재된 네이티브 모듈 저장 (Android: .so 메모리 이미지, iOS: 복호화된 Mach-O)")
+    sp.add_argument("names", nargs="*", metavar="NAME", help="모듈 이름 (예: 'libapp*.so', 생략 시 앱이 배포한 모듈 전체)")
+    sp.add_argument("--all", action="store_true", help="운영체제 모듈 포함")
+
+    common("keychain", "iOS: 앱이 접근할 수 있는 Keychain 항목 (화면과 파일 모두 원본 값)")
+
+
 HANDLERS: dict[str, Callable[[argparse.Namespace, IO], int]] = {
     "init": cmd_init, "serve": cmd_serve, "start": cmd_start, "tui": cmd_tui, "watch": cmd_watch,
-    "status": cmd_status, "set": cmd_set, "note": cmd_note, "run": cmd_run, "report": cmd_report,
+    "status": cmd_status, "vulns": cmd_vulns, "vuln": cmd_vuln, "store": cmd_store, "manual": cmd_manual, "set": cmd_set, "note": cmd_note, "run": cmd_run, "report": cmd_report,
     "items": cmd_items, "checks": cmd_checks, "checklists": cmd_checklists, "standards": cmd_standards,
-    "pull": cmd_pull, "doctor": cmd_doctor,
-    "hooks": cmd_hooks, "flows": cmd_flows, "proxy": cmd_proxy, "ca": cmd_ca,
+    "pull": cmd_pull, "doctor": cmd_doctor, "devices": cli_devices.cmd_devices,
+    "hooks": cmd_hooks, "flows": cmd_flows, "proxy": cmd_proxy, "ca": cmd_ca, "dump": cmd_dump, "values": cli_values.cmd_values, "ssh": cli_ssh.cmd_ssh,
 }
 
 
@@ -4269,6 +5056,8 @@ def _ensure_utf8_streams() -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     _ensure_utf8_streams()
+    if argv is None and os.name == "posix":
+        os.umask(0o077)          # 증적, 통신 기록, 덤프, 보고서에는 앱 데이터의 원문이 있다: 만드는 파일을 실행한 사용자만 읽게 한다 (여기서 띄우는 도구 포함)
     io = IO()
     parser = build_parser()
     try:
@@ -4282,7 +5071,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return 1
     try:
-        return HANDLERS[args.command](args, io)
+        code = HANDLERS[args.command](args, io)
+        return _exit_on_broken_pipe() if _stdout_closed() else code
     except CliError as e:
         io.error(str(e))
         return 1
@@ -4292,6 +5082,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except BrokenPipeError:
         return _exit_on_broken_pipe()
     except Exception as e:  # noqa: BLE001 - adb 오류만 한국어 한 줄로 바꾸고 그 밖의 예외는 그대로 전파
+        if isinstance(e, OSError) and _stdout_closed():
+            return _exit_on_broken_pipe()
         if _is_adb_error(e):
             io.error(f"adb 명령 실패: {e} → adb devices 로 기기 상태 확인 후 재시도")
             return 1
@@ -4305,6 +5097,19 @@ def _is_adb_error(exc: BaseException) -> bool:
     except ImportError:
         return False
     return isinstance(exc, AdbError)
+
+
+def _stdout_closed() -> bool:
+    """남은 출력을 내보내 본다. 읽는 쪽이 먼저 닫은 파이프이면 True (Windows 는 BrokenPipeError 가 아니라 EINVAL 을 낸다)."""
+    try:
+        sys.stdout.flush()
+    except OSError as e:
+        if e.errno not in (errno.EPIPE, errno.EINVAL):          # 디스크가 꽉 찬 것 같은 다른 오류는 감추지 않는다
+            raise
+        return True
+    except (ValueError, AttributeError):                       # 이미 닫힌 표준 출력, pythonw 처럼 표준 출력이 없는 실행
+        pass
+    return False
 
 
 def _exit_on_broken_pipe() -> int:

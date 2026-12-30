@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
@@ -59,6 +60,58 @@ class GoldenEnvelopeTest {
                 assertFalse(compact.contains((String) secret), c.get("name") + ": " + secret);
             }
         }
+    }
+
+    /** 수준 off: 헤더·URL·쿼리·본문은 원문, derived 블록과 본문 크기·해시·절단 표시는 full 과 같음. */
+    @Test
+    @SuppressWarnings("unchecked")
+    void offModeKeepsRawValuesAndTheDerivedBlockOfFullMode() {
+        for (Map<String, Object> c : Cases.load()) {
+            String name = (String) c.get("name");
+            CapturedExchange x = Cases.exchange(c, Masking.OFF);
+            Map<String, Object> off = EnvelopeBuilder.build(x);
+            Map<String, Object> full = EnvelopeBuilder.build(Cases.exchange(c, Masking.FULL));
+            assertFalse(Json.compact(off).contains("<masked:"), name);
+            Map<String, Object> request = (Map<String, Object>) off.get("request");
+            Map<String, Object> response = (Map<String, Object>) off.get("response");
+            assertEquals(pairs(x.request().headers()), request.get("headers"), name);
+            assertEquals(pairs(x.response().headers()), response.get("headers"), name);
+            String path = EnvelopeBuilder.originForm(x.request().path());
+            assertEquals(path, request.get("path"), name);
+            assertEquals(EnvelopeBuilder.url((String) request.get("scheme"), x.host(), x.port(), path), request.get("url"), name);
+            assertEquals(pairs(Py.parseQsl(Py.partition(path, "?")[2])), request.get("query"), name);
+            for (String side : List.of("request", "response")) {
+                Map<String, Object> raw = (Map<String, Object>) ((Map<String, Object>) off.get(side)).get("body");
+                Map<String, Object> masked = new LinkedHashMap<>((Map<String, Object>) ((Map<String, Object>) full.get(side)).get("body"));
+                BodySnapshot snap = side.equals("request") ? x.request().body() : x.response().body();
+                if ("utf-8".equals(raw.get("encoding"))) {
+                    int window = Math.min(snap.content().length, x.cfg().bodyLimit() + BodyCapture.TEXT_SLACK);
+                    String text = Py.cutUtf8(Bodies.decodeText(snap.content(), window, snap.ctype()), x.cfg().bodyLimit());
+                    assertEquals(text, raw.get("text"), name + " " + side);
+                    masked.put("text", text);
+                }
+                assertEquals(masked, raw, name + " " + side);
+            }
+            Map<String, Object> derived = new LinkedHashMap<>((Map<String, Object>) full.get("derived"));
+            derived.put("mask_mode", Masking.OFF);
+            assertEquals(derived, off.get("derived"), name);
+        }
+    }
+
+    /** 형식이 어긋난 Host 값은 mitmproxy 처럼 괄호 없이 원문 그대로 (감싼 URL 은 서버가 IPv6 오류로 버림), IPv6 주소만 괄호로 감쌈. */
+    @Test
+    void onlyIpv6HostsAreBracketedInTheRequestUrl() {
+        for (String host : new String[] {"api.example.test:99999", "api.example.test:abc", "u:p@api.example.test", "[2001:db8::10]:8443",
+            "api.example.test:8443"}) {
+            EnvelopeBuilder.Authority a = EnvelopeBuilder.parseAuthority(host);
+            String url = EnvelopeBuilder.unparse("https", a.host(), a.port() == null ? 443 : a.port(), "/v1/me?lang=ko");
+            assertEquals("https://" + host + "/v1/me?lang=ko", url);
+            assertEquals(host, Py.urlsplit(url).netloc(), host);
+        }
+    }
+
+    private static List<List<String>> pairs(List<String[]> raw) {
+        return raw.stream().map(p -> List.of(p[0], p[1])).toList();
     }
 
     @Test

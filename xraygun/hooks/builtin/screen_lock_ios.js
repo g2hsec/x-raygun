@@ -12,7 +12,8 @@
 //
 // MASTG-TEST-0246 (runtime use of secure screen lock detection APIs, MASTG-DEMO-0026): the policy constant, the BOOL result and the
 // LAError code (-5 passcodeNotSet, -7 biometryNotEnrolled) are recorded; a keychain write with the accessibility class
-// WhenPasscodeSetThisDeviceOnly (akpu) is the second recognised form of the check. Nothing is altered.
+// WhenPasscodeSetThisDeviceOnly (akpu) is the second recognised form of the check. Calls that do not come from the app executable are
+// recorded with the undetermined tag. Nothing is altered.
 (function () {
   const P = xr.params || {};
   const RATE = Number(P.rate || 10);
@@ -41,9 +42,16 @@
       return v === null ? null : v.toString();
     } catch (e) { return null; }
   }
-  function lockEvent(api, args, ret, ctx) {
+  function appCaller(addr) {
+    // 앱 자신의 검사로 세는 호출은 앱 실행 파일에서 온 것뿐이다. 시스템 프레임워크와 이름이 알려진 SDK 는 물론이고, 앱에 포함된 프레임워크도 제3자 SDK 와
+    // 구분되지 않는다 (기기 정보 수집 SDK 도 패스코드 설정 여부를 조회한다). 복귀 주소의 모듈을 알 수 없으면 근거가 없다
+    try { return String(Process.findModuleByAddress(addr).path) === String(Process.mainModule.path) && !xr.sdkCaller(addr); } catch (e) { return false; }
+  }
+  function lockEvent(api, args, ret, ctx, general) {
     if (!xr.ratelimit("lock", RATE)) return;
-    xr.evidence(api, args, { ret: ret, tags: ["screen-lock-check"], test: "MASTG-TEST-0246", items: ["CRYPTO-13"], backtrace: xr.bt(ctx, BT) });
+    const tags = ["screen-lock-check"];
+    if (general || !appCaller(ctx.returnAddress)) tags.push("undetermined");
+    xr.evidence(api, args, { ret: ret, tags: tags, test: "MASTG-TEST-0246", items: ["CRYPTO-13"], backtrace: xr.bt(ctx.context, BT) });
   }
 
   if (ObjC.classes.LAContext) {
@@ -53,7 +61,8 @@
       const ok = (ret.toInt32() & 0xff) !== 0;
       const code = ok ? null : errorCode(a[3]);
       const codeText = code === null ? "none" : (LAERROR[String(code)] || String(code)) + "(" + code + ")";
-      lockEvent("-[LAContext canEvaluatePolicy:error:]", [POLICY[policy] || ("policy" + policy), "error=" + codeText], String(ok), ctx.context);
+      lockEvent("-[LAContext canEvaluatePolicy:error:]", [POLICY[policy] || ("policy" + policy), "error=" + codeText], String(ok), ctx,
+        policy === 1 || policy === 3 || policy === 4);      // 생체·워치 전용 정책은 로그인 버튼 표시에도 쓰인다: 패스코드 설정 확인의 근거가 아니다
     });
     if (l) hooked++; else failed++;
   } else {
@@ -64,7 +73,7 @@
   [["SecItemAdd", 0], ["SecItemUpdate", 1]].forEach(function (pair) {
     const l = xr.cHook(null, pair[0], function (a, ret, ctx) {
       if (accessibility(a[pair[1]]) !== "akpu") return;
-      lockEvent(pair[0], ["kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly"], "status=" + ret.toInt32(), ctx.context);
+      lockEvent(pair[0], ["kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly"], "status=" + ret.toInt32(), ctx);
     });
     if (l) hooked++; else failed++;
   });

@@ -6,7 +6,7 @@
 // @xraygun autorun: true
 // @xraygun priority: 74
 // @xraygun bridges: objc
-// @xraygun params: {"rate": 10, "exclude_callers": "FIRCLS|PLCrash|Sentry|Bugsnag|KSCrash|Instabug|MSCrashes|MSACCrashes|Embrace|Datadog|NewRelic|Raygun|DDTTYLogger|Lumberjack", "backtrace_frames": 6}
+// @xraygun params: {"rate": 10, "exclude_callers": "FIRCLS|Crashlytics|PLCrash|Sentry|Bugsnag|KSCrash|Instabug|MSCrashes|MSACCrashes|Embrace|Datadog|NewRelic|Raygun|DDTTYLogger|Lumberjack", "backtrace_frames": 6}
 // @xraygun description: 디버거 탐지 호출 관측: ptrace(PT_DENY_ATTACH 등)·syscall(SYS_ptrace)·dlsym 으로 찾은 ptrace, sysctl KERN_PROC_PID 의 P_TRACED 확인, getppid, 예외 포트 조회·설정, isatty (크래시 리포터 호출은 집계 제외)
 // @xraygun version: 1
 //
@@ -53,7 +53,7 @@
   function cAttach(mod, name, callbacks) {
     const target = exportOf(mod, name);
     if (!target) { xr.log("debug", "내보내기 미발견: " + name); return false; }
-    try { Interceptor.attach(target, listener(name, callbacks)); hooked++; return true; } catch (e) { failed++; xr.log("warn", name + " 후킹 실패: " + e); return false; }
+    try { xr.attach(target, listener(name, callbacks)); hooked++; return true; } catch (e) { failed++; xr.log("warn", name + " 후킹 실패: " + e); return false; }
   }
   let appDir = "";
   try { const main = Process.mainModule; appDir = main.path.slice(0, main.path.lastIndexOf("/") + 1); } catch (e) { appDir = ""; }
@@ -67,7 +67,7 @@
     return ok;
   }
   function excluded(addr) {
-    // 크래시 리포터·로거의 디버거 확인: 호출 지점 심볼 이름으로 구분 (심볼이 없으면 집계)
+    // 크래시 리포터·로거의 디버거 확인: 호출 지점의 심볼·모듈 이름으로 구분한다. 심볼이 지워진 정적 사본은 가려낼 수 없어 report 가 근거에서 뺀다
     if (EXCLUDE === null || !addr) return false;
     const k = addr.toString();
     if (symbolCache[k] !== undefined) return symbolCache[k];
@@ -81,6 +81,10 @@
     if (!xr.once("site:" + api + ":" + (retAddr ? retAddr.toString() : "?") + ":" + args.join("|")) || !xr.ratelimit("dbg", RATE)) return;
     const tags = ["dbg-check"];
     if (tag !== "dbg-check") tags.push(tag);
+    // 앱 모듈 밖·이름이 알려진 SDK 의 호출과 다른 용도로도 쓰는 API(예외 포트·isatty·getppid, ptrace 외의 dlsym)는 탐지 로직 존재의 근거로 세지 않는다.
+    // P_TRACED 확인은 크래시 리포터도 시작할 때 하므로 앱 실행 파일의 이름 있는 함수가 부른 것만 센다 (배포 빌드에서는 구분할 수 없다)
+    if (!fromApp(retAddr) || xr.sdkCaller(retAddr) || /^(isatty|task_|getppid)/.test(api) || (api === "dlsym" && args[0] !== "symbol=ptrace") ||
+        (/^sysctl/.test(api) && !xr.namedCaller(retAddr))) tags.push("undetermined");
     xr.evidence(api, args, { tags: tags, test: "MASTG-TEST-0402", items: ["RESILIENCE-18"], backtrace: xr.bt(ctx, BT) });
   }
 
@@ -165,8 +169,8 @@
       const matches = new ApiResolver("swift").enumerateMatches("functions:*!*IOSSecuritySuite*amIDebugged*").slice(0, 8);
       matches.forEach(function (m) {
         try {
-          Interceptor.attach(m.address, listener("IOSSecuritySuite", {
-            onLeave: function (retval) { report("IOSSecuritySuite.amIDebugged", "dbg-check", ["result=" + ((retval.toInt32() & 1) !== 0)], this.context, this.returnAddress); }
+          xr.attach(m.address, listener("IOSSecuritySuite", {
+            onLeave: function (retval) { report("IOSSecuritySuite.amIDebugged", "dbg-check", ["result=" + ((retval.toInt32() & 1) !== 0)], this.context, m.address); }
           }));
           hooked++;
         } catch (e) { /* 일부 심볼은 후킹 불가 */ }

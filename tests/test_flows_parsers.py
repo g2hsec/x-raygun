@@ -17,7 +17,9 @@ if str(ROOT) not in sys.path:
 import base64
 import gzip
 import json
+import re
 import shutil
+import time
 import zlib
 
 import pytest
@@ -167,13 +169,13 @@ def test_burp_items_base64_export():
     fds = list(parsers.iter_burp_xml(FIX / "burp_items.xml"))
     assert len(fds) == 1
     fd = fds[0]
-    assert fd["source"]["tool"] == "burp" and fd["source"]["version"] == "2020.6" and fd["source"]["kind"] == "burp_xml"
-    assert fd["server"]["ip"] == "10.10.0.174" and fd["request"]["port"] == 8000 and fd["response"] is None
+    assert fd["source"]["tool"] == "burp" and fd["source"]["version"] == "2025.6" and fd["source"]["kind"] == "burp_xml"
+    assert fd["server"]["ip"] == "192.0.2.10" and fd["request"]["port"] == 8000 and fd["response"] is None
     assert fd["request"]["http_version"] == parsers.BURP_TEXT_VERSION
-    assert fd["source"]["extra"]["time_raw"] == "Sun Dec 06 04:50:32 EST 2020" and fd["source"]["extra"]["ts_approx"] is False
-    assert fd["ts"] == pytest.approx(1607248232.0)
+    assert fd["source"]["extra"]["time_raw"] == "Tue May 06 10:15:32 KST 2025" and fd["source"]["extra"]["ts_approx"] is False
+    assert fd["ts"] == pytest.approx(1746494132.0)
     flow = masking.derive_and_mask(fd)
-    assert ["Cookie", "session=<masked:53>"] in flow.request["headers"] and "cleartext" in flow.tags and "ip_literal" in flow.tags
+    assert ["Cookie", "session=<masked:54>"] in flow.request["headers"] and "cleartext" in flow.tags and "ip_literal" in flow.tags
 
 
 def test_burp_plain_cdata_http2_and_unknown_zone(tmp_path):
@@ -395,7 +397,7 @@ def test_iter_mitm_without_mitmproxy_reports_the_install_hint(monkeypatch):
     with pytest.raises(parsers.ImportUnavailable) as exc:
         list(parsers.iter_mitm(FIX / "sample.mitm"))
     assert str(exc.value) == parsers.MITM_MISSING == (
-        ".mitm 가져오기는 mitmproxy 패키지 필요 (Python 3.12 이상, pip install 'xraygun[traffic]') → 3.10/3.11 은 별도 환경"
+        ".mitm 가져오기는 mitmproxy 패키지 필요 (Python 3.12 이상, x-raygun 폴더에서 pip install -e '.[traffic]') → 3.10/3.11 은 별도 환경"
         "(pipx install --python 3.12 mitmproxy)의 mitmdump -nr 재생 또는 HAR 로 내보내기")
     # GAP F3 (R2-15): mitmproxy 12 는 Requires-Python >=3.12 → 3.10/3.11 에서 실패하는 단독 pip install mitmproxy 를 안내하지 않는다
     assert "→ pip install mitmproxy" not in str(exc.value) and str(exc.value).count("→") == 1
@@ -550,15 +552,17 @@ def test_no_secret_survives_burp_log_and_addon_events():
 
 # --- ImportReport (FlowService.import_file) ------------------------------------------------
 
-async def test_import_report_counts_elapsed_and_dedupe_on_reimport(tmp_path):
-    svc = make_service(tmp_path)
+@pytest.mark.parametrize("cfg,raw_kept", [({}, True), ({"mask_mode": "full"}, False)], ids=["default", "full"])
+async def test_import_report_counts_elapsed_and_dedupe_on_reimport(tmp_path, cfg, raw_kept):
+    svc = make_service(tmp_path, **cfg)
     report = await svc.import_file(FIX / "sample.har")
     assert (report.kind, report.imported, report.merged, report.invalid, report.skipped) == ("har", 4, 0, 0, 0)
     assert len(report.file_sha256) == 64 and report.elapsed_s >= 0.0 and report.notes[-1].startswith("세션 미지정 → 시각 기준 배정 0건")
     again = await svc.import_file(FIX / "sample.har")
     assert (again.imported, again.merged) == (0, 0) and again.file_sha256 == report.file_sha256       # D9: 같은 내용은 건너뜀
     assert again.notes == [f"같은 내용(sha256 일치)의 파일 이미 가져옴: sample.har ({svc.store.import_records()[0]['ts']}) → 건너뜀 "
-                           "(플로우 중복 계수 방지, 다시 가져오려면 xraygun flows import --force 또는 REST 본문 force: true)"]   # R2-02: 실제 명령
+                           "(플로우 중복 계수 방지, 다시 가져오려면 xraygun flows import --force 또는 REST 본문 force: true), 세션 없는 기록을 세션에 "
+                           "넣으려면 --session ID (캡처 세션 없음 → xraygun flows session start 후 id 지정, 목록은 xraygun flows session status)"]   # R2-02: 실제 명령
     assert all(f.count == 1 for f in svc.store.all_flows())
     renamed = tmp_path / "copy-of-sample.har"
     renamed.write_bytes((FIX / "sample.har").read_bytes())
@@ -573,9 +577,9 @@ async def test_import_report_counts_elapsed_and_dedupe_on_reimport(tmp_path):
     jsonl = (tmp_path / "evidence" / "flows" / "flows.jsonl")
     svc.store.flush(force=True)
     lines = jsonl.read_text(encoding="utf-8").splitlines()
-    assert json.loads(lines[0])["schema"] == FLOWS_SCHEMA and SECRET not in jsonl.read_text(encoding="utf-8")
+    assert json.loads(lines[0])["schema"] == FLOWS_SCHEMA and (SECRET in jsonl.read_text(encoding="utf-8")) is raw_kept
     bodies = list((tmp_path / "evidence" / "flows" / "bodies").glob("*/*.txt"))
-    assert bodies and all(SECRET not in p.read_text(encoding="utf-8") for p in bodies)
+    assert bodies and any(SECRET in p.read_text(encoding="utf-8") for p in bodies) is raw_kept
 
 
 async def test_import_errors_and_size_cap_message(tmp_path):
@@ -730,6 +734,106 @@ def test_match_and_mask_markers_across_encodings():
     assert "alice" not in masked and "홍길동" not in masked and "\\ud64d" not in masked and b64 not in masked and b64url not in masked
     assert set(labels) >= {"marker:1", "marker:1 (urlencoded)", "marker:2 (json-escaped)", "marker:1 (base64)"}
     assert masking.marker_label(3, None) == "marker:3" and masking.marker_label(3, "base64") == "marker:3 (base64)"
+
+
+SECRET_LISTS = [
+    '{"password":["hunter2secret"]}', '{\n "password": [\n  "hunter2secret",\n  1234567, null\n ]\n}', '{"headers": {"Authorization": [\n "Bearer hunter2secret"]}}',
+    '{"refresh_token": ["hunter2secret", "hunter2secret"], "items": ["a", "b"]}', '{"password": ["x-first", "hunter2sec',
+    '{"refresh_token":["x-first",{"value":"hunter2secret","exp":1234567}]}', '{"password":["x-first",["hunter2secret"]]}',
+    '{"password":["x-first",{"a":1},"hunter2secret"]}', '{"password":[["hunter2secret","x-first"],["hunter2secret"]]}',
+    "{\"password\":['x-first','hunter2secret']}", '{"password":["x-first",["hunter2sec',
+]
+
+
+@pytest.mark.parametrize("text", SECRET_LISTS)
+def test_secret_values_inside_json_lists_are_masked_everywhere(text):
+    """비밀 키의 값이 배열이면 여는 괄호만 가려져 값이 저장되던 문제: 플로우 저장·후킹 이벤트·애드온 전송이 같은 규칙을 쓴다."""
+    from xraygun.hooks.protocol import mask_text
+    from xraygun.proxy_addon import _mask_text
+
+    for mask in (lambda s: masking.mask_body_text(s, content_type="application/json")[0], mask_text, lambda s: _mask_text(s, "full", "application/json")):
+        out = mask(text)
+        assert "hunter2" not in out and "1234567" not in out and "x-first" not in out, out
+        assert mask(out) == out and ('"items": ["a", "b"]' in out) is ("items" in text)
+    kept = masking.mask_body_text('{\n "password": [\n  "hunter2secret", null\n ]\n}')[0]
+    assert kept == '{\n "password": [\n  "<masked:13>", null\n ]\n}', "배열 구조 유지"
+    records = '{"cards": [{"title": "안내", "rows": [1, 2]}], "password": ["hunter2secret", {"a": 7}, true], "next": "x"}'
+    assert masking.mask_body_text(records)[0] == \
+        '{"cards": [{"title": "안내", "rows": [1, 2]}], "password": ["<masked:13>", {"a": "<masked:1>"}, true], "next": "x"}', "레코드 목록은 유지"
+
+
+@pytest.mark.parametrize("prefix", ["%22", "h=Bearer%20", "\\u0022", "\\u003d", "\\n", " ", "="])
+def test_tokens_with_a_long_header_are_masked_after_an_escape(prefix):
+    """인증서 사슬(x5c)이 든 JWT 헤더는 512자를 넘는다. 퍼센트·JSON 이스케이프의 끝 글자는 토큰의 앞 글자가 아니므로 시작으로 인정한다."""
+    from xraygun.checks.adb import scan_sensitive
+    from xraygun.hooks.protocol import mask_text
+    from xraygun.proxy_addon import _mask_text
+
+    def b64u(obj):
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
+    head = b64u({"alg": "ES256", "x5c": ["MIIC" + "A" * 2000]})
+    jws = f"{head}.{b64u({'sub': 'user-1', 'exp': 3700})}.c2lnbmF0dXJlc2lnbmF0dXJl"
+    jwe = f"{head}.a2V5a2V5a2V5.aXZpdml2aXY.Y2lwaGVydGV4dA.dGFndGFndGFn"
+    for token in (jws, jwe):
+        text = f"data=%7B{prefix}{token}%22%7D"
+        sent = _mask_text(text, "full", "text/plain")              # 애드온은 JWE 를 그대로 보내고 서버가 저장 전에 가린다
+        for out in (masking.mask_body_text(text)[0], mask_text(text), masking.mask_body_text(sent)[0], sent if token == jws else ""):
+            assert head[:24] not in out, (prefix, out[:120])
+        assert [hit[:5] for hit in scan_sensitive(text)] == ["[JWT]"] and head[:24] in scan_sensitive(text)[0]
+    assert [j["alg"] for j in masking.extract_jwt_info(f"data=%7B{prefix}{jws}%22%7D", "body")] == ["ES256"]
+
+
+def test_personal_data_and_placeholders_inside_secret_lists_keep_their_evidence():
+    """비밀 키의 배열에 든 카드번호·주민등록번호·휴대폰번호·이메일·JWT 는 민감 패턴 단계가 가리고 기록한다: 배열 단계에서 먼저 <masked:N> 으로 바꾸면
+    flow.sensitive 의 근거가 사라진다. 따옴표 없는 자리표시자는 쪼개지 않는다."""
+    from xraygun.proxy_addon import _mask_text
+
+    def b64u(obj):
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
+    jwt = f"{b64u({'alg': 'HS256', 'typ': 'JWT'})}.{b64u({'sub': 'user-1', 'exp': 3700})}.c2lnbmF0dXJl"
+    for key, value, label in [("cards", "4111-1111-1111-1111", "카드번호"), ("ssn_list", "900101-1234567", "주민등록번호"), ("pins", "010-1234-5678", "휴대폰번호"),
+                              ("tokens", "alice@demo.test", "이메일"), ("tokens", jwt, "JWT")]:
+        raw = json.dumps({key: ["hunter2", value]})
+        for text in (raw, _mask_text(raw, "full", "application/json")):
+            masked, hits, _markers = masking.mask_body_text(text, content_type="application/json")
+            assert value not in masked and "hunter2" not in masked and '"<masked:7>"' in masked
+            if text is raw or value != jwt:                                 # JWT 는 애드온이 먼저 가리고 파생 정보로 전달한다
+                assert hits and label in hits[0].split("]")[0], (key, hits)
+    for text in ('{"pins": [<marker:1>, 5678, "<marker:2 (base64)>"]}', '{"password": [<masked:5>, 5678]}'):
+        out = masking.mask_json_keys(text)
+        assert out == text.replace("5678", '"<masked:4>"')
+    assert masking.mask_body_text('{"pins": [1234, 5678]}', markers=["1234"])[0] == '{"pins": [<marker:1>, "<masked:4>"]}'
+    # 배열 원소만 가리고 뒤의 필드는 남긴다: 값을 다음 단계로 넘기면 공백 없는 JSON 에서 비밀번호 패턴이 본문 끝까지 가린다
+    compact = '{"password":["010-1234-5678"],"device":{"model":"SM-G991N"},"result":"ok"}'
+    masked, hits, _markers = masking.mask_body_text(compact)
+    assert masked == compact.replace("010-1234-5678", "<masked:13>") and "[휴대폰번호]" in hits[0] and "010-1234" not in "".join(hits)
+    assert masking.mask_body_text(masked)[0] == masked
+    partial = _mask_text(json.dumps({"tokens": [jwt]}), "partial", "application/json")
+    jwe = f"{b64u({'alg': 'dir', 'enc': 'A256GCM'})}..{'aXZpdml2aXY'}.{'Y2lwaGVydGV4dA'}.{'dGFndGFndGFn'}"
+    for text in (partial, json.dumps({"tokens": [jwe]})):
+        masked, hits, _markers = masking.mask_body_text(text)
+        assert hits and hits[0].startswith("[JWT]") and "eyJ" not in masked + hits[0]
+    for key in ("x-api-key", "passphrase", "client_api_key"):
+        assert "hunter2" not in masking.mask_json_keys('{"%s": ["hunter2", "hunter2"], "other": "hunter2"}' % key).split("other")[0]
+
+
+@pytest.mark.parametrize("body", [
+    '{"password":' + " " * 200_000 + '{"token":"abc"}}', '"token":[' * 25_000, '{"token":[' * 25_000, '"token":[1,' * 23_000, '"token":[a ' * 23_000,
+    '"token":' + "[" * 250_000, '"token":[1' + ",[1" * 60_000 + "]" * 60_000, '\\"' * 125_000, "eyJ" * 83_000, "%22eyJ" * 41_000, "\\neyJ" * 50_000, "eyJhbGciOiJub25lIn0." * 12_500, "a" * 250_000 + "@",
+    "a@" * 125_000, "a.a@a." * 41_000, 'Content-Disposition: form-data; name="a' * 6_500, 'Content-Disposition: x; name="a"\r\n' * 7_500, "Content-Disposition:" * 12_500,
+    'Content-Disposition:name="a"' + "x\r\n" * 80_000,
+], ids=["blanks", "open-keys", "open-objects", "values", "bare", "brackets", "nested", "escapes", "jwt-heads", "jwt-percent", "jwt-escape", "jwt-segments", "mail-local", "mail-at", "mail-dots",
+        "parts", "part-lines", "part-heads", "part-headers"])
+def test_masking_time_stays_linear_for_hostile_bodies(body):
+    """서버 응답은 상대가 정한다: 공백·괄호를 길게 늘인 본문 하나로 수집이 멈추지 않는다 (공백 4천 자에 약 1분 걸리던 정규식 제거)."""
+    from xraygun.hooks.protocol import mask_text
+    from xraygun.proxy_addon import _mask_text
+
+    started = time.perf_counter()
+    for mask in (lambda s: masking.mask_body_text(s), lambda s: masking.mask_body_text(s, mode="off"), mask_text,
+                 lambda s: _mask_text(s, "full", "application/json")):
+        mask(body)
+    assert time.perf_counter() - started < 15
 
 
 def test_mask_body_text_pipeline_and_json_keys():
@@ -1166,6 +1270,170 @@ def test_one_malformed_entry_does_not_end_the_parser(tmp_path):
     assert flags == [False, True, False]
 
 
+# --- mask_mode off: 원문 저장, 판정은 full 과 같음 ------------------------------------------------------------------
+
+OFF_MARKERS = ["alice@demo.test", "홍길동"]
+
+
+def judged(flow) -> dict:
+    """저장값의 형태와 무관해야 하는 것: 태그·마커·파생 정보·id·민감 적중의 라벨과 위치·크기·해시."""
+    bodies = [(side or {}).get("body") or {} for side in (flow.request, flow.response)]
+    return {"id": flow.id, "tags": flow.tags, "markers": flow.markers, "extra": flow.extra, "hits": [h.split(": ", 1)[0] for h in flow.sensitive_hits],
+            "jwt": [{k: v for k, v in j.items() if k != "claims_text"} for j in flow.jwt], "auth_fp": (flow.request or {}).get("auth_fp"),
+            "bodies": [(b.get("present"), b.get("size"), b.get("sha256")) for b in bodies]}
+
+
+def off_and_full(fd: dict, **kw) -> tuple:
+    import copy
+    return tuple(masking.derive_and_mask(copy.deepcopy(fd), mode=mode, **kw) for mode in ("off", "full"))
+
+
+def _off_flow_dict() -> tuple[dict, str]:
+    tok, _sig = _signed_jwt({"sub": "user-1001", "email": "alice@demo.test", "iat": 1700000000, "exp": 1700003600})
+    basic = base64.b64encode(b"alice@demo.test:hunter2").decode()
+    text = '{\n "email": "alice@demo.test",\n "password": ["hunter2", {"pin": 1234}],\n "id_token": "%s",\n "note": "900101-1234567"\n}' % tok
+    fd = {"kind": "http", "ts": 1794538800.0, "client": {"tls_version": "TLSv1.3", "sni": "api.example.test"},
+          "request": {"method": "POST", "scheme": "https", "host": "api.example.test", "port": 443,
+                      "url": f"https://alice%40demo.test:hunter2@api.example.test/v1/users/{tok}/010-1234-5678?auth=alice%40demo.test&access_token=hunter2-tok&q=%ED%99%8D%EA%B8%B8%EB%8F%99#sid=frag-0123",
+                      "headers": [["Authorization", f"Bearer {tok}"], ["Cookie", "sid=hunter2; uid=alice@demo.test"], ["Proxy-Authorization", f"Basic {basic}"],
+                                  ["Referer", "https://app.example.test/?token=ref-0123456789"], ["X-Memo", "rrn 900101-1234567 alice@demo.test"]],
+                      "body": {"present": True, "content_type": "application/json", "text": text}},
+          "response": {"status": 200, "headers": [["Content-Type", "application/octet-stream"], ["Set-Cookie", "session=hunter2; Path=/"]],
+                       "body": {"present": True, "content_type": "application/octet-stream", "encoding": "base64", "size": 60,
+                                "text": base64.b64encode(b"\x00\x01mail=alice@demo.test\x00 password=hunter2\x00\x02").decode()}},
+          "websocket": {"messages": 1, "samples": [{"from_client": True, "text": '{"password":"hunter2"}', "size": 22}]},
+          "error": {"msg": "reset https://api.example.test/x?token=err-0123456789 password=hunter2 alice@demo.test", "ts": 2.0}}
+    return fd, tok
+
+
+def test_off_mode_stores_raw_values_with_the_judgement_of_full_mode():
+    fd, tok = _off_flow_dict()
+    off, full = off_and_full(fd, markers=OFF_MARKERS)
+    assert judged(off) == judged(full) and (off.mask_mode, full.mask_mode) == ("off", "full")
+    req, resp = off.request, off.response
+    assert req["url"] == fd["request"]["url"] and req["headers"] == fd["request"]["headers"] and resp["headers"] == fd["response"]["headers"]
+    assert req["path"] == f"/v1/users/{tok}/010-1234-5678?auth=alice%40demo.test&access_token=hunter2-tok&q=%ED%99%8D%EA%B8%B8%EB%8F%99"
+    assert req["query"] == [["auth", "alice@demo.test"], ["access_token", "hunter2-tok"], ["q", "홍길동"]]
+    assert off.full_bodies["request"] == fd["request"]["body"]["text"] and req["body"]["preview"] == fd["request"]["body"]["text"]
+    assert resp["body"]["preview"] == "<binary 60 bytes>" and off.websocket["samples"][0]["text"] == '{"password":"hunter2"}'
+    assert off.error["msg"] == fd["error"]["msg"]
+    blob = json.dumps(off.to_dict(), ensure_ascii=False)
+    assert "<masked:" not in blob and "<marker:" not in blob and "***" not in blob
+    # 파생 정보: 자리표시자가 없어도 URL 토큰 키와 마커 라벨이 남는다 (값은 싣지 않음)
+    assert off.extra["url_secret_params"] == ["auth", "access_token", "q"] and off.extra["url_markers"][0].startswith("marker:1") and "marker:2" in off.extra["url_markers"]
+    assert json.loads(off.jwt[0]["claims_text"])["email"] == "alice@demo.test" and full.jwt[0]["claims_text"] is None
+    # 발췌는 걸린 줄의 원문
+    hits = "\n".join(off.sensitive_hits)
+    assert '[비밀번호] 요청 본문: "password": ["hunter2", {"pin": 1234}],' in hits and '[주민등록번호] 요청 본문: "note": "900101-1234567"' in hits
+    assert "요청 헤더 Cookie: sid=hunter2; uid=alice@demo.test" in hits and "mail=alice@demo.test (binary 추출)" in hits
+    assert "900101-1234567" not in json.dumps(full.to_dict(), ensure_ascii=False) and "hunter2" not in json.dumps(full.to_dict(), ensure_ascii=False)
+
+
+@pytest.mark.parametrize("name,kind", SWEEP + [("burp_log_requests.txt", "burp_log"), ("events.jsonl", "events")])
+def test_off_mode_judgement_equals_full_mode_for_every_parser(name, kind):
+    if kind == "events":
+        fds = [parsers.normalize_event(e) for e in load_events()]
+    elif kind == "burp_log":
+        fds = list(parsers.iter_burp_log(FIX / name, FIX / "burp_log_responses.txt"))
+    else:
+        fds = list(parsers.iter_import(FIX / name, kind))
+    assert fds
+    for fd in fds:
+        off, full = off_and_full(fd, markers=["alice@example.test", "alice"])
+        assert judged(off) == judged(full), fd.get("request")
+        if off.request is not None:
+            assert off.request["headers"] == [list(h) for h in fd["request"]["headers"]]
+            sent = fd["request"].get("body") or {}
+            if sent.get("text") and sent.get("encoding") != "base64":
+                assert off.full_bodies["request"] == sent["text"]
+
+
+def test_off_mode_low_level_functions_return_the_original_text():
+    tok, _sig = _signed_jwt({"sub": "u", "email": "alice@demo.test"})
+    markers = ["alice@demo.test"]
+    assert masking.mask_jwts(f"x {tok}", "off", markers) == (f"x {tok}", 1, ["marker:1 (base64)"])
+    text = '{"password": "hunter2", "mail": "alice@demo.test"}'
+    kept, hits, labels = masking.mask_body_text(text, content_type="application/json", markers=markers, mode="off")
+    assert kept == text and labels == masking.mask_body_text(text, content_type="application/json", markers=markers)[2] == ["marker:1"]
+    assert hits == [f"[비밀번호] 본문: {text}"]
+    pairs, keys, labels, _hits = masking.mask_query_pairs([["token", "abc"], ["q", "alice@demo.test"], ["n", None], "bad"][:3], markers, mode="off")
+    assert pairs == [["token", "abc"], ["q", "alice@demo.test"], ["n", ""]] and keys == ["token"] and labels == ["marker:1"]
+    url = "https://api.example.test/a%2Fb/alice@demo.test?token=abc&x=%20y"
+    raw_url, info = masking.mask_url(url, markers=markers, mode="off")
+    assert raw_url == url and info["path"] == "/a%2Fb/alice@demo.test?token=abc&x=%20y" and info["query"] == [["token", "abc"], ["x", " y"]]
+    masked_url, full = masking.mask_url(url, markers=markers)
+    assert (info["masked_url"], info["masked_path"], info["masked_query"]) == (masked_url, full["path"], full["query"]) and "abc" not in masked_url
+    separate = masking.mask_url("https://api.example.test/a", query=[["token", "a b"]], mode="off")         # 쿼리를 따로 주는 내보내기 형식
+    assert separate[0] == "https://api.example.test/a?token=a%20b" and separate[1]["query"] == [["token", "a b"]]
+    assert masking.mask_urls_in_text("see http://[::1/broken?token=x", location="URL", mode="off")[0] == "see http://[::1/broken?token=x"
+
+
+def test_off_mode_excerpt_is_the_matching_raw_line_even_when_a_value_spans_lines():
+    """줄바꿈이 든 값은 판정용 사본에서 자리표시자 하나로 줄어 줄 수가 달라진다: 발췌는 걸린 줄의 원문이어야 한다."""
+    text = '{\n"password": "first\nsecond\nthird",\n"memo": "rrn 900101-1234567",\n"mail": "bob@demo.test"\n}'
+    masked, full_hits, _m = masking.mask_body_text(text, content_type="application/json", mode="full")
+    kept, hits, _m = masking.mask_body_text(text, content_type="application/json", mode="off")
+    assert len(masked.splitlines()) < len(text.splitlines()) and kept == text                         # 시험 전제: 줄 수가 실제로 다름
+    assert [h.split(": ", 1)[0] for h in hits] == [h.split(": ", 1)[0] for h in full_hits]
+    assert '[주민등록번호] 본문: "memo": "rrn 900101-1234567",' in hits and '[이메일] 본문: "mail": "bob@demo.test"' in hits
+
+
+def test_off_mode_excerpt_keeps_the_match_after_a_value_with_a_line_separator():
+    """값 안의 U+2028 도 줄 구분으로 세므로 원문 한 줄이 여러 조각이 된다: 발췌는 첫 조각에서 끊기지 않고 걸린 값까지 담는다."""
+    text = '{"token": ["ab\u2028cd"], "phone": "010-1234-5678"}'
+    _text, hits, _m = masking.mask_body_text(text, content_type="application/json", mode="off")
+    assert hits == ['[휴대폰번호] 본문: {"token": ["ab cd"], "phone": "010-1234-5678"}']
+
+
+def test_off_mode_keeps_the_key_names_full_mode_shows_in_the_preview():
+    """긴 토큰 뒤의 키는 원문 미리보기에서 잘리고 full 미리보기에는 남는다 → 이름만 preview_keys 로 남긴다 (flow.update 판정용)."""
+    sent = {"present": True, "content_type": "application/json", "text": json.dumps({"app": "x", "access_token": "t" * 5000, "min_version": "3.0"})}
+    off, full = (masking.process_body(sent, side="응답", mode=mode)[0] for mode in ("off", "full"))
+    assert "min_version" not in off["preview"] and "min_version" in full["preview"]                          # 시험 전제
+    assert off["preview_keys"] == ["min_version"] and "preview_keys" not in full
+    assert "preview_keys" not in masking.process_body({**sent, "text": '{"min_version": "3.0"}'}, side="응답", mode="off")[0]
+    form = masking.process_body({"present": True, "content_type": "application/x-www-form-urlencoded", "text": "token=" + "t" * 5000 + "&app_version=1"},
+                                side="요청", mode="off")[0]
+    assert form["preview_keys"] == ["app_version"]
+
+
+def test_off_mode_accepts_values_already_masked_by_the_sender():
+    """전송 측이 full·partial 로 가린 값은 받은 그대로 저장하고 derived 블록과 자리표시자로 full 과 같게 판정한다 (서명 없는 토큰·URL 토큰)."""
+    off, full = off_and_full(parsers.normalize_event(_derived_event()))
+    assert judged(off) == judged(full) and {"jwt", "jwt_alg_none", "jwt_no_exp", "token_in_url"} <= set(off.tags)
+    assert ["sig", "<masked:120>"] in off.request["query"] and dict(off.request["headers"])["Authorization"] == "Bearer <masked:46>"
+    assert off.extra["url_secret_params"] == ["sig"]
+
+
+@pytest.mark.parametrize("header, claims", [
+    ({}, {"sub": "u", "iat": "1700000000", "exp": "1700003600"}),                 # 문자열 시각: 송신 쪽 derived 에서는 None
+    ({"typ": {"a": 1}, "kid": ["k1"]}, {"sub": "u", "exp": 1700003600}),            # 객체·배열 typ·kid: 플로우가 버려지지 않아야 함
+])
+def test_off_mode_counts_an_unusual_jwt_once_with_derived(header, claims):
+    from xraygun.proxy_addon import _derive_jwt
+    parts = [base64.urlsafe_b64encode(json.dumps(p).encode()).rstrip(b"=").decode() for p in ({"alg": "HS256", **header}, claims)]
+    tok = ".".join([*parts, "c2lnbmF0dXJlLTAxMjM0NTY3ODk"])
+    infos: list[dict] = []
+    _derive_jwt(tok, "authorization", infos)
+    evt = _derived_event(derived={"mask_mode": "off", "jwt": infos, "token_params": []})
+    evt["request"]["headers"] = [["Authorization", f"Bearer {tok}"]]
+    flow = masking.derive_and_mask(parsers.normalize_event(evt), mode="off")
+    assert len(infos) == 1 and [j["exp"] for j in flow.jwt] == [1700003600.0]
+    assert "jwt" in flow.tags and "jwt_no_exp" not in flow.tags
+
+
+def test_off_mode_counts_a_jwt_once_when_the_addon_also_sends_derived():
+    """off 전송은 토큰 원문과 derived 를 함께 싣는다: 같은 토큰을 두 번 세지 않는다 (aud 는 애드온이 120자로 줄인다)."""
+    from xraygun.proxy_addon import _derive_jwt
+    tok, _sig = _signed_jwt({"sub": "u", "aud": [f"audience-{i:02d}.example.test" for i in range(12)], "iat": 1700000000, "exp": 1700003600})
+    infos: list[dict] = []
+    _derive_jwt(tok, "authorization", infos)
+    evt = _derived_event(derived={"mask_mode": "off", "jwt": infos, "token_params": []})
+    evt["request"]["headers"] = [["Authorization", f"Bearer {tok}"]]
+    flow = masking.derive_and_mask(parsers.normalize_event(evt), mode="off")
+    assert infos and len(flow.jwt) == 1 and flow.jwt[0]["fp"] and flow.mask_mode == "off"
+
+
 def test_error_messages_are_masked_before_storage():
     """SEC-19: 오류 문구 안의 URL 토큰·JWT·입력 마커·민감 패턴은 저장 전에 가린다."""
     tok, sig = _signed_jwt({"sub": "1"})
@@ -1250,3 +1518,20 @@ def test_normalize_event_brackets_ipv6_listeners_like_traffic_proxy_listen():
     assert listener(["::ffff:192.168.0.10", 8080]) == "192.168.0.10:8080"
     assert listener(["192.168.0.10", 8080]) == "192.168.0.10:8080" and listener(["*", 8080]) == "*:8080"
     assert listener(["::1", None]) is None and listener(["::1", 0]) is None and listener(None) is None
+
+
+def test_token_patterns_start_with_a_literal_so_ordinary_bodies_are_skipped_quickly():
+    """실기기 점검 회귀: 토큰의 시작 자리를 보는 조건을 eyJ 앞에 두면 정규식이 고정 문자열로 시작하지 않아 토큰이 없는 256 KiB 본문마다 약 7ms 가 더 걸리고
+    수집이 밀렸다 → 조건은 eyJ 뒤에 둔다. 시작 자리 판정은 그대로다: 단어 중간의 긴 헤더만 512자에서 끊는다."""
+    from xraygun import proxy_addon
+    from xraygun.checks.adb import SENSITIVE_PATTERNS
+    from xraygun.flows import masking
+    from xraygun.hooks import protocol
+
+    patterns = [masking.JWT_RX, masking._JWS_RX, masking._JWE_RX, protocol._JWS_RX, protocol._JWE_RX, proxy_addon._JWT_SCAN_RX,
+                *(re.compile(p["regex"]) for p in SENSITIVE_PATTERNS if p["desc"] == "JWT"), *(rx for rx, desc in protocol.MASK_PATTERNS if desc == "JWT")]
+    assert len(patterns) == 8 and all(rx.pattern.startswith("eyJ") for rx in patterns)
+    token = "eyJ" + "a" * 600 + "." + "b" * 20 + "." + "c" * 20
+    for before in ("", " ", '"', "%22", "\\n", "\\u0022"):
+        assert masking.JWT_RX.search(before + token).group(0) == token, before
+    assert masking.JWT_RX.search("x" + token) is None and masking.JWT_RX.search("x" + token.replace("a" * 600, "a" * 100)) is not None

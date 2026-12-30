@@ -50,7 +50,7 @@ XML_CHUNK_BYTES = 65536
 MAX_DECODED_BODY = 8 * 1024 * 1024     # 가져오기 본문 압축 해제 상한 (traffic.body_limit 최대 4 MiB 의 두 배, 압축 폭탄 차단)
 INVALID_KEY = "_invalid"               # 항목 단위 해석 실패 표지 (가져오기는 계속)
 # mitmproxy 12 (traffic extra) 는 Python 3.12 이상 전용: 3.10/3.11 서버에는 설치되지 않으므로 별도 환경의 mitmdump 재생·HAR 내보내기를 함께 안내
-MITM_MISSING = (".mitm 가져오기는 mitmproxy 패키지 필요 (Python 3.12 이상, pip install 'xraygun[traffic]') → 3.10/3.11 은 별도 환경"
+MITM_MISSING = (".mitm 가져오기는 mitmproxy 패키지 필요 (Python 3.12 이상, x-raygun 폴더에서 pip install -e '.[traffic]') → 3.10/3.11 은 별도 환경"
                 "(pipx install --python 3.12 mitmproxy)의 mitmdump -nr 재생 또는 HAR 로 내보내기")
 ENTITY_REJECT = "Burp XML: 엔티티 선언 포함 → 가져오기 거부"
 TOO_LARGE = "가져오기 파일 크기 상한 {mb}MB 초과 → 분할 내보내기 또는 .mitm 스트림 사용 (traffic.import_max_mb)"
@@ -474,7 +474,7 @@ def _event_body(body: Any) -> dict[str, Any]:
 
 
 def _derived_block(raw: Any) -> dict[str, Any] | None:
-    """애드온의 derived 블록 (전송 전 마스킹된 값의 파생 정보): jwt 항목 목록과 token_params 키 목록만 넘긴다 (§6.3, G3b derived)."""
+    """애드온의 derived 블록 (원문에서 먼저 뽑은 파생 정보, 전송값이 마스킹됐을 때의 판정 근거): jwt 항목 목록과 token_params 키 목록만 넘긴다 (§6.3, G3b derived)."""
     if not isinstance(raw, dict):
         return None
     jwt = [dict(j) for j in (raw.get("jwt") or []) if isinstance(j, dict)][:DERIVED_JWT_LIMIT] if isinstance(raw.get("jwt"), list) else []
@@ -607,6 +607,8 @@ def _normalize_event(evt: dict[str, Any]) -> dict[str, Any] | None:
             websocket["messages"] = max(websocket.get("messages") or 0, 1)
             websocket["samples"] = [{"from_client": bool(wm.get("from_client")), "text": wm.get("text"), "size": _int(wm.get("size")),
                                      "encoding": wm.get("encoding") or ("base64" if str(wm.get("type") or "").upper() == "BINARY" else "utf-8")}]
+            if wm.get("truncated"):
+                websocket["samples"][0]["truncated"] = True        # 송신 쪽 상한에서 잘린 메시지: 뒤쪽은 대조할 수 없음
         kind = "websocket" if websocket is not None or scheme in ("ws", "wss") else "http"
         ts = _float(req.get("timestamp_start")) or _float(evt.get("timestamp_created")) or _float(evt.get("timestamp")) or now
         ts_end = (_float(resp.get("timestamp_end")) if isinstance(resp, dict) else None) or (error["ts"] if error else None)
@@ -783,7 +785,7 @@ def iter_har(path: str | Path, *, max_mb: int = 64) -> Iterator[dict[str, dict[s
     text = p.read_bytes().decode("utf-8-sig", errors="replace")
     try:
         doc = json.loads(text)
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         raise ImportRejected(f"HAR 해석 실패: {p.name} ({e})") from e
     log = doc.get("log") if isinstance(doc, dict) else None
     if not isinstance(log, dict):

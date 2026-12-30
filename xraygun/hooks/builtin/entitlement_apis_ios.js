@@ -13,8 +13,8 @@
 // MASTG-TEST-0363 (runtime use of entitlement-backed APIs for unjustified capability exposure, MASTG-DEMO-0127 table). Each API is
 // mapped to the entitlement that enables it (shown as an argument for the join with the signed entitlements of the static check,
 // MASTG-TEST-0362): a declared entitlement whose API never appears is a candidate for removal, an observed one needs a matching user
-// feature. Calls made inside system frameworks are not counted; identifiers (group, container, access group) are masked. Nothing is
-// altered.
+// feature. Calls made inside system frameworks are not counted; identifiers (group, container, access group) are masked unless mask_mode
+// is off. Nothing is altered.
 (function () {
   const P = xr.params || {};
   const RATE = Number(P.rate || 10);
@@ -45,7 +45,9 @@
       return !!(k && k[sel] && base && k[sel].implementation.equals(base.implementation));
     } catch (e) { return false; }
   }
+  const watched = [];
   function watch(cls, sel, tag, entitlement, detailOf) {
+    watched.push(cls);
     if (inheritedFromNSObject(cls, sel)) { xr.log("debug", cls + " " + sel + " 는 NSObject 구현 → 후킹 생략"); return; }
     // 프리루드 xr.objcHook: 호출 뒤 관측
     const l = xr.objcHook(cls, sel, function (a, ret, ctx) {
@@ -115,6 +117,8 @@
     if (l) hooked++; else failed++;
   });
 
+  xr.watchClasses(watched);                                                 // 늦게 올라온 프레임워크의 호출은 보지 못했다
+  xr.require(["SecItemAdd", "SecItemCopyMatching", "NSFileManager - containerURLForSecurityApplicationGroupIdentifier:"]);
   if (hooked === 0) xr.progress("unsupported", { detail: "entitlement 기반 프레임워크 미로드" });
   else xr.progress("hooked", { hooked: hooked, failed: failed });
 })();

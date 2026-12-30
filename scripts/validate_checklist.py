@@ -9,13 +9,24 @@
 종료 코드 0 = 통과, 1 = 오류 있음.
 
 검사 규칙 (오류):
+- manual_list(수동 점검표에 두는 항목)는 YAML 불리언. 문자열 "true" 는 오류.
 - 항목 필수 필드, ID 형식, 표준 ID(MASVS/MASWE/MASTG/Mobile Top 10), platform/severity/method 값, interval(5 이상 정수),
   timeout(5 이상 3600 이하 정수, 초; 플러그인 1회 실행 상한, 생략 시 엔진 기본 120초).
 - check 매핑의 키는 name|check, params, interval, timeout 만 허용(오타 방지). 한 항목 안의 check 이름 중복 금지(결과가 스펙 이름으로
   저장되므로 hook.observe 는 scripts 목록으로 통합).
-- 플러그인 등록 여부와 params 키(PLUGIN_PARAM_KEYS): source.grep 은 max_files·exclude_prefixes, ios.binary_strings 는
-  scope(all|main) 까지 허용. absent_status 는 match_is_fail/match_is_review 에서 pass|review|fail, match_is_pass 에서 review|fail.
-  manifest.permissions 의 extra_dangerous 는 문자열 목록, adb.sqlite_scan 의 include_wal 과 adb.flag_secure 의 strict_windows 는
+- 플러그인 등록 여부와 params 키(PLUGIN_PARAM_KEYS, 공통 키 COMMON_PARAM_KEYS): source.grep 은 max_files·exclude_prefixes, ios.binary_strings 는
+  scope(all|main)·review_patterns·linked_frameworks(그 기능에 필요한 시스템 프레임워크 이름 목록, 링크되면 미발견은 확인필요) 까지 허용. 두 플러그인의 framework_neutral(YAML 불리언)은 매니페스트·NSC 등 플랫폼 선언만으로 판정이 끝나 앱 프레임워크(Flutter·React Native 등)와 무관한 행에만 쓴다. absent_status 는 match_is_fail/match_is_review 에서 pass|review|fail, match_is_pass 에서 review|fail.
+  source.grep 의 usage_patterns·native_patterns 는 patterns 와 같은 형식이고, script_patterns·smali_patterns(YAML 불리언)는 patterns 가 그 문법에서도
+  약점을 찾는 행에만 쓴다. native_opaque(YAML 불리언)는 정적 링크하면 이름이 남지 않는 기능(암호·난수)의 행에 쓴다. 정규식 목록의 원소 매핑은 regex·desc·flags(i) 키만 허용한다(따옴표 없는 desc 의 쉼표 뒤가 잘리는 오타 방지).
+  source.grep 의 patterns 원소에는 exts(적용할 확장자 목록, 행의 exts 와 겹쳐야 함), multiline(true, 파일 전체 검색), origin(호출 대상의 출처 조건:
+  weak·guarded 정규식과 desc, 선택 call 정규식), where(일치한 자리의 조건, source_grep.WHERE 의 이름)도 쓸 수 있다. origin 과 where 는
+  multiline: true 인 match_is_fail 원소 전용이다. review_patterns 는 review_summary 와 함께 지정하고,
+  app_code_only(YAML 불리언)는 match_is_fail·match_is_review 행에만 쓴다. harmless(취약으로 세지 않을 일치의 규칙 이름 목록, source_grep.HARMLESS)는
+  match_is_fail 행에만 쓴다.
+  usage_patterns·review_patterns 원소에는 safe(안전이 코드에서 확인되는 형태의 정규식 또는 그 목록), requires(파일에 함께 있어야 하는 정규식),
+  target_sdk_max(1 이상 정수), exts(적용할 확장자 목록), library(true, 라이브러리 코드에서도 찾음), unseen_class(true, 그룹 cls 의 클래스 본문을
+  점검하지 못했을 때만 셈)도 쓸 수 있다. 정규식은 모두 여러 줄 모드로 컴파일되어야 한다.
+  manifest.permissions 의 extra_dangerous 와 adb.flag_secure 의 sensitive_screens(액티비티 이름, * 는 아무 글자)는 문자열 목록, adb.sqlite_scan 의 include_wal 과 adb.flag_secure 의 strict_windows 는
   YAML 불리언(true|false). adb.webview_debug 는 params 없이 interval 만 지정한다.
 - params 값 형식: BOOL_PARAMS(YAML 불리언), STR_LIST_PARAMS(문자열 목록), INT_PARAMS·FLOAT_PARAMS(범위), ENUM_PARAMS(허용값),
   PATTERN_PARAMS(정규식 형식, flow.* 의 session 은 current|latest|all|unsessioned|cap-YYYYmmdd-HHMMSS|cap-demo),
@@ -26,7 +37,7 @@
   custom/파일.js(실행 시 프로젝트 hooks/ 기준 해석 → 경고만). 내장 이름은 xraygun/hooks/builtin 카탈로그(또는 --scripts-dir 의 프로젝트
   스크립트)에 있어야 하고 항목 platform 과 스크립트 플랫폼이 겹쳐야 한다. 우회(bypass_*) 스크립트는 scripts 에 지정할 수 없고
   suspend_on(이름 또는 fnmatch 글롭)으로 판정 보류만 지정한다. fail_tags·review_tags·pass_tags·fail_tags_unless 의 태그는 내장
-  스크립트의 고정 태그 어휘(SCRIPT_TAGS, DESIGN §5.6)와 공통 태그(sensitive, raw, unsupported) 안에 있어야 한다. args 는 4 KiB 이하
+  스크립트의 고정 태그 어휘(SCRIPT_TAGS, DESIGN §5.6)와 공통 태그(sensitive, raw, unsupported, undetermined) 안에 있어야 한다. args 는 4 KiB 이하
   매핑. hook.probe 의 script 는 probe 모드 스크립트.
 - 요약 문구 형식(CLA-11): source.grep / ios.binary_strings 의 match_is_fail·match_is_review 모드는 fail_summary(그대로 출력)와
   pass_summary 에 판단 절(→)이 있어야 하고, match_is_pass 모드의 pass_summary 에는 → 가 없어야 한다(플러그인이 건수와 판단 절을
@@ -36,7 +47,8 @@
 - 부재 판정 문구(GAP R2-04): absent_status: pass 인 hook.observe 의 absent_summary 판단 절(→ 뒤)은 없음·미사용·미적용·정상·안전·양호로 끝날 수
   없다. 미관측은 점검자가 그 기능을 수행하지 않았을 가능성을 포함하므로 '수행한 기능 범위에서 … 미확인, … 수행 후 재평가' 형태로 쓴다
   (CATEGORICAL_ABSENT_ENDINGS; 추정·확인·재평가·대조 등으로 끝나는 한정·지시 문구는 허용).
-- 문장 표현 규칙: 항목 title·description·howto 와 모든 스펙의 요약 문구(*_summary, summary_*)·patterns desc 에 이모지, 금지 기호(느낌표·물결표,
+- fail_as_review(source.grep 의 match_is_fail 모드·adb.prefs_plaintext·adb.sqlite_scan·ios.storage_scan): 취약을 확인필요로 낮추고 요약의 판단 절로 쓰는 문구. 비어 있지 않고 → 가 없는 문자열.
+- 문장 표현 규칙: 항목 title·description·howto 와 모든 스펙의 요약 문구(*_summary, summary_*, fail_as_review)·정규식 목록 desc 에 이모지, 금지 기호(느낌표·물결표,
   전각 ！～〜, → 외 화살표 ← ↔ ⇒ -> =>), 서술형 종결(합니다·습니다·입니다·됩니다·세요·십시오·해요·예요, 어절 끝의 어요·아요·에요·여요), 금지 단어
   (AI·인공지능·스마트)와 BANNED 표현(혁신·멋진·ㅎㅎ) 불가. 범위는 – 로 표기(5–3600). hook.observe 요약 문구는 아래 자리표시자 규칙과 함께 검사.
 - refs URL(UI-15): http:// 또는 https:// 로 시작.
@@ -64,6 +76,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from xraygun.checks import REGISTRY
+from xraygun.checks.code_scope import effective_exts
+from xraygun.checks.flow import TRACKING_VERDICT_ITEMS
+from xraygun.checks.source_grep import DEFAULT_EXTS, HARMLESS, WHERE
 from xraygun.flows.model import PIN_ITEMS, SESSION_PARAM_RX, parse_iso
 from xraygun.hooks.protocol import TAG_RX
 from xraygun.hooks.scripts import BUILTIN_REF_PREFIX, builtin_catalog, scan_scripts
@@ -86,44 +101,55 @@ FLOW_PLUGINS = ("flow.cleartext", "flow.tls", "flow.pinning", "flow.sensitive", 
 # SPEC 5절 플러그인 로스터 (병렬 개발 중 아직 등록되지 않은 플러그인은 --part 모드에서 경고만)
 ROSTER = {
     "manifest.debuggable", "manifest.allow_backup", "manifest.cleartext", "manifest.nsc", "manifest.exported",
-    "manifest.fileprovider", "manifest.permissions", "manifest.deeplinks", "manifest.target_sdk",
+    "manifest.fileprovider", "manifest.permissions", "manifest.deeplinks", "manifest.target_sdk", "manifest.min_sdk", "apk.native_libs",
+    "apk.signing_cert",
     "source.grep", "source.obfuscation", "source.sdk_inventory", "secrets.scan", "sca.osv", "net.tls_scan",
     "adb.device_info", "adb.debuggable", "adb.allow_backup", "adb.root_detection", "adb.frida_detection",
     "adb.emulator_detection", "adb.flag_secure", "adb.logcat_sensitive", "adb.prefs_plaintext", "adb.sqlite_scan",
     "adb.file_permissions", "adb.clipboard", "adb.screenshot", "adb.proxy_settings", "adb.webview_debug",
     "ios.device_info", "ios.syslog_sensitive", "ios.jailbreak_detection", "ios.screenshot", "ios.plist_ats",
     "ios.plist_url_schemes", "ios.entitlements", "ios.privacy_manifest", "ios.binary_protections",
-    "ios.binary_strings", "ios.bundle_inventory",
+    "ios.binary_strings", "ios.bundle_inventory", "ios.storage_scan",
 } | set(HOOK_PLUGINS) | set(FLOW_PLUGINS)
 # flow.* 공통 params (세션 선택·귀속 필터·1차 도메인·증적 줄 수·증적 전용)
-FLOW_COMMON = {"first_party_hosts", "ignore_hosts", "min_attribution", "include_os_noise", "session", "keep", "evidence_only"}
+FLOW_COMMON = {"first_party_hosts", "ignore_hosts", "min_attribution", "include_os_noise", "session", "keep", "evidence_only",
+               "min_flows"}
 PLUGIN_PARAM_KEYS = {
     "ios.entitlements": {"check"},
     "ios.screenshot": {"keep"},
     "source.grep": {"patterns", "exts", "mode", "fail_summary", "pass_summary", "absent_status", "absent_summary",
-                    "max_hits", "exclude_dirs", "root", "max_files", "exclude_prefixes"},
+                    "max_hits", "exclude_dirs", "root", "max_files", "exclude_prefixes", "framework_neutral", "usage_patterns",
+                    "native_patterns", "native_opaque", "script_patterns", "smali_patterns", "review_patterns", "review_summary",
+                    "app_code_only", "library_review", "unknown_review", "shipped_comments", "harmless", "fail_as_review", "typed_summary",
+                    "typed_shared"},
     "ios.binary_strings": {"patterns", "mode", "fail_summary", "pass_summary", "absent_status", "absent_summary", "max_hits",
-                           "scope"},
+                           "scope", "framework_neutral", "linked_frameworks", "review_patterns", "review_summary"},
     "manifest.target_sdk": {"min_target"},
-    "adb.logcat_sensitive": {"patterns", "initial_lines", "keep"},
-    "ios.syslog_sensitive": {"patterns", "seconds", "keep"},
-    "adb.prefs_plaintext": {"patterns"},
-    "adb.sqlite_scan": {"patterns", "max_bytes", "include_wal"},
+    "manifest.min_sdk": {"min_supported"},
+    "apk.native_libs": set(),
+    "apk.signing_cert": set(),
+    "adb.logcat_sensitive": {"patterns", "initial_lines", "keep", "evidence_only"},
+    "ios.syslog_sensitive": {"patterns", "seconds", "keep", "evidence_only"},
+    "ios.bundle_inventory": {"min_sdk", "file_sharing"},
+    "adb.prefs_plaintext": {"patterns", "max_bytes", "max_total_bytes", "fail_as_review"},
+    "adb.sqlite_scan": {"patterns", "max_bytes", "max_total_bytes", "include_wal", "fail_as_review"},
+    "ios.storage_scan": {"check", "patterns", "max_bytes", "max_total_bytes", "keychain", "fail_as_review"},
+    "adb.file_permissions": {"patterns", "max_bytes", "max_total_bytes"},
     "adb.clipboard": {"patterns", "keep"},
     "adb.screenshot": {"keep"},
-    "adb.flag_secure": {"strict_windows"},
+    "adb.flag_secure": {"strict_windows", "sensitive_screens"},
     "adb.webview_debug": set(),
     "manifest.permissions": {"extra_dangerous"},
     "secrets.scan": {"root", "include_archives", "max_hits", "min_entropy", "extra_patterns"},
     "sca.osv": {"offline", "timeout"},
     "net.tls_scan": {"hosts"},
-    "source.obfuscation": {"threshold"},
+    "source.obfuscation": {"threshold", "min_sample"},
     "source.sdk_inventory": {"max_items"},
 }
 # hook.observe 의 items(§5.2 라우팅 힌트)는 xraygun/checks/hook.py 가 읽지 않으므로 허용하지 않는다 (지정해도 동작하지 않는 키 방지)
 PLUGIN_PARAM_KEYS.update({
     "hook.observe": {"scripts", "script", "args", "fail_tags", "review_tags", "pass_tags", "fail_tags_unless", "other_status", "patterns",
-                     "pattern_status", "absent_status", "min_session_seconds", "duration", "keep", "evidence_only", "suspend_on",
+                     "pattern_status", "absent_status", "min_session_seconds", "duration", "keep", "evidence_only", "fail_known_secrets", "suspend_on",
                      "summary_fail", "summary_review", "summary_pass", "absent_summary"},
     "hook.probe": {"script", "targets", "grace_seconds", "auto_load", "delay_seconds", "keep"},
     "flow.cleartext": FLOW_COMMON | {"include_websocket", "include_non_http", "allow_hosts_cleartext"},
@@ -135,6 +161,15 @@ PLUGIN_PARAM_KEYS.update({
     "flow.update": FLOW_COMMON | {"version_fields", "response_fields", "absent_status", "min_session_seconds"},
 })
 GREP_PLUGINS = ("source.grep", "ios.binary_strings")
+# GREP_PLUGINS 의 정규식 목록 params 와 원소 매핑에 허용되는 키 (쉼표가 든 desc 를 따옴표 없이 쓰면 잘린 뒷부분이 다른 키가 된다)
+GREP_PATTERN_KEYS = ("patterns", "usage_patterns", "review_patterns", "native_patterns")
+GREP_PATTERN_FIELDS = ("regex", "desc", "flags")
+# source.grep 의 patterns 원소에만 허용되는 키: 적용할 확장자, 줄이 아닌 파일 전체 검색, 호출 대상의 출처 조건
+GREP_LINE_FIELDS = GREP_PATTERN_FIELDS + ("exts", "multiline", "origin", "where")
+GREP_ORIGIN_FIELDS = ("weak", "guarded", "desc", "call")
+# usage_patterns·review_patterns 원소에만 허용되는 키: 안전한 형태(제외), 같은 파일의 전제, 적용되는 targetSdk 상한, 적용할 확장자,
+# 라이브러리 코드에서도 찾을지, 본문을 보지 못한 클래스의 호출만 셀지
+GREP_USAGE_FIELDS = GREP_PATTERN_FIELDS + ("safe", "requires", "target_sdk_max", "exts", "library", "unseen_class")
 GREP_MODES = ("match_is_fail", "match_is_review", "match_is_pass")
 # absent_status 허용값: 일치 → 취약/확인필요 모드는 미발견 시 pass(기본)|review|fail, 일치 → 양호 모드는 review(기본)|fail
 ABSENT_STATUS_BY_MODE = {
@@ -150,26 +185,38 @@ MIN_INTERVAL = 5
 MIN_TIMEOUT, MAX_TIMEOUT = 5, 3600
 # 후킹·트래픽 스펙의 주기 규칙: 접두사 → (interval 하한, interval 상한, timeout 상한). 메모리 내 평가라 1회 실행은 짧고 주기적으로 재평가한다
 PERIODIC_RULES: dict[str, tuple[int, int, int]] = {"hook.": (15, 30, 30), "flow.": (20, 60, 60)}
+# 모든 플러그인 공통 params (엔진이 처리): support_only: true 인 행의 pass 는 보조 근거이며 단독으로 항목을 양호로 만들지 않는다
+COMMON_PARAM_KEYS = frozenset({"support_only"})
+# 찾은 것이 없어도 pass 를 내는 점검. 선언을 읽거나 값을 재지 않았으므로 그 pass 는 항목을 양호로 만들 수 없다 (support_only: true 를 적는다)
+SEARCH_PLUGINS = GREP_PLUGINS + ("adb.prefs_plaintext", "adb.sqlite_scan", "ios.storage_scan")
 # 불리언 params (YAML true|false 만 허용, "yes"·1 등 문자열·정수는 오류)
-BOOL_PARAMS = {("adb.sqlite_scan", "include_wal"), ("adb.flag_secure", "strict_windows")}
-BOOL_PARAMS |= {("hook.observe", "evidence_only"), ("hook.probe", "auto_load"), ("flow.cleartext", "include_websocket"),
+BOOL_PARAMS = {("adb.sqlite_scan", "include_wal"), ("adb.flag_secure", "strict_windows"),
+               ("source.grep", "framework_neutral"), ("ios.binary_strings", "framework_neutral"),
+               ("source.grep", "script_patterns"), ("source.grep", "smali_patterns"),
+               ("source.grep", "native_opaque"), ("source.grep", "app_code_only"), ("source.grep", "library_review"), ("source.grep", "unknown_review"), ("source.grep", "shipped_comments"),
+               ("source.grep", "typed_shared"),
+               ("adb.logcat_sensitive", "evidence_only"), ("ios.syslog_sensitive", "evidence_only"), ("ios.bundle_inventory", "file_sharing")}
+BOOL_PARAMS |= {("hook.observe", "evidence_only"), ("hook.observe", "fail_known_secrets"), ("hook.probe", "auto_load"), ("flow.cleartext", "include_websocket"),
                 ("flow.cleartext", "include_non_http"), ("flow.tls", "require_lowered"), ("flow.pinning", "require_ca_trust_known"),
                 ("flow.sensitive", "fail_on_third_party"), ("flow.sensitive", "scan_responses"), ("flow.sensitive", "scan_binary")} \
     | {(p, k) for p in FLOW_PLUGINS for k in ("include_os_noise", "evidence_only")}
 # 문자열 목록 params
-STR_LIST_PARAMS = {("manifest.permissions", "extra_dangerous")}
+STR_LIST_PARAMS = {("manifest.permissions", "extra_dangerous"), ("adb.flag_secure", "sensitive_screens"), ("ios.binary_strings", "linked_frameworks")}
 STR_LIST_PARAMS |= {("hook.observe", k) for k in ("scripts", "fail_tags", "review_tags", "pass_tags", "fail_tags_unless", "suspend_on")} \
     | {("hook.probe", "targets"), ("flow.cleartext", "allow_hosts_cleartext"), ("flow.sensitive", "pii_markers"),
        ("flow.pinning", "pin_failure_patterns"), ("flow.hosts", "declared_domains")} \
     | {(p, k) for p in FLOW_PLUGINS for k in ("first_party_hosts", "ignore_hosts")}
-# 정수 params: (플러그인, 키) → (하한, 상한)
+# 정수 params: (플러그인, 키) → (하한, 상한). min_flows 는 flow.* 확정 pass 에 필요한 서로 다른 요청 수
 INT_PARAMS: dict[tuple[str, str], tuple[int, int]] = {
     ("hook.observe", "min_session_seconds"): (10, 3600), ("hook.observe", "duration"): (0, 86400), ("hook.observe", "keep"): (1, 200),
     ("hook.probe", "grace_seconds"): (5, 300), ("hook.probe", "delay_seconds"): (10, 3600), ("hook.probe", "keep"): (1, 200),
     ("flow.session", "jwt_max_age_hours"): (1, 8760), ("flow.update", "min_session_seconds"): (10, 3600),
-} | {(p, "keep"): (1, 200) for p in FLOW_PLUGINS}
+    ("source.obfuscation", "min_sample"): (1, 100000), ("manifest.min_sdk", "min_supported"): (1, 100),
+    ("ios.bundle_inventory", "min_sdk"): (1, 100),
+} | {(p, "keep"): (1, 200) for p in FLOW_PLUGINS} | {(p, "min_flows"): (1, 1000) for p in FLOW_PLUGINS}
 # 실수 params: (플러그인, 키) → (하한, 상한)
-FLOAT_PARAMS: dict[tuple[str, str], tuple[float, float]] = {(p, "min_attribution"): (0.0, 1.0) for p in FLOW_PLUGINS}
+FLOAT_PARAMS: dict[tuple[str, str], tuple[float, float]] = {(p, "min_attribution"): (0.0, 1.0) for p in FLOW_PLUGINS} \
+    | {("source.obfuscation", "threshold"): (0.0, 1.0)}
 # 허용값 params: (플러그인, 키) → 허용값
 ENUM_PARAMS: dict[tuple[str, str], tuple[str, ...]] = {
     ("hook.observe", "other_status"): ("review", "pass", "ignore"), ("hook.observe", "pattern_status"): ("fail", "review"),
@@ -206,16 +253,17 @@ TECHNIQUE_PREFIX = "bypass_"
 ARGS_MAX_BYTES = 4096
 TAG_PARAMS = ("fail_tags", "review_tags", "pass_tags", "fail_tags_unless")
 # 내장 스크립트가 공통으로 보낼 수 있는 태그와 스크립트별 고정 태그 어휘 (DESIGN §5.6, 스크립트와 YAML 사이의 계약)
-COMMON_SCRIPT_TAGS = frozenset({"sensitive", "raw", "unsupported"})
+COMMON_SCRIPT_TAGS = frozenset({"sensitive", "raw", "unsupported", "undetermined"})
 SCRIPT_TAGS: dict[str, frozenset[str]] = {
-    "accessibility_android": frozenset({"a11y-setting", "hierarchy", "overlay-protection", "sensitive-view-not-protected", "unsupported"}),
+    "accessibility_android": frozenset({"a11y-setting", "hierarchy", "overlay-protection", "sensitive-view-not-protected", "sensitive-view-unconfirmed",
+                                        "unsupported"}),
     "background_snapshot_ios": frozenset({"background", "capture-check", "cover-added", "root-hidden", "screenshot-observer"}),
     "backup_eligible_ios": frozenset({"backup-eligible", "backup-sensitive", "excluded", "icloud-kvs"}),
     "biometric_android": frozenset({"biometric", "cryptoobject", "device-credential", "invalidate-false", "invalidate-true", "no-confirmation",
                                     "no-cryptoobject", "validity-positive"}),
     "biometric_ios": frozenset({"biometry-any", "biometry-current-set", "domain-state-compared", "event-bound", "fallback-passcode",
                                 "fallback-title-empty", "keychain-bound"}),
-    "clipboard_android": frozenset({"clipboard", "is-sensitive-flag", "sensitive"}),
+    "clipboard_android": frozenset({"clipboard", "contact-or-code", "is-sensitive-flag", "sensitive"}),
     "crypto_params_android": frozenset({"asymmetric", "broken-alg", "cipher", "ecb", "ecb-default", "insecure-random", "iv-fixed", "iv-reuse",
                                         "iv-seen", "key-multiuse", "keystore-param", "provider-explicit", "raw-key", "secure-random", "weak-hash"}),
     "crypto_params_ios": frozenset({"broken-alg", "cipher", "ecb", "iv-null", "iv-reuse", "iv-seen", "key-multiuse", "low-rounds", "weak-hash"}),
@@ -244,12 +292,12 @@ SCRIPT_TAGS: dict[str, frozenset[str]] = {
                                           "jb-check-symlink", "jb-check-sysctl", "jb-check-url", "jb-check-write"}),
     "keychain_access_ios": frozenset({"always", "keychain", "keychain-bound", "not-this-device-only", "secure-enclave", "synchronizable",
                                       "this-device-only", "user-presence"}),
-    "logging_android": frozenset({"log", "marker", "pii-candidate", "sensitive", "verbose"}),
+    "logging_android": frozenset({"log", "marker", "pii-candidate", "sensitive", "verbose", "verbose-platform"}),
     "logging_ios": frozenset({"log", "marker", "os-log", "pii-candidate", "sensitive", "verbose"}),
     "network_apis_android": frozenset({"auth-header", "cleartext", "connect", "loopback", "plain-socket", "proxy-set", "url", "weak-tls"}),
     "network_apis_ios": frozenset({"auth-header", "cleartext", "connect", "plain-tcp-80", "url", "validation-off", "weak-tls"}),
     "notifications_android": frozenset({"notification", "private-visibility", "sensitive"}),
-    "pasteboard_ios": frozenset({"expires", "general", "local-only", "named", "pasteboard", "sensitive"}),
+    "pasteboard_ios": frozenset({"contact-or-code", "expires", "general", "local-only", "named", "pasteboard", "sensitive"}),
     "permissions_android": frozenset({"permission-request", "rationale", "sdk-caller"}),
     "pinning_observe_android": frozenset({"pin-config", "pin-fail", "pin-ok"}),
     "pinning_observe_ios": frozenset({"manual-pin-compare", "pin-config", "pin-fail", "pin-ok"}),
@@ -260,16 +308,17 @@ SCRIPT_TAGS: dict[str, frozenset[str]] = {
     "screen_lock_android": frozenset({"screen-lock-check"}),
     "screen_lock_ios": frozenset({"screen-lock-check"}),
     "screenshot_flags_android": frozenset({"secure-cleared", "secure-set"}),
-    "sdk_data_android": frozenset({"marker", "pii-pattern", "sdk-call"}),
-    "sdk_data_ios": frozenset({"marker", "pii-pattern", "sdk-call"}),
+    "sdk_data_android": frozenset({"id-number", "marker", "pii-pattern", "sdk-call"}),
+    "sdk_data_ios": frozenset({"id-number", "marker", "pii-pattern", "sdk-call"}),
     "storage_writes_android": frozenset({"crypto-op", "encoding-op", "encrypted-prefs", "file-create", "plaintext", "plaintext-sensitive",
                                          "prefs-write", "sqlite-write"}),
     "storage_writes_ios": frozenset({"appgroup", "coredata", "encrypted-store", "file-write", "plaintext", "plaintext-sensitive", "realm", "sqlite",
                                      "userdefaults"}),
-    "strictmode_android": frozenset({"strictmode"}),
-    "text_fields_android": frozenset({"card-field", "input-type", "no-suggestions", "password", "unmasked", "unmasked-toggle"}),
-    "text_fields_ios": frozenset({"cache-eligible", "card-field", "secure", "sensitive-field", "sensitive-field-cache-eligible",
-                                  "sensitive-field-unmasked", "text-field", "unmask-toggle"}),
+    "strictmode_android": frozenset({"strictmode", "strictmode-lib", "strictmode-policy"}),
+    "text_fields_android": frozenset({"cache-eligible", "card-field", "input-type", "no-suggestions", "one-time-code", "password", "personal-field",
+                                      "unmasked", "unmasked-toggle"}),
+    "text_fields_ios": frozenset({"cache-eligible", "card-field", "one-time-code", "personal-field", "secure", "sensitive-field",
+                                  "sensitive-field-cache-eligible", "sensitive-field-unmasked", "text-field", "unmask-toggle"}),
     "trust_eval_android": frozenset({"accept-all", "custom-tm", "hostname-verifier-true", "proceed", "trust-eval"}),
     "trust_eval_ios": frozenset({"accept-all", "custom-anchor", "trust-eval"}),
     "virtual_device_ios": frozenset({"vd-check", "vd-check-attest", "vd-check-bt", "vd-check-camera", "vd-check-env", "vd-check-file", "vd-check-gpu",
@@ -359,26 +408,73 @@ def classify_script_ref(ref: Any, platforms: list[str], project_scripts: set[str
     return ("builtin", completed) if completed else ("unknown", [])
 
 
-def check_grep_params(pre: str, name: str, params: dict, errors: list[str]) -> None:
-    """source.grep / ios.binary_strings 의 params 검사: patterns·mode·absent_status·scope·범위 파라미터와 요약 문구 형식(CLA-11)."""
-    pats = params.get("patterns") or []
-    if not pats:
-        errors.append(pre + f"{name}: patterns 비어 있음")
-    elif not isinstance(pats, list):
-        errors.append(pre + f"{name}: patterns 는 목록이어야 함")
-        pats = []
-    for pt in pats:
+def check_grep_patterns(pre: str, name: str, key: str, value: Any, errors: list[str]) -> None:
+    """GREP_PATTERN_KEYS 목록 하나: 비어 있지 않은 목록, 원소는 컴파일 가능한 정규식 문자열 또는 {regex, desc, flags?} 매핑."""
+    if not value:
+        errors.append(pre + f"{name}: {key} 비어 있음")
+        return
+    if not isinstance(value, list):
+        errors.append(pre + f"{name}: {key} 는 목록이어야 함")
+        return
+    allowed = (GREP_USAGE_FIELDS if name == "source.grep" and key in ("usage_patterns", "review_patterns")
+               else GREP_LINE_FIELDS if (name, key) == ("source.grep", "patterns") else GREP_PATTERN_FIELDS)
+    for pt in value:
         if isinstance(pt, str):
-            rx = pt
+            regexes = {"regex": [pt]}
         elif isinstance(pt, dict) and pt.get("regex"):
-            rx = str(pt["regex"])
+            regexes = {"regex": [str(pt["regex"])]}
+            for field in ("safe", "requires"):
+                if field in pt and field in allowed:
+                    given = pt[field]
+                    if given and (isinstance(given, str) or field == "safe" and _is_str_list(given)):
+                        regexes[field] = [given] if isinstance(given, str) else given
+                    else:
+                        errors.append(pre + f"{name}: {key} 의 {field} 는 정규식 문자열{' 또는 그 목록' if field == 'safe' else ''}: {given!r}")
+            sdk = pt.get("target_sdk_max", 1)
+            if isinstance(sdk, bool) or not isinstance(sdk, int) or sdk < 1:
+                errors.append(pre + f"{name}: {key} 의 target_sdk_max 는 1 이상의 정수: {sdk!r}")
+            extra = sorted(str(k) for k in pt if k not in allowed)
+            if extra:
+                errors.append(pre + f"{name}: {key} 원소에 알 수 없는 키 {', '.join(map(repr, extra))} (허용: {', '.join(allowed)}; "
+                                    f"쉼표가 든 desc 는 따옴표로 감싸기)")
+            if "exts" in pt and "exts" in allowed and not (_is_str_list(pt["exts"]) and all(e.startswith(".") for e in pt["exts"])):
+                errors.append(pre + f"{name}: {key} 의 exts 는 점으로 시작하는 확장자 목록: {pt['exts']!r}")
+            if "multiline" in pt and pt["multiline"] is not True:
+                errors.append(pre + f"{name}: {key} 의 multiline 은 true 만 허용: {pt['multiline']!r}")
+            if "library" in pt and "library" in allowed and pt["library"] is not True:
+                errors.append(pre + f"{name}: {key} 의 library 는 true 만 허용: {pt['library']!r}")
+            if "unseen_class" in pt and "unseen_class" in allowed and (pt["unseen_class"] is not True or "(?P<cls>" not in str(pt["regex"])):
+                errors.append(pre + f"{name}: {key} 의 unseen_class 는 true 만 허용하고 regex 에 (?P<cls>...) 그룹이 필요: {pt['unseen_class']!r}")
+            if "origin" in pt and "origin" in allowed:
+                origin = pt["origin"] if isinstance(pt["origin"], dict) else {}
+                given = {k: v for k, v in origin.items() if k in GREP_ORIGIN_FIELDS and isinstance(v, str) and v.strip()}
+                if len(given) != len(origin) or not {"weak", "guarded", "desc"} <= given.keys():
+                    errors.append(pre + f"{name}: {key} 의 origin 은 weak·guarded·desc 와 선택 call 문자열의 매핑: {pt['origin']!r}"[:200])
+                if pt.get("multiline") is not True:
+                    errors.append(pre + f"{name}: {key} 의 origin 은 multiline: true 인 원소에만 지정")
+                regexes.update({f"origin.{k}": [v] for k, v in given.items() if k != "desc"})
+            if "where" in pt and "where" in allowed and (str(pt["where"]) not in WHERE or pt.get("multiline") is not True):
+                errors.append(pre + f"{name}: {key} 의 where 는 multiline: true 인 원소에 {'|'.join(WHERE)} 중 하나로 지정: {pt['where']!r}")
+            if "desc" in pt and not isinstance(pt["desc"], str):
+                errors.append(pre + f"{name}: {key} 의 desc 는 문자열: {pt['desc']!r}")
+            if "flags" in pt and pt["flags"] != "i":
+                errors.append(pre + f"{name}: {key} 의 flags 는 i 만 허용: {pt['flags']!r}")
         else:
-            errors.append(pre + f"{name}: patterns 원소는 문자열 또는 {{regex, desc, flags?}} 매핑이어야 함: {pt!r}"[:200])
+            errors.append(pre + f"{name}: {key} 원소는 문자열 또는 {{regex, desc, flags?}} 매핑이어야 함: {pt!r}"[:200])
             continue
-        try:
-            re.compile(rx)
-        except re.error as e:
-            errors.append(pre + f"정규식 오류 {rx!r}: {e}")
+        for field, sources in regexes.items():
+            for rx in sources:
+                try:
+                    re.compile(rx, re.MULTILINE)
+                except re.error as e:
+                    errors.append(pre + f"{name}: {key} 의 {field} 정규식 오류 {rx!r}: {e}")
+
+
+def check_grep_params(pre: str, name: str, params: dict, errors: list[str]) -> None:
+    """source.grep / ios.binary_strings 의 params 검사: 정규식 목록·mode·absent_status·scope·범위 파라미터와 요약 문구 형식(CLA-11)."""
+    for key in GREP_PATTERN_KEYS:
+        if key == "patterns" or key in params:
+            check_grep_patterns(pre, name, key, params.get(key), errors)
     mode = params.get("mode", "match_is_fail")
     if mode not in GREP_MODES:
         errors.append(pre + f"mode 값 오류 {params.get('mode')}")
@@ -397,6 +493,13 @@ def check_grep_params(pre: str, name: str, params: dict, errors: list[str]) -> N
     for key in ("exts", "exclude_dirs", "exclude_prefixes"):
         if key in params and not _is_str_list(params[key]):
             errors.append(pre + f"{name}: {key} 는 비어 있지 않은 문자열 목록이어야 함")
+    if name == "source.grep":
+        row_exts = effective_exts(params["exts"] if _is_str_list(params.get("exts")) else DEFAULT_EXTS)
+        for key in ("patterns", "usage_patterns", "review_patterns"):
+            for pt in params[key] if isinstance(params.get(key), list) else ():
+                own = pt.get("exts") if isinstance(pt, dict) else None
+                if _is_str_list(own) and not any(a.endswith(b) or b.endswith(a) for a in effective_exts(own) for b in row_exts):
+                    errors.append(pre + f"{name}: {key} 의 exts {own!r} 는 행의 exts 밖이어서 적용되지 않음")
     # CLA-11: 요약 문구 형식 <관찰 사실> → <영향/판단>
     if mode == "match_is_pass":
         if "pass_summary" not in params:
@@ -412,8 +515,42 @@ def check_grep_params(pre: str, name: str, params: dict, errors: list[str]) -> N
                 errors.append(pre + f"{name}: {mode} 모드는 {key}(<관찰 사실> → <영향/판단>) 필요")
             elif not _has_arrow(params[key]):
                 errors.append(pre + f"{name}: {key} 에 판단 절(→) 없음: {params[key]!r}")
+    if ("review_patterns" in params) != ("review_summary" in params):
+        errors.append(pre + f"{name}: review_patterns 와 review_summary(<관찰 사실> → <영향/판단>)는 함께 지정")
+    elif "review_summary" in params and not _has_arrow(params["review_summary"]):
+        errors.append(pre + f"{name}: review_summary 에 판단 절(→) 없음: {params['review_summary']!r}")
+    if params.get("app_code_only") and mode == "match_is_pass":
+        errors.append(pre + f"{name}: app_code_only 는 match_is_fail·match_is_review 전용 (match_is_pass 는 항상 앱 코드만 근거로 씀)")
+    if params.get("shipped_comments") and mode != "match_is_fail":
+        errors.append(pre + f"{name}: shipped_comments 는 match_is_fail 전용 (다른 mode 는 주석을 취약 근거로 쓰지 않음)")
+    if "typed_summary" in params and not _has_arrow(params["typed_summary"]):
+        errors.append(pre + f"{name}: typed_summary 에 판단 절(→) 없음: {params['typed_summary']!r}")
+    if "typed_summary" in params and mode == "match_is_pass":
+        errors.append(pre + f"{name}: typed_summary 는 match_is_fail·match_is_review 전용")
+    if params.get("typed_shared") and "typed_summary" not in params:
+        errors.append(pre + f"{name}: typed_shared 는 typed_summary 와 함께 지정")
+    for key in ("library_review", "unknown_review", "fail_as_review"):
+        if params.get(key) and mode != "match_is_fail":
+            errors.append(pre + f"{name}: {key} 는 match_is_fail 전용 (다른 mode 의 일치는 취약의 근거가 아님)")
+    if "harmless" in params:
+        if not _is_str_list(params["harmless"]) or not set(params["harmless"]) <= set(HARMLESS):
+            errors.append(pre + f"{name}: harmless 값 오류 {params['harmless']!r} ({'|'.join(HARMLESS)} 의 목록)")
+        if mode != "match_is_fail":
+            errors.append(pre + f"{name}: harmless 는 match_is_fail 전용 (다른 mode 의 일치는 취약의 근거가 아님)")
+    for key in ("origin", "where"):
+        if mode != "match_is_fail" and any(isinstance(pt, dict) and key in pt for pt in params.get("patterns") or ()):
+            errors.append(pre + f"{name}: {key} 를 적은 patterns 원소는 match_is_fail 전용 (다른 mode 의 일치는 취약의 근거가 아님)")
     if "absent_summary" in params and not _has_arrow(params["absent_summary"]):
         errors.append(pre + f"{name}: absent_summary 에 판단 절(→) 없음: {params['absent_summary']!r}")
+
+
+def check_absence(pre: str, iid: str, name: str, params: dict, errors: list[str]) -> None:
+    """찾지 못했다는 결과로 항목이 양호가 되는 행인지. absent_status 가 review·fail 이고 일치가 구현의 근거가 아닌 행은 pass 를 내지 않는다."""
+    if params.get("support_only") is True or params.get("evidence_only") is True:
+        return
+    never = name in GREP_PLUGINS and params.get("mode") != "match_is_pass" and params.get("absent_status") in ("review", "fail")
+    if name in SEARCH_PLUGINS and not never or name == "flow.hosts" and iid in TRACKING_VERDICT_ITEMS:
+        errors.append(pre + f"{name}: support_only: true 필요 (미발견은 양호의 근거가 아님)")
 
 
 def check_spec_fields(pre: str, name: str, spec: dict, errors: list[str]) -> None:
@@ -471,7 +608,7 @@ def check_typed_params(pre: str, name: str, params: dict, errors: list[str]) -> 
     """플러그인별 params 값 형식: 불리언, 문자열 목록, 정수·실수 범위, 허용값, 형식 정규식, 정규식 문자열, {regex, desc} 목록."""
     for key, value in params.items():
         pk = (name, key)
-        if pk in BOOL_PARAMS and not isinstance(value, bool):
+        if (pk in BOOL_PARAMS or key in COMMON_PARAM_KEYS) and not isinstance(value, bool):
             errors.append(pre + f"{name}: {key} 는 true 또는 false (현재 값: {value!r})")
         if pk in STR_LIST_PARAMS and not _is_str_list(value):
             errors.append(pre + f"{name}: {key} 는 비어 있지 않은 문자열 목록이어야 함 (현재 값: {value!r})"[:200])
@@ -497,6 +634,8 @@ def check_typed_params(pre: str, name: str, params: dict, errors: list[str]) -> 
                     errors.append(pre + f"{name}: {key} 정규식 오류 {value!r}: {e}")
         if pk in PATTERN_LIST_PARAMS:
             check_pattern_list(pre, name, key, value, errors)
+        if key == "fail_as_review" and (not isinstance(value, str) or not value.strip() or _has_arrow(value)):
+            errors.append(pre + f"{name}: {key} 는 판단 절 문구 (→ 는 플러그인이 붙임, 현재 값: {value!r})")
 
 
 def prose_problems(text: str) -> list[str]:
@@ -518,7 +657,7 @@ def prose_problems(text: str) -> list[str]:
 
 
 def check_prose(pre: str, it: dict, errors: list[str]) -> None:
-    """항목 문장 필드(title·description·howto)와 스펙 요약 문구·patterns desc 의 표현 규칙.
+    """항목 문장 필드(title·description·howto)와 스펙 요약 문구·정규식 목록 desc 의 표현 규칙.
 
     hook.observe 의 summary_*·absent_summary 는 check_summary_text 가 자리표시자와 함께 같은 규칙으로 검사하므로 제외한다.
     """
@@ -530,10 +669,10 @@ def check_prose(pre: str, it: dict, errors: list[str]) -> None:
         for key, value in c["params"].items():
             if name == "hook.observe" and key in SUMMARY_KEYS:
                 continue
-            if key.endswith("summary") or key.startswith("summary_"):
+            if key.endswith("summary") or key.startswith("summary_") or key == "fail_as_review":
                 fields.append((f"{name}.{key}", value))
-            elif key == "patterns" and isinstance(value, list):
-                fields += [(f"{name}.patterns.desc", p.get("desc")) for p in value if isinstance(p, dict)]
+            elif key in GREP_PATTERN_KEYS and isinstance(value, list):
+                fields += [(f"{name}.{key}.desc", p.get("desc")) for p in value if isinstance(p, dict)]
     for field_name, value in fields:
         if not isinstance(value, str):
             continue
@@ -602,8 +741,8 @@ def check_hook_params(pre: str, name: str, params: dict, it: dict, errors: list[
         if kind == "format":
             errors.append(pre + f"{name}: 스크립트 참조 형식 오류 {ref!r} (이름, builtin:이름 또는 custom/파일.js)")
         elif kind == "technique":
-            errors.append(pre + f"{name}: 우회 스크립트 {ref} 는 scripts 에 지정 불가 → 운영자 적용(xraygun hooks load) 대상, "
-                                "판정 보류는 suspend_on 으로 지정")
+            errors.append(pre + f"{name}: 우회 스크립트 {ref} 는 scripts 에 지정 불가 → 수동 적용(xraygun hooks load) 대상이며 적용 중 판정 보류, "
+                                "보류할 스크립트는 suspend_on 으로 지정")
         elif kind == "unknown":
             errors.append(pre + f"{name}: 알 수 없는 내장 스크립트 {ref}")
         elif kind == "custom":
@@ -803,6 +942,8 @@ def validate(data: dict, *, part: bool, project_scripts: set[str] | frozenset[st
             errors.append(pre + f"platform 은 android/ios 목록이어야 함: {plat}")
         if it.get("severity") not in ("high", "medium", "low", "info"):
             errors.append(pre + f"severity 값 오류: {it.get('severity')}")
+        if not isinstance(it.get("manual_list", False), bool):
+            errors.append(pre + f"manual_list 값 오류: {it['manual_list']!r} (true 또는 false)")
         method = it.get("method")
         if method not in ("auto", "hybrid", "manual"):
             errors.append(pre + f"method 값 오류: {method}")
@@ -838,12 +979,13 @@ def validate(data: dict, *, part: bool, project_scripts: set[str] | frozenset[st
                 allowed = PLUGIN_PARAM_KEYS.get(name)
                 if allowed is not None:
                     for k in params:
-                        if k not in allowed:
+                        if k not in allowed and k not in COMMON_PARAM_KEYS:
                             errors.append(pre + f"{name} 에 알 수 없는 params 키 {k}")
                 if name in GREP_PLUGINS:
                     check_grep_params(pre, name, params, errors)
                 check_typed_params(pre, name, params, errors)
                 check_spec_fields(pre, name, c, errors)
+            check_absence(pre, iid, str(name), params, errors)
             check_periodic(pre, str(name), spec, errors)
             if name in HOOK_PLUGINS:
                 check_hook_params(pre, name, params, it, errors, warnings, project_scripts)
@@ -902,7 +1044,7 @@ def main(argv: list[str] | None = None) -> int:
     errors = validate(data, part=args.part, project_scripts=project)
     items = data.get("items") or []
     print(f"항목 {len(items)}개, 자동/하이브리드 {sum(1 for i in items if i.get('method') in ('auto', 'hybrid'))}개, "
-          f"수동 {sum(1 for i in items if i.get('method') == 'manual')}개")
+          f"수동 {sum(1 for i in items if i.get('method') == 'manual')}개, 수동 점검표 {sum(1 for i in items if i.get('manual_list') is True)}개")
     counts = spec_counts(items)
     print(f"점검 스펙 {counts['specs']}개 (주기 지정 {counts['periodic']}개, hook.* {counts['hook']}개, flow.* {counts['flow']}개), "
           f"내장 후킹 스크립트 {len(builtin_scripts())}개")

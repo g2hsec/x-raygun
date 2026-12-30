@@ -15,7 +15,7 @@ from .demo import make_adb  # noqa: F401
 from .ios import make_ios  # noqa: F401
 
 # 선택 모듈: 존재할 때만 등록 (병렬 개발 중 누락되어도 패키지 import 는 유지)
-for _mod in ("android_extra", "ios_static", "ios_dynamic", "secrets", "sca", "hook", "flow"):
+for _mod in ("android_extra", "ios_static", "ios_dynamic", "ios_storage", "secrets", "sca", "native_libs", "apk_signing", "hook", "flow"):
     try:
         __import__(f"{__name__}.{_mod}")
     except ImportError as _e:  # pragma: no cover

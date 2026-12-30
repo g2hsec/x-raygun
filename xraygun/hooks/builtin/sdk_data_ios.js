@@ -7,13 +7,17 @@
 // @xraygun priority: 82
 // @xraygun bridges: objc
 // @xraygun params: {"rate": 10, "pii_markers": [], "sdk_methods": [], "max_keys": 16, "rescan_seconds": [3, 15], "backtrace_frames": 4}
-// @xraygun description: 제3자 SDK 식별·이벤트 API(Firebase·Crashlytics·AppsFlyer·Adjust·Amplitude·Mixpanel·Branch·Sentry·Facebook·Segment·OneSignal·Braze·CleverTap·GA) 호출과 전달 키·값(마스킹) 관측, 개인정보 패턴·입력 마커 태그
+// @xraygun description: 제3자 SDK 식별·이벤트 API(Firebase·Crashlytics·AppsFlyer·Adjust·Amplitude·Mixpanel·Branch·Sentry·Facebook·Segment·OneSignal·Braze·CleverTap·GA) 호출과 전달 키·값 관측, 개인정보 패턴·입력 마커 태그
 // @xraygun version: 1
 //
 // iOS counterpart of MASTG-TEST-0319 (covered by MASTG-TEST-0206/0281 in the standards file): identification and event APIs of common
 // analytics, attribution and crash SDKs are hooked through their ObjC classes; object arguments are found from the method type encoding
-// (primitive arguments are never read as objects) and rendered as masked key=value pairs. A value or key that looks like personal data
-// is tagged pii-pattern; an operator test value listed in pii_markers is replaced by <marker:k> and tagged marker. sdk_methods adds
+// (primitive arguments are never read as objects) and rendered as key=value pairs. A value or key that looks like personal data
+// is tagged pii-pattern (a bare digit string is a phone number only when the key, the selector or another argument names a phone, and a
+// card number only with an issuer prefix and a valid check digit or by its name: timestamps and order numbers look the same); such a card
+// number or a named resident number is also tagged id-number (no store declaration covers it: PRIVACY-09 fails on it); an
+// operator test value listed in pii_markers is tagged marker. Unless mask_mode is off such values are replaced by <masked:N> and
+// <marker:k>. sdk_methods adds
 // entries in the form "Class!- selector:" or "Class!+ selector:". Swift-only SDK facades are not ObjC-visible: their presence is logged.
 // Nothing is altered.
 (function () {
@@ -23,7 +27,14 @@
   const RESCAN = (Array.isArray(P.rescan_seconds) ? P.rescan_seconds : [3, 15]).map(Number).filter(function (s) { return s > 0; });
   const BT = Number(P.backtrace_frames || 4);
   const MARKERS = (Array.isArray(P.pii_markers) ? P.pii_markers : []).map(String).filter(function (m) { return m.length >= 4; });
-  const PII_VALUE_RX = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|\b01[016789]-?\d{3,4}-?\d{4}\b|\+?\b\d{1,3}[ -]?\d{2,4}[ -]?\d{3,4}[ -]?\d{4}\b|\b\d{6}-?[1-4]\d{6}\b|\b(?:\d{4}[- ]?){3}\d{4}\b|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/;
+  // 숫자만 이어진 값은 시각(epoch 초·밀리초)과 주문번호도 같은 모양이다: 전화번호는 국내 번호, + 국가번호, 구분자로 나눈 모양만 값으로 판단하고
+  // 그 밖의 숫자열은 키·인자·셀렉터가 전화를 말할 때만 전화번호로 본다. 구분자 없는 주민등록번호는 앞 여섯 자리가 날짜여야 한다(16·17 은 epoch 밀리초의 앞자리)
+  const PII_VALUE_RX = new RegExp([
+    "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}",
+    "\\b(?:82[ -]?0?|0)1[016789][ -]?\\d{3,4}[ -]?\\d{4}\\b", "\\b0(?:2|[3-7]\\d)[ -]?\\d{3,4}[ -]?\\d{4}\\b",
+    "\\+\\d{1,3}[ -]?\\d{6,12}\\b", "\\+\\d{1,3}[ -]?\\d{2,4}[ -]?\\d{3,4}[ -]?\\d{4}\\b", "\\b(?:\\d{1,3}[ -]\\d{2,4}|\\d{2,3})[ -]\\d{3,4}[ -]\\d{4}\\b(?![ -]\\d)"].join("|"));
+  const RESIDENT_SHAPE_RX = /\b\d{6}-?[1-4]\d{6}\b/;      // 마스킹 사용 시 가릴 번호. 개인정보인지는 이름까지 본다 (xr.value.numbers)
+  const PHONE_NAME_RX = /phone|mobile|msisdn|sms|(?:^|[^a-z])(?:tel|cell|hp|ph)(?:[^a-z]|$)|전화|휴대/i, DIGITS_RX = /\b\d{9,15}\b/;
   const PII_KEY_RX = /e-?mail|phone|mobile|first_?name|last_?name|full_?name|user_?name|birth|dob|address|gender|zip|postal|ssn|rrn|card|account_?no|주민|전화|이메일|이름|주소|생년/i;
   const SDK = [
     ["FIRAnalytics", ["+ setUserID:", "+ setUserPropertyString:forName:", "+ logEventWithName:parameters:", "+ setDefaultEventParameters:",
@@ -115,7 +126,13 @@
     });
     return out;
   }
-  function render(obj, state, depthLeft, sensitiveKey) {
+  function spaced(s) { return String(s).replace(/([a-z0-9])([A-Z])/g, "$1_$2"); }      // userDob → user_Dob
+  function besides(label, value) { return String(label).split(value).join(" "); }      // 최상위 인자의 label 에는 그 값도 들어 있다
+  function personal(value, label) {
+    // label: 값의 이름 (키, 최상위 인자는 셀렉터와 짧은 문자열 인자)
+    return PII_VALUE_RX.test(value) || xr.value.numbered(value, besides(label, value), true) || (DIGITS_RX.test(value) && PHONE_NAME_RX.test(spaced(label)));
+  }
+  function render(obj, state, depthLeft, sensitiveKey, label) {
     if (obj === null) return "nil";
     const cls = obj.$className;
     if (obj.respondsToSelector_(ObjC.selector("allKeys"))) {
@@ -128,38 +145,49 @@
         const piiKey = PII_KEY_RX.test(ks);
         if (piiKey) state.pii = true;
         const v = obj.objectForKey_(k);
-        parts.push(xr.trunc(ks, 40) + "=" + (depthLeft > 0 ? render(v, state, depthLeft - 1, piiKey) : (v === null ? "nil" : v.$className)));
+        parts.push(xr.trunc(ks, 40) + "=" + (depthLeft > 0 ? render(v, state, depthLeft - 1, piiKey, ks) : (v === null ? "nil" : v.$className)));
       }
       return "{" + parts.join(", ") + (Number(keys.count()) > n ? ", …" : "") + "}";
     }
     if (obj.respondsToSelector_(ObjC.selector("objectAtIndex:")) && obj.respondsToSelector_(ObjC.selector("count"))) {
       const n = Math.min(Number(obj.count()), 8);
       const items = [];
-      for (let i = 0; i < n; i++) items.push(depthLeft > 0 ? render(obj.objectAtIndex_(i), state, depthLeft - 1, sensitiveKey) : "…");
+      for (let i = 0; i < n; i++) items.push(depthLeft > 0 ? render(obj.objectAtIndex_(i), state, depthLeft - 1, sensitiveKey, label) : "…");
       return "[" + items.join(", ") + "]";
     }
     if (/String|Number|URL|Date|UUID/.test(cls) || obj.isKindOfClass_(ObjC.classes.NSString)) {
-      // 입력 마커는 <marker:k> 로 바꾸고, 개인정보 키의 값이나 개인정보 형태의 값은 전체를 가린다
-      const value = applyMarkers(xr.trunc(obj.toString(), 200), state);
-      if (PII_VALUE_RX.test(value)) state.pii = true;
-      if (sensitiveKey || PII_VALUE_RX.test(value)) return value.indexOf("<marker:") >= 0 ? value.replace(/[^<>]+(?=<marker:|$)/g, function (s) { return s.length > 0 ? "<masked:" + s.length + ">" : s; }) : "<masked:" + value.length + ">";
+      // 마스킹 사용 시 입력 마커는 <marker:k> 로 바꾸고, 개인정보 키의 값이나 개인정보 형태의 값은 전체를 가린다 (태그 판단은 mask off 도 같은 기준)
+      const text = xr.trunc(obj.toString(), 200);
+      const value = applyMarkers(text, state);
+      const pii = personal(value, label);
+      if (xr.value.numbered(text, besides(label, text), true)) state.number = true;      // 등록한 번호도 센다: 마커로 바꾸기 전의 글을 본다
+      if (pii) state.pii = true;
+      else state.note = state.note || (xr.value.numbers(value, besides(label, value), true).find(function (n) { return n.note !== ""; }) || {}).note;
+      if (xr.mask === "off") return text;
+      if (sensitiveKey || pii || RESIDENT_SHAPE_RX.test(value)) return value.indexOf("<marker:") >= 0 ? value.replace(/[^<>]+(?=<marker:|$)/g, function (s) { return s.length > 0 ? "<masked:" + s.length + ">" : s; }) : "<masked:" + value.length + ">";
       return xr.maskLike(value);
     }
     return "<" + cls + ">";
   }
   function sdkCall(api, args, objIdx, ctx) {
-    const state = { pii: false, marker: false };
-    const shown = [];
+    const state = { pii: false, marker: false, number: false };
+    const shown = [], objects = [];
+    let label = api;
     objIdx.slice(0, 10).forEach(function (i) {
-      const p = args[i];
-      if (p.isNull()) { shown.push("nil"); return; }
-      try { shown.push(xr.trunc(render(new ObjC.Object(p), state, 2), 400)); } catch (e) { shown.push("<unreadable>"); }
+      const obj = args[i].isNull() ? null : new ObjC.Object(args[i]);
+      objects.push(obj);
+      try { if (obj !== null && /String/.test(obj.$className)) { const t = obj.toString(); if (t.length <= 64) label += " " + t; } } catch (e) { /* ignore */ }
+    });
+    objects.forEach(function (obj) {
+      if (obj === null) { shown.push("nil"); return; }
+      try { shown.push(xr.trunc(render(obj, state, 2, false, label), 400)); } catch (e) { shown.push("<unreadable>"); }
     });
     if (!xr.ratelimit("sdk", RATE)) return;
     const tags = ["sdk-call"];
     if (state.pii) tags.push("pii-pattern");
     if (state.marker) tags.push("marker");
-    xr.evidence(api, shown, { tags: tags, test: "MASTG-TEST-0281", items: ["PRIVACY-09"], backtrace: xr.bt(ctx, BT) });
+    if (state.number) tags.push("id-number");
+    xr.evidence(api, shown.concat(!state.pii && state.note ? [state.note] : []), { tags: tags, test: "MASTG-TEST-0281", items: ["PRIVACY-09"], backtrace: xr.bt(ctx, BT) });
   }
 
   // ---------------------------------------------------------------- 후킹 (클래스 미로드 시 지연 재시도)
@@ -176,7 +204,7 @@
     if (attachedImps[key]) return;
     const api = (sel.charAt(0) === "+" ? "+[" : "-[") + cls + " " + sel.slice(2) + "]";
     try {
-      Interceptor.attach(imp, { onEnter: guard(api, function (args) { sdkCall(api, args, objIdx, this.context); }) });
+      xr.attach(imp, { onEnter: guard(api, function (args) { sdkCall(api, args, objIdx, this.context); }) });
       attachedImps[key] = true;
       hooked++;
       if (xr.once("sdk:" + cls)) xr.log("info", "SDK 식별: " + cls);

@@ -7,7 +7,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Iterable
 
 # ---------------------------------------------------------------------------- 고정 어휘
@@ -48,6 +48,8 @@ VERSION_PATH_PATTERN = (r"(?i)(?:^|/)(?:(?:app[-_]?)?versions?(?:[-_]?(?:check|i
                         r"(?:check|force|min(?:imum)?|latest|app|client)[-_]?(?:version|update)|"
                         r"updates?(?:[-_]?(?:check|info|status|required|policy))?|lookup)(?:/|$|\?|\.)")
 # 설정·부트스트랩 경로: 응답에 업데이트 필드가 있을 때만 버전 확인 통신으로 본다 (설정 요청의 버전 매개변수는 일반적)
+JSON_KEY_RX = re.compile(r'"([A-Za-z_][\w.-]{0,63})"\s*:')
+FORM_KEY_RX = re.compile(r"(?:^|&)([A-Za-z_][\w.-]{0,63})=")
 CONFIG_PATH_PATTERN = r"(?i)(?:^|/)(?:app[-_/]?config(?:uration)?s?|appconfig|bootstrap|remote[-_]?config|config(?:uration)?s?)(?:/|$|\?|\.)"
 _KEY_TOKEN_SPLIT_RX = re.compile(r"[^A-Za-z0-9]+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
@@ -84,7 +86,7 @@ SESSION_POLICIES: tuple[str, ...] = ("current", "latest", "all", "unsessioned")
 ENDED_REASONS: tuple[str, ...] = ("operator", "server-stop", "replaced")
 MARKER_KINDS: tuple[str, ...] = ("consent", "phase")
 SOURCE_KINDS: tuple[str, ...] = ("live", "har", "burp_xml", "burp_log", "caido_json", "caido_csv", "mitm")
-MASK_MODES: tuple[str, ...] = ("full", "partial")
+MASK_MODES: tuple[str, ...] = ("off", "partial", "full")          # off: 원문 저장 (config.MASK_MODES 와 동일)
 LEGACY_TLS_VERSIONS: tuple[str, ...] = ("SSLv2", "SSLv3", "TLSv1", "TLSv1.0", "TLSv1.1")
 
 EVENT_SCHEMA = "xraygun.flow/1"
@@ -123,7 +125,7 @@ def iso(ts: float | None) -> str | None:
     """epoch 초 → ISO 8601(초 단위, 지역 시간대). None 은 None."""
     if ts is None:
         return None
-    return datetime.fromtimestamp(float(ts)).astimezone().isoformat(timespec="seconds")
+    return datetime.fromtimestamp(float(ts), timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
 _ISO_RX = re.compile(r"^(?P<date>\d{4}-\d{2}-\d{2}|\d{8})(?:[Tt ](?P<hh>\d{2}):?(?P<mm>\d{2})(?::?(?P<ss>\d{2})(?P<frac>[.,]\d+)?)?)?"
@@ -171,9 +173,9 @@ def parse_iso(text: str | None) -> float | None:
             dt = datetime.fromisoformat(candidate)
         except ValueError:
             continue
-        if dt.tzinfo is None:
-            dt = dt.astimezone()
         try:
+            if dt.tzinfo is None:
+                dt = dt.astimezone()                    # Windows 는 1970-01-02 이전의 지역 시각을 OSError 로 거부한다
             return dt.timestamp()
         except (OverflowError, OSError, ValueError):
             return None
@@ -204,7 +206,7 @@ def flow_id_for(dedupe_key: str) -> str:
 
 @dataclass
 class Body:
-    """메시지 본문 서술자. sha256/size 는 원본 전체 본문 기준(마스킹 전), preview/file 은 마스킹된 텍스트."""
+    """메시지 본문 서술자. sha256/size 는 원본 전체 본문 기준(마스킹 전), preview/file 은 mask_mode 를 적용한 텍스트 (off 는 원문)."""
 
     present: bool = False
     streamed: bool = False
@@ -213,8 +215,8 @@ class Body:
     content_type: str = ""
     encoding: str | None = None          # utf-8 | base64 | None
     truncated: bool = False
-    preview: str = ""                    # 마스킹된 미리보기 (≤ body_preview)
-    file: str | None = None              # flows/bodies/<k[:2]>/<k>.txt (마스킹 전체 본문 ≤ body_limit, k = 마스킹 본문의 SHA-256)
+    preview: str = ""                    # 저장 본문의 미리보기 (≤ body_preview, 제어 문자는 표기로)
+    file: str | None = None              # flows/bodies/<k[:2]>/<k>.txt (저장 본문 ≤ body_limit, k = 저장 본문의 SHA-256)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -242,7 +244,7 @@ class Flow:
     """정규화된 플로우 (§6.1). request/response 는 사전이며 body 키는 Body.to_dict() 모양의 사전이다.
 
     request 에는 §6.1 키 외에 auth_fp(인증 비밀값의 프로세스 한정 HMAC 지문 12자, 로그아웃 이후 재사용 판단용)가 들어갈 수 있다.
-    extra 는 kind=tcp 의 메시지·바이트 수 등 종류별 부가 정보다. full_bodies(마스킹된 전체 본문, 본문 파일 기록 전까지만 보관)와
+    extra 는 kind=tcp 의 메시지·바이트 수, URL 토큰 키·마커 라벨 등 종류별 부가 정보다. full_bodies(저장할 전체 본문, 본문 파일 기록 전까지만 보관)와
     update_kind(websocket_message 처럼 기존 플로우를 갱신하는 이벤트 표시)는 직렬화되지 않는 처리용 속성이다.
     """
 
@@ -268,11 +270,11 @@ class Flow:
     ca_trust: str = "unknown"
     bypass_active: list[str] = field(default_factory=list)
     count: int = 1
-    mask_mode: str = "full"
+    mask_mode: str = "full"                               # 저장할 때의 traffic.mask_mode (값이 없는 이전 기록은 full)
     extra: dict[str, Any] = field(default_factory=dict)   # kind=tcp: {messages, bytes_client, bytes_server} (§6.1)
 
     def __post_init__(self) -> None:
-        # 직렬화되지 않는 처리용 속성: 본문 파일 기록 전 마스킹 전체 본문, 병합 힌트(websocket_message 갱신 등)
+        # 직렬화되지 않는 처리용 속성: 본문 파일 기록 전 전체 본문, 병합 힌트(websocket_message 갱신 등)
         self.full_bodies: dict[str, str] = {}
         self.update_kind: str | None = None
         self.assigned_by: str | None = None
@@ -465,13 +467,16 @@ class IngestReport:
 
 @dataclass
 class ImportReport:
-    """FlowService.import_file 결과 (§6.3 (b)). merged 는 중복 병합, skipped 는 제외 호스트 등으로 버린 건, invalid 는 해석 실패."""
+    """FlowService.import_file 결과 (§6.3 (b)). assigned 는 세션 없이 저장했던 기록을 이번에 세션에 넣은 건 (merged 에 세지 않음), merged 는 중복
+    병합, kept 는 merged 가운데 이미 다른 세션에 있어 세션을 바꾸지 않은 건, skipped 는 제외 호스트 등으로 버린 건, invalid 는 해석 실패."""
 
     kind: str
     file: str
     file_sha256: str = ""
     imported: int = 0
+    assigned: int = 0
     merged: int = 0
+    kept: int = 0
     skipped: int = 0
     invalid: int = 0
     elapsed_s: float = 0.0
@@ -531,7 +536,7 @@ class IngestQueueFull(FlowServiceError, RuntimeError):
 __all__ = ["FLOW_KINDS", "HOST_CLASSES", "ATTRIBUTION_LEVELS", "ATTRIBUTION_SCORES", "ATTRIBUTION_EVIDENCE_KEYS", "ATTRIBUTION_SOURCE_LEVELS",
            "ATTRIBUTION_SOURCE_KO", "merge_attribution", "CA_TRUST_VALUES", "FIRST_PARTY_SOURCES", "TAGS",
            "TWEAKS", "TOKEN_PARAM_PATTERN", "PIN_BYPASS_GLOBS", "PIN_ITEMS", "BINARY_NOTE", "REQUIRED_TRUST", "SESSION_PARAM_RX", "SESSION_POLICIES", "ENDED_REASONS", "MARKER_KINDS", "SOURCE_KINDS",
-           "VERSION_FIELD_PATTERN", "UPDATE_RESPONSE_PATTERN", "VERSION_PATH_PATTERN", "CONFIG_PATH_PATTERN", "key_tokens", "key_matches",
+           "VERSION_FIELD_PATTERN", "UPDATE_RESPONSE_PATTERN", "VERSION_PATH_PATTERN", "CONFIG_PATH_PATTERN", "JSON_KEY_RX", "FORM_KEY_RX", "key_tokens", "key_matches",
            "MASK_MODES", "LEGACY_TLS_VERSIONS", "EVENT_SCHEMA", "FLOWS_SCHEMA", "SESSIONS_SCHEMA", "DEMO_SESSION_ID",
            "UNSESSIONED_WARNING", "EVIDENCE_SUBDIR", "FLOWS_FILE", "EVIDENCE_FILE_REF", "WEBSOCKET_SAMPLE_LIMIT", "KIND_KO",
            "HOST_CLASS_KO", "ATTRIBUTION_KO", "CA_TRUST_KO", "TRANSPORT_KO", "FLAG_KO", "IMPORT_KIND_KO", "ENDED_REASON_KO", "iso", "parse_iso", "normalize_iso",
