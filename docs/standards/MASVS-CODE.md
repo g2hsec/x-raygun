@@ -109,7 +109,7 @@
 ### MASWE-0050 - Unsafe Handling of Untrusted Data
 
 - 플랫폼: android, ios / 프로파일: L1, L2, EUDIW
-- MASVS: MASVS-CODE-4 / CWE: 20, 22, 73, 89, 116, 345, 348, 349, 502, 611, 924
+- MASVS: MASVS-CODE-4 / CWE: 20, 22, 73, 89, 116, 345, 348, 349, 502, 611, 924, 1427
 - 요구사항: The app securely handles untrusted data.
 - 개요: This weakness occurs when data originating outside the app's trust boundary reaches a sensitive sink without being validated, sanitized, or safely parsed.
 
